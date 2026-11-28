@@ -32,10 +32,22 @@ export const runtime = {
  * Map a REST-style path + verb to a Tauri command name and its argument
  * object. Keys are camelCase everywhere, matching the Rust `rename_all =
  * "camelCase"` request structs, so `serde` deserialises them unchanged.
+ *
+ * Shape matters as much as the names: Tauri binds each Rust parameter by name,
+ * so a command declared as `fn create_account(state, body: NewAccount)` must
+ * be invoked as `invoke('create_account', { body: {...} })` — not with the
+ * fields spread at the top level. The wrapper key (`body`, `params` or
+ * `query`) mirrors the parameter name in `src-tauri/src/api.rs`.
+ * `web/tests/to-command.test.mjs` checks both against that file.
+ *
+ * Exported for that test only.
  */
-function toCommand(path, { method = 'GET', body, query } = {}) {
-  const p = path.split('?')[0].replace(/^\/+|\/+$/g, '');
-  const q = query || {};
+export function toCommand(path, { method = 'GET', body, query } = {}) {
+  const [route, search] = path.split('?');
+  const p = route.replace(/^\/+|\/+$/g, '');
+  // Callers may pass filters either in the URL (`/oauth/start?provider=x`)
+  // or as `options.query`; the explicit object wins on conflict.
+  const q = { ...Object.fromEntries(new URLSearchParams(search)), ...(query || {}) };
 
   const table = {
     // bootstrap / meta
@@ -44,34 +56,39 @@ function toCommand(path, { method = 'GET', body, query } = {}) {
     stats: ['stats', {}],
 
     // oauth
-    'oauth/start': ['oauth_start', { provider: q.provider, loginHint: q.loginHint }],
+    'oauth/start': ['oauth_start', { body: { provider: q.provider, loginHint: q.loginHint } }],
 
     // accounts (GET /accounts → list_accounts, POST → create_account)
     accounts: [
       method === 'POST' ? 'create_account' : 'list_accounts',
-      method === 'POST' ? body || {} : {},
+      method === 'POST' ? { body: body || {} } : {},
     ],
 
     // mail
     'mail/threads': [
       'list_threads',
       {
-        accountId: q.accountId,
-        folder: q.folder,
-        q: q.q,
-        limit: q.limit,
-        offset: q.offset,
-        unread: q.unread === 'true' ? true : q.unread === 'false' ? false : undefined,
-        starred: q.starred === 'true' ? true : q.starred === 'false' ? false : undefined,
+        params: {
+          accountId: q.accountId,
+          folder: q.folder,
+          q: q.q,
+          limit: q.limit,
+          offset: q.offset,
+          unread: q.unread === 'true' ? true : q.unread === 'false' ? false : undefined,
+          starred: q.starred === 'true' ? true : q.starred === 'false' ? false : undefined,
+        },
       },
     ],
-    'mail/thread': ['get_thread', { accountId: q.accountId, id: q.id }],
-    'mail/flags': ['set_flags', body || {}],
-    'mail/move': ['move_message', body || {}],
-    'mail/send': ['send_mail', body || {}],
+    'mail/thread': ['get_thread', { params: { accountId: q.accountId, id: q.id } }],
+    'mail/flags': ['set_flags', { body: body || {} }],
+    'mail/move': ['move_message', { body: body || {} }],
+    'mail/send': ['send_mail', { body: body || {} }],
 
     // attachments
-    attachments: ['get_attachment', { messageId: q.messageId, index: q.index, inline: q.inline }],
+    attachments: [
+      'get_attachment',
+      { query: { messageId: q.messageId, index: q.index, inline: q.inline } },
+    ],
     'mail/raw': ['download_raw', { messageId: q.messageId }],
     'mail/attachment/save': ['save_attachment', { messageId: q.messageId, index: q.index }],
     'mail/attachment/open': ['open_attachment', { messageId: q.messageId, index: q.index }],
@@ -79,22 +96,22 @@ function toCommand(path, { method = 'GET', body, query } = {}) {
 
     // drafts
     drafts: ['list_drafts', {}],
-    'mail/draft': ['save_draft', body || {}],
+    'mail/draft': ['save_draft', { body: body || {} }],
 
     // settings
-    settings: [method === 'PUT' ? 'put_settings' : 'get_settings', method === 'PUT' ? body || {} : {}],
+    settings: [method === 'PUT' ? 'put_settings' : 'get_settings', method === 'PUT' ? { body: body || {} } : {}],
 
     // ai
-    'ai/summary': ['ai_summary', body || {}],
-    'ai/tasks': ['ai_tasks', body || {}],
-    'ai/draft': ['ai_draft', body || {}],
-    'ai/search': ['ai_search', body || {}],
-    'ai/compose': ['ai_compose', body || {}],
+    'ai/summary': ['ai_summary', { body: body || {} }],
+    'ai/tasks': ['ai_tasks', { body: body || {} }],
+    'ai/draft': ['ai_draft', { body: body || {} }],
+    'ai/search': ['ai_search', { body: body || {} }],
+    'ai/compose': ['ai_compose', { body: body || {} }],
     'ai/test': ['ai_test', {}],
-    'ai/models': ['ai_models', { provider: q.provider }],
+    'ai/models': ['ai_models', { query: { provider: q.provider } }],
 
     // translation
-    translate: ['translate_text', body || {}],
+    translate: ['translate_text', { body: body || {} }],
   };
 
   // Dynamic single-segment routes like `accounts/:id/sync`.
@@ -190,7 +207,11 @@ export async function boot() {
 
 async function demoHandler(path, { method = 'GET', body, query } = {}) {
   await new Promise((r) => setTimeout(r, 220 + Math.random() * 320));
-  const key = path.split('?')[0].replace(/^\//, '');
+  const [route, search] = path.split('?');
+  const key = route.replace(/^\//, '');
+  // Filters may ride in the URL (`/ai/models?provider=x`) or in `query`;
+  // the explicit object wins on conflict — same rule as `toCommand`.
+  const merged = { ...Object.fromEntries(new URLSearchParams(search || '')), ...(query || {}) };
   const entries = DEMO.routes();
   let handler = entries[key];
   if (!handler) {
@@ -205,5 +226,5 @@ async function demoHandler(path, { method = 'GET', body, query } = {}) {
     }
   }
   if (!handler) throw new Error(`演示模式不支持 ${path}`);
-  return handler({ method, body, query });
+  return handler({ method, body, query: merged });
 }

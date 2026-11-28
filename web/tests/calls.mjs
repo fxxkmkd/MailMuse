@@ -1,0 +1,127 @@
+// Sample frontend calls shared by the two contract tests:
+//
+//   - `to-command.test.mjs`  checks the wrapper keys against the Rust signatures
+//   - `dump-wire.mjs`        feeds the same payloads to Rust, which deserialises
+//                            them into the real request structs (`api.rs`)
+//
+// Every request body here is complete and valid, mirroring what `app.js`
+// sends, so that a Rust-side failure means a real mismatch rather than a
+// half-filled sample. Keep this list in sync with new `api()` call sites.
+
+export const ACCOUNT = 'acc_1';
+
+export const calls = [
+  ['/bootstrap'],
+  ['/health'],
+  ['/stats'],
+
+  ['/accounts'],
+  [
+    '/accounts',
+    {
+      method: 'POST',
+      body: {
+        providerId: 'gmail',
+        email: 'ada@example.com',
+        password: 'secret',
+        imapHost: 'imap.gmail.com',
+        imapPort: 993,
+        smtpHost: 'smtp.gmail.com',
+        smtpPort: 465,
+      },
+    },
+  ],
+  ['/accounts/acc_1', { method: 'PATCH', body: { displayName: 'Work' } }],
+  ['/accounts/acc_1', { method: 'DELETE' }],
+  ['/accounts/acc_1/sync', { method: 'POST' }],
+  ['/accounts/acc_1/test', { method: 'POST' }],
+  ['/accounts/acc_1/folders'],
+
+  // `app.js` passes `provider` in the URL for these two, not in `query`.
+  ['/oauth/start?provider=google'],
+  ['/ai/models?provider=openai'],
+
+  [
+    '/mail/threads',
+    {
+      query: {
+        accountId: ACCOUNT,
+        folder: 'inbox',
+        q: 'launch',
+        limit: 60,
+        offset: 0,
+        starred: 'true',
+      },
+    },
+  ],
+  ['/mail/thread', { query: { accountId: ACCOUNT, id: 't_1' } }],
+  ['/mail/flags', { method: 'POST', body: { id: 'm_1', seen: true, flagged: false } }],
+  ['/mail/move', { method: 'POST', body: { id: 'm_1', folder: 'archive' } }],
+  [
+    '/mail/send',
+    {
+      method: 'POST',
+      body: { accountId: ACCOUNT, to: ['ada@example.com'], cc: [], bcc: [], subject: 'Hi', body: 'Hello' },
+    },
+  ],
+
+  ['/attachments', { query: { messageId: 'm_1', index: 0 } }],
+  ['/mail/raw', { query: { messageId: 'm_1' } }],
+  ['/mail/attachment/save', { query: { messageId: 'm_1', index: 0 } }],
+  ['/mail/attachment/open', { query: { messageId: 'm_1', index: 0 } }],
+  ['/mail/raw/save', { query: { messageId: 'm_1' } }],
+
+  ['/drafts'],
+  [
+    '/mail/draft',
+    {
+      method: 'POST',
+      body: {
+        id: '',
+        accountId: ACCOUNT,
+        to: 'ada@example.com',
+        cc: '',
+        bcc: '',
+        subject: 'Hi',
+        body: 'Hello',
+        updatedAt: '2026-11-29T00:00:00Z',
+      },
+    },
+  ],
+
+  // `app.js` PUTs back the camelCase object GET /settings returned, with the
+  // edited fields replaced. Rust checks both the wrapper and every key: a key
+  // the backend ignores would make a setting look saved while doing nothing.
+  ['/settings'],
+  [
+    '/settings',
+    {
+      method: 'PUT',
+      body: {
+        appearance: { theme: 'dark', density: 'compact', readingPane: 'right', accent: 'blue', fontScale: 1 },
+        ai: { activeProvider: 'openai', temperature: 0.4, providers: {}, features: { autoSummary: true, extractTasks: true } },
+        translation: { provider: 'google', targetLang: 'zh-CN', autoTranslate: false, keys: { google: 'k' } },
+        voice: { language: 'zh-CN', rate: 1, pitch: 1, autoSpeak: false, dictationLanguage: 'zh-CN' },
+        sync: { initialLimit: 500, markReadOnOpen: true, fetchHtml: true, idle: true },
+      },
+    },
+  ],
+
+  [
+    '/ai/summary',
+    { method: 'POST', body: { accountId: ACCOUNT, threadId: 't_1', refresh: false } },
+  ],
+  ['/ai/tasks', { method: 'POST', body: { accountId: ACCOUNT, threadId: 't_1', refresh: true } }],
+  [
+    '/ai/draft',
+    {
+      method: 'POST',
+      body: { accountId: ACCOUNT, threadId: 't_1', intent: 'reply', tone: 'warm', language: 'zh' },
+    },
+  ],
+  ['/ai/search', { method: 'POST', body: { accountId: ACCOUNT, query: 'launch', limit: 60 } }],
+  ['/ai/compose', { method: 'POST', body: { instruction: 'shorten', subject: 'Hi', body: 'Hello' } }],
+  ['/ai/test', { method: 'POST' }],
+
+  ['/translate', { method: 'POST', body: { text: 'Hello', target: 'zh-CN' } }],
+];

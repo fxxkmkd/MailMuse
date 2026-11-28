@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::Emitter;
 use base64::Engine;
@@ -78,7 +78,7 @@ pub async fn bootstrap(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Valu
 
 /* ------------------------------------------------------------------ oauth */
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OauthStart {
     pub provider: String,
@@ -384,7 +384,7 @@ pub async fn folders(
 
 /* -------------------------------------------------------------------- mail */
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadQuery {
     #[serde(default)]
@@ -515,7 +515,7 @@ pub async fn list_threads(
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadRef {
     #[serde(default)]
@@ -544,7 +544,7 @@ fn find_message(state: &AppState, id: &str) -> ApiResult<Message> {
     state.store.messages.get(id).ok_or_else(|| ApiError::not_found("找不到该邮件"))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlagsPatch {
     pub id: String,
@@ -602,7 +602,7 @@ pub async fn set_flags(
     Ok(message.to_value())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MoveRequest {
     pub id: String,
@@ -650,7 +650,7 @@ pub async fn move_message(
     Ok(json!({ "ok": true, "movedTo": body.folder }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendRequest {
     pub account_id: String,
@@ -673,7 +673,7 @@ pub struct SendRequest {
     pub attachments: Vec<UploadedAttachment>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadedAttachment {
     #[serde(default)]
@@ -798,7 +798,7 @@ pub async fn send_mail(
 
 /* ------------------------------------------------------------- attachments */
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentQuery {
     #[serde(default)]
@@ -1020,7 +1020,7 @@ pub async fn put_settings(
 
 /* ---------------------------------------------------------------------- ai */
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiThreadRequest {
     #[serde(default)]
@@ -1057,7 +1057,7 @@ pub async fn ai_tasks(
     Ok(serde_json::to_value(tasks).unwrap_or(Value::Null))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftRequest {
     #[serde(default)]
@@ -1096,7 +1096,7 @@ pub async fn ai_draft(
     Ok(draft)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchRequest {
     #[serde(default)]
@@ -1153,7 +1153,7 @@ pub async fn ai_search(
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComposeAssistRequest {
     #[serde(default)]
@@ -1179,7 +1179,7 @@ pub async fn ai_test(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Value>
     Ok(out)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelsQuery {
     #[serde(default)]
@@ -1204,7 +1204,7 @@ pub async fn ai_models(
 
 /* ------------------------------------------------------------- translation */
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranslateRequest {
     pub text: String,
@@ -1251,4 +1251,194 @@ pub async fn stats(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Value> {
         "byFolder": by_folder,
         "totalMessages": state.store.messages.count(),
     }))
+}
+
+#[cfg(test)]
+mod wire_args {
+    //! End-to-end contract for command arguments.
+    //!
+    //! `toCommand()` in `web/js/api.js` is the single place that shapes what
+    //! the frontend sends. This test runs the real function (through Node) on
+    //! the sample calls in `web/tests/calls.mjs`, then deserialises every
+    //! payload into the real request struct below. It catches what checking
+    //! command names cannot: fields sent flat instead of under `body`, a
+    //! parameter renamed on one side only, or a number arriving as a string.
+    //!
+    //! Limitation: serde ignores unknown keys, so a misspelled *optional*
+    //! field is not detected here; required fields and types are.
+
+    use super::*;
+    use serde::de::DeserializeOwned;
+    use serde::Serialize;
+    use std::process::Command;
+
+    /// What Tauri binds for commands whose parameters are plain scalars.
+    #[derive(Deserialize, Serialize)]
+    struct WithId {
+        id: String,
+    }
+
+    /// `patch_account` sends a plain `id` next to its wrapped `body`; a
+    /// `Value` round-trips untouched, so only genuinely unknown keys are
+    /// reported.
+    #[derive(Deserialize, Serialize)]
+    struct WithIdBody {
+        id: String,
+        body: Value,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WithMessageId {
+        message_id: String,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WithAttachment {
+        message_id: String,
+        index: usize,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PatchBody {
+        display_name: String,
+    }
+
+    /// Keys present in what the frontend sent but absent after a round trip
+    /// through the request struct. Deserialising fills in defaults but never
+    /// invents keys, so anything missing afterwards was ignored by serde — a
+    /// field the struct does not have (typo, renamed on one side only). Such a
+    /// field is the nastiest kind of mismatch: the call succeeds and the value
+    /// silently does nothing. `null` means "not set" and is not reported.
+    fn ignored_keys(sent: &Value, kept: &Value, path: &str, out: &mut Vec<String>) {
+        match (sent, kept) {
+            (Value::Object(s), Value::Object(k)) => {
+                for (key, value) in s {
+                    if value.is_null() {
+                        continue;
+                    }
+                    let here = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+                    match k.get(key) {
+                        None => out.push(here),
+                        Some(kept_value) => ignored_keys(value, kept_value, &here, out),
+                    }
+                }
+            }
+            (Value::Array(s), Value::Array(k)) => {
+                for (i, (a, b)) in s.iter().zip(k).enumerate() {
+                    ignored_keys(a, b, &format!("{path}[{i}]"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Deserialise into the real request struct and reject ignored fields.
+    fn strict<T: DeserializeOwned + Serialize>(value: Value, command: &str) -> Result<(), String> {
+        let parsed: T = serde_json::from_value(value.clone()).map_err(|e| format!("{command}: {e}"))?;
+        let round: Value = serde_json::to_value(parsed).map_err(|e| format!("{command}: {e}"))?;
+        let mut ignored = Vec::new();
+        ignored_keys(&value, &round, "", &mut ignored);
+        if ignored.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("{command}: field(s) the backend silently ignores: {}", ignored.join(", ")))
+        }
+    }
+
+    /// The payloads the frontend would send for every sample call.
+    fn wire() -> Vec<Value> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("src-tauri/ has a parent")
+            .to_path_buf();
+        let out = Command::new("node")
+            .arg("web/tests/dump-wire.mjs")
+            .current_dir(&root)
+            .output()
+            .expect("`node` is required for this test: it drives the real toCommand()");
+        assert!(
+            out.status.success(),
+            "web/tests/dump-wire.mjs failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("dump-wire.mjs must print a JSON array")
+    }
+
+    fn check(command: &str, args: &Value) -> Result<(), String> {
+        let wrapped = |key: &str| {
+            args.get(key)
+                .cloned()
+                .ok_or_else(|| format!("{command}: arguments have no `{key}` key"))
+        };
+        fn parse<T: DeserializeOwned + Serialize>(value: Value, command: &str) -> Result<(), String> {
+            strict::<T>(value, command)
+        }
+
+        match command {
+            "oauth_start" => parse::<OauthStart>(wrapped("body")?, command),
+            "create_account" => parse::<accounts::NewAccount>(wrapped("body")?, command),
+            "list_threads" => parse::<ThreadQuery>(wrapped("params")?, command),
+            "get_thread" => parse::<ThreadRef>(wrapped("params")?, command),
+            "set_flags" => parse::<FlagsPatch>(wrapped("body")?, command),
+            "move_message" => parse::<MoveRequest>(wrapped("body")?, command),
+            "send_mail" => parse::<SendRequest>(wrapped("body")?, command),
+            "get_attachment" => parse::<AttachmentQuery>(wrapped("query")?, command),
+            "save_draft" => parse::<crate::model::Draft>(wrapped("body")?, command),
+            "ai_summary" | "ai_tasks" => parse::<AiThreadRequest>(wrapped("body")?, command),
+            "ai_draft" => parse::<DraftRequest>(wrapped("body")?, command),
+            "ai_search" => parse::<SearchRequest>(wrapped("body")?, command),
+            "ai_compose" => parse::<ComposeAssistRequest>(wrapped("body")?, command),
+            "translate_text" => parse::<TranslateRequest>(wrapped("body")?, command),
+            "ai_models" => parse::<ModelsQuery>(wrapped("query")?, command),
+
+            // Plain scalar parameters live at the top level of `args`.
+            // `patch_account` takes `id` plus a free-form `Value` body;
+            // `accounts::update` reads `displayName` among others, so prove
+            // the value survives the wrapper instead of only proving the
+            // key exists. `WithIdBody` covers both keys, so the round-trip
+            // check does not flag the legitimate `body` as ignored.
+            "patch_account" => {
+                parse::<WithIdBody>(args.clone(), command)?;
+                let body: PatchBody =
+                    serde_json::from_value(wrapped("body")?).map_err(|e| format!("{command}: {e}"))?;
+                assert_eq!(body.display_name, "Work", "{command}: displayName was not delivered");
+                Ok(())
+            }
+            "put_settings" => parse::<crate::settings::Settings>(wrapped("body")?, command),
+            "delete_account" | "test_account" | "sync_account_cmd" | "folders" => {
+                parse::<WithId>(args.clone(), command)
+            }
+            "save_attachment" | "open_attachment" => parse::<WithAttachment>(args.clone(), command),
+            "download_raw" | "save_raw" => parse::<WithMessageId>(args.clone(), command),
+
+            // No arguments: Tauri is invoked with `{}`.
+            _ => {
+                assert_eq!(args, &json!({}), "{command}: expected no arguments");
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn frontend_payloads_deserialise_into_the_request_structs() {
+        let wire = wire();
+        assert!(wire.len() >= 30, "suspiciously few sample calls: {}", wire.len());
+
+        let mut failures = Vec::new();
+        for call in &wire {
+            let command = call["command"].as_str().expect("command name");
+            if let Err(e) = check(command, &call["args"]) {
+                failures.push(format!("{e}\n    args: {}", call["args"]));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} payload(s) rejected by the request structs:\n  {}",
+            failures.len(),
+            failures.join("\n  ")
+        );
+    }
 }

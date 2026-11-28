@@ -3,7 +3,7 @@
 //! Every transport asks this module for a credential, so token refresh happens
 //! in exactly one place and a rotated refresh token is persisted immediately.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::auth;
@@ -14,7 +14,7 @@ use crate::model::{Account, OauthTokens};
 use crate::state::AppState;
 use crate::util::{new_id, now_iso, now_ms};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewAccount {
     pub provider_id: String,

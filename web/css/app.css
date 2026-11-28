@@ -838,6 +838,12 @@ a { color: var(--accent); }
   border-bottom: 1px solid var(--border);
 }
 .compose-head-actions { display: flex; gap: 2px; }
+/* Rotate the <svg>, never the <use> inside it: inside an SVG a transform turns
+   around the coordinate origin (top-left corner), which moves the glyph out of
+   its viewport — the button stays clickable but shows nothing. The outer
+   <svg> rotates around its own centre. Down = "collapse", up = "expand". */
+.compose-chevron { transform: rotate(90deg); transition: transform .15s ease; }
+.compose.minimized .compose-chevron { transform: rotate(-90deg); }
 .compose-body { padding: 6px 16px; overflow-y: auto; }
 .compose-field {
   display: flex; align-items: center; gap: 8px;
