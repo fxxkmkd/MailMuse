@@ -1,0 +1,304 @@
+# MailMuse
+
+本地优先的开源邮件客户端：**Rust 后端 + Tauri v2 桌面外壳 + 无构建步骤的前端**，界面按 Gmail 的操作习惯组织，AI 能力全部走你自己配置的模型（BYOK 或本地 Ollama），邮件正文不经过任何中转服务器。
+
+```
+MailMuse_x.y.z_x64-setup.exe   # Windows 安装包（NSIS）：双击安装，无需管理员权限
+MailMuse_x.y.z_x64_en-US.msi   # Windows 安装包（MSI / WiX）：面向受管部署
+cargo tauri dev                 # 从源码跑
+```
+
+> 安装包由 GitHub Actions 在 `windows-latest`（MSVC）上自动构建，推送 `v*` 标签即发布到 Release 草稿，见 [安装](#安装windows) 与 [云端自动构建](#云端自动构建github-actions)。
+
+---
+
+## 它解决什么问题
+
+| 需求 | 实现方式 |
+| --- | --- |
+| 像 Gmail 一样用 | 左侧文件夹 / 中间会话列表 / 右侧阅读窗格；窄窗口折叠为单栏；支持 `j/k`、`r`、`e`、`#`、`/`、`c` |
+| Windows 客户端的样子 | Tauri v2 原生窗口（WebView2 渲染），带系统托盘；关窗口=收进托盘，后台继续收信，托盘菜单「退出」才真正结束；重复启动会聚焦已有实例 |
+| 主流邮箱都能登 | OAuth2（Google、Microsoft 365）+ IMAP/SMTP（QQ、163、126、iCloud、Zoho、Fastmail、阿里云…）+ POP3 + Exchange EWS + 本机 Outlook（Simple MAPI） |
+| 新邮件自己出现 | 每个 IMAP 账号常驻一条 `IDLE` 连接，服务器一有动静就同步并推给界面，新邮件弹系统通知，不用手动刷新 |
+| 长邮件串看不懂 | 一键摘要：核心结论、未决问题、截止时间、下一步动作；结果按线程缓存 15 分钟 |
+| 邮件里的活会丢 | 待办提取：标题、负责人、截止日、优先级、出处（第几封），可导出 Markdown/ICS |
+| 回信费脑子 | 结合线程上下文生成回复草稿，可指定语气与语言；未覆盖的问题会留 `[TODO]` 而不是瞎编 |
+| 找邮件靠记忆 | Gmail 语法本地检索（`from:` `subject:` `has:attachment` `is:unread` `after:` `larger:`）+ 无结果时模型语义兜底 |
+| 收附件 / 发附件 | 收：图片与 PDF 直接在窗口内预览，其余用系统默认程序打开或另存；原始报文可导出 `.eml`；发：拖拽或选文件，`multipart/mixed` + RFC 2231 中文文件名 |
+| 控制成本 / 防泄露 | 只填自己的 Key，或接本地 Ollama；AI 只读当前线程，检索只发主题与摘要 |
+| 看外语邮件 | Google（免密钥 / 官方 Key）、Microsoft Azure、DeepL、LibreTranslate、当前 AI 模型，五选一 |
+| 听/说邮件 | 系统语音朗读（13 种语言）+ 听写输入 |
+
+---
+
+## 架构
+
+```
+mailmuse/
+  web/                   前端（无构建链，由 Tauri 在编译期嵌入）
+    index.html           单页应用外壳（SVG 图标雪碧图）
+    css/app.css          设计令牌 + 明暗主题 + Gmail 式布局
+    js/api.js            Tauri IPC 客户端：REST 风格路径 → command 名；浏览器里回退演示数据
+    js/demo.js           演示数据集与同形状的假后端
+    js/app.js            状态、渲染、事件、语音、附件、Tauri 事件监听
+  src-tauri/             Rust 桌面应用（Tauri v2）
+    tauri.conf.json      窗口、CSP、bundle（msi + nsis）、图标
+    capabilities/        前端可用的 Tauri 权限（窗口、通知、对话框、外链）
+    build.rs             tauri_build + 把 Windows 资源清单链接进测试可执行文件
+    src/
+      main.rs            程序入口（发布版隐藏控制台窗口）
+      lib.rs             Tauri Builder：状态、command 注册、托盘、单实例、事件转发
+      api.rs             全部 #[tauri::command]（薄控制器）
+      auth.rs            OAuth2 + PKCE（Google / Microsoft），一次性回环监听
+      state.rs           应用状态、事件总线、待完成的 OAuth 握手
+      error.rs           ApiError（序列化为 {status, error}）
+      blob.rs            原始报文与附件落盘（SHA-256 键名，超限拒绝）
+      model.rs           Address / Message / Thread / Task / 摘要结构
+      store.rs           追加式 JSONL 存储（无原生依赖，崩溃安全）
+      settings.rs        设置与密钥（公开展示时脱敏）
+      query.rs           Gmail 风格检索语法解析与匹配
+      threads.rs         基于 Message-ID / References 的会话归并
+      translate.rs       六个翻译后端 + 分段
+      mail/
+        providers.rs     服务商预设与文件夹别名
+        accounts.rs      账号 CRUD、令牌刷新、凭证解析
+        imap.rs          IMAP 同步 / 标记 / 移动 / 追加（含协议探测）
+        idle.rs          IMAP IDLE 推送（每账号一条长连接 + 退避重连）
+        mapi.rs          本机 Outlook（Simple MAPI，运行时加载 mapi32.dll）
+        smtp.rs          SMTP 发送（自建 RFC 5322 报文）
+        pop3.rs          手写 POP3 客户端（TLS）
+        ews.rs           Exchange Web Services（SOAP，拉 MIME 原文）
+        mime.rs          MIME 解析、附件抽取与 multipart 生成
+        sync.rs          统一同步编排（IMAP / POP3 / EWS / MAPI）
+      ai/
+        providers.rs     OpenAI / Claude / Gemini / Ollama / 兼容端点
+        assist.rs        摘要、待办、草稿、语义检索的提示词与解析
+    tests/
+      command_parity.rs  前后端 command 名一一对应的回归测试
+    tools/               开发辅助脚本（图标生成、PE 依赖诊断）
+  .github/workflows/
+    release.yml         云端构建 Windows 安装包并发布到 Release 草稿
+```
+
+设计上的取舍：
+
+- **没有 HTTP 服务器**。原先是 Axum 监听 `127.0.0.1:8787` + Edge `--app` 窗口；迁移到 Tauri 后前端通过 `invoke()` 直接调 Rust command，实时推送从 SSE 换成 Tauri 事件（`mail:event`），附件另存 / 外链打开走原生对话框与系统程序。唯一会监听端口的时刻是 OAuth 回调（见下）。
+- **不引入前端构建链**。`web/` 是普通 ES 模块，改一行 CSS 刷新即可见；代价是没有组件框架，渲染靠模板字符串 + 事件委托。
+- **不用数据库**。邮件是追加式的，JSONL「同一 id 后写覆盖」足够，且不需要编译器；超过 3 倍冗余时自动 compact。
+- **会话归并自己算**。Gmail 的 `X-GM-THRID` 和 Exchange 的 conversationId 都是私有字段，统一走 `Message-ID` / `In-Reply-To` / `References`，缺失时退回规范化主题。
+- **发送自己拼报文**。`mime::render` 负责 `Message-ID`、`In-Reply-To`、`References`、multipart/mixed 套 multipart/alternative，SMTP 只做传输，threading 不会被库改写。
+- **不 import `mapi32.lib`**。MAPI 用 `LoadLibraryW` + `GetProcAddress` 运行时绑定：mingw-w64 的 UCRT 发行版不都带这个导入库，硬链还会让没装 Outlook 的机器连程序都起不来。
+- **连接方式先探再连**。非标准端口上的隐式 TLS 会让「先读问候语」的客户端和服务端互相干等；`imap.rs` 连之前先用 1.5 秒探一次首字节，静默即按 TLS 处理。
+
+---
+
+## 安装（Windows）
+
+到仓库的 **Releases** 页下载任一安装包，双击，按向导完成。两者都是**按当前用户安装，不需要管理员权限**，也不需要预装 Rust、Node 或 .NET。
+
+| | |
+| --- | --- |
+| NSIS 安装包 `…-setup.exe` | 推荐。可选开始菜单 / 桌面快捷方式，卸载入口在「设置 → 应用 → 安装的应用」 |
+| MSI 安装包 `…x64_en-US.msi` | 面向企业 / 受管部署，可用 `msiexec /i MailMuse_x.y.z_x64_en-US.msi /qn` 静默安装 |
+| 程序位置 | `%LOCALAPPDATA%\Programs\MailMuse` |
+| 数据位置 | `%APPDATA%\MailMuse`：邮件、账号、设置、AI 密钥 |
+| 运行时依赖 | Microsoft Edge WebView2 Runtime（Win11 自带；缺失时安装包会自动引导安装） |
+| 便携模式 | 在 `MailMuse.exe` 同目录放一个空的 `portable.txt`，数据就落在 `./data` |
+| 升级 | 直接安装新版本；数据目录独立，不受影响 |
+| 卸载 | 卸载只删程序，**不会**删除 `%APPDATA%\MailMuse` 里的邮件与账号；想彻底清除请手动删该目录 |
+
+发布流程：维护者推送形如 `v0.2.0` 的标签后，GitHub Actions 自动编译并把两种安装包挂到一个**草稿** Release 上；点「Publish」之前对外不可见。
+
+---
+
+## 从源码运行
+
+### 环境要求
+
+| 用途 | 需要 |
+| --- | --- |
+| `cargo build` / `cargo test` | Rust 工具链。Windows 上 MSVC（`x86_64-pc-windows-msvc`）或 GNU（`x86_64-pc-windows-gnu` + MinGW-w64）均可 |
+| `cargo tauri dev` / `cargo tauri build`（打包） | Tauri CLI：`npm install -g @tauri-apps/cli`（预编译二进制，推荐）或 `cargo install tauri-cli` |
+| 打包 MSI | WiX Toolset，Tauri CLI 首次打包时自动下载 |
+| 打包 NSIS | NSIS，Tauri CLI 首次打包时自动下载 |
+
+> 在 MinGW / GNU 工具链上 `cargo install tauri-cli` 可能编译失败（依赖的 windows-sys 在该环境下的问题）。用 `npm install -g @tauri-apps/cli` 拿预编译的 CLI 即可绕开，或者干脆把打包交给 GitHub Actions（见下文），本地只跑 `cargo build` / `cargo test`。
+
+### 开发运行
+
+```bash
+cargo tauri dev                            # 需要安装 Tauri CLI；改 web/ 自动重建
+# 或者不装 CLI，直接用 cargo（前端资源在编译期嵌入，改前端后需重新 build）
+cargo build --manifest-path src-tauri/Cargo.toml
+./src-tauri/target/debug/mailmuse.exe
+```
+
+数据目录按以下顺序决定：环境变量 `MAILMUSE_DATA_DIR` > exe 旁的 `portable.txt`（便携模式）> `%APPDATA%\MailMuse`。
+
+### 本地打包
+
+```bash
+cargo tauri build
+# 产物：
+#   src-tauri/target/release/bundle/nsis/MailMuse_<version>_x64-setup.exe
+#   src-tauri/target/release/bundle/msi/MailMuse_<version>_x64_en-US.msi
+```
+
+`[profile.release]` 已针对体积优化：`opt-level = "z"` + `lto = true` + `codegen-units = 1` + `panic = "abort"` + `strip = true`，发布版不弹控制台窗口（`windows_subsystem = "windows"`）。
+
+### 云端自动构建（GitHub Actions）
+
+`.github/workflows/release.yml` 使用官方 `windows-latest` Runner（自带 MSVC 与 Windows SDK，不存在本地 MinGW 装不上 CLI 的问题）和 `tauri-apps/tauri-action`：
+
+| 触发 | 行为 |
+| --- | --- |
+| 推送 `v*` 标签（如 `v0.2.0`） | 先校验标签与 `Cargo.toml` / `tauri.conf.json` 里的版本一致，跑 `clippy`、`cargo test`，再构建 NSIS + MSI 并上传到**草稿** Release |
+| 手动 `workflow_dispatch` | 同上，但以当前应用版本号（`v<version>`）建草稿 Release |
+
+两种安装包都会作为 Release 资产上传；Release 保持草稿状态，确认无误后手动点「Publish」。
+
+---
+
+## 快速开始
+
+### 1. 添加账号
+
+**Gmail / Outlook（OAuth2，推荐）**
+
+OAuth 使用 PKCE + **一次性本地回环端口**：点击「使用 Google / Microsoft 登录」时，应用才临时绑定 `http://127.0.0.1:<随机空闲端口>/callback`，在系统浏览器中完成授权，收到回调后立即释放端口。平时不监听任何端口。
+
+因此在云端控制台登记重定向 URI 时，**不要填某个具体端口**，而是登记不带端口的回环地址：
+
+| 提供方 | OAuth 客户端类型 | 重定向 URI |
+| --- | --- | --- |
+| Google | 「桌面应用」 | `http://127.0.0.1`（回环端口允许变化） |
+| Microsoft | 「移动和桌面应用」→ 「公共客户端」 | `http://127.0.0.1`（不要带端口） |
+
+1. Google Cloud Console → APIs & Services → Credentials → OAuth client ID → 类型选「桌面应用」，重定向 URI 填 `http://127.0.0.1`；启用 Gmail API，作用域用 `https://mail.google.com/`。
+2. Azure AD → App registrations → 「移动和桌面应用」平台，重定向 URI 填 `http://127.0.0.1`；API 权限授予 `IMAP.AccessAsUser.All`、`SMTP.Send`、`Mail.ReadWrite`。
+3. 把客户端标识设为**用户级环境变量**后启动应用（桌面应用读的是进程环境，设置后需重新登录或重启资源管理器生效）：
+
+```powershell
+setx GOOGLE_CLIENT_ID "xxx.apps.googleusercontent.com"
+setx MICROSOFT_CLIENT_ID "xxx"
+setx MICROSOFT_CLIENT_SECRET "yyy"     # 可选
+```
+
+4. 设置 → 账号与协议 → 「使用 Google 登录」，在系统浏览器完成授权后账号列表自动刷新。
+
+**QQ / 163 / 126 / iCloud / 自定义**
+
+设置 → 账号与协议 → 选择服务商（会自动填好服务器与端口）→ 填邮箱 + **客户端授权码**（不是登录密码）→ 添加账号。163/126 会在登录后先发送 `ID` 命令，避免 `Unsafe Login` 报错。
+
+**Exchange（EWS）**
+
+服务商选 `Exchange Server (EWS)`，填 `https://mail.corp.com/EWS/Exchange.asmx` + 域账号密码。走 SOAP + Basic 认证，同步时请求 `IncludeMimeContent`，所以 HTML 正文、附件与线程关系都来自原始报文，不是拼装出来的。
+
+**本机 Outlook（MAPI）**
+
+公司电脑上 Outlook 已经登录过 Exchange、又拿不到应用注册权限时用这个：服务商选「本机 Outlook（MAPI）」，**不用填服务器、也不用填密码**——认证走 Outlook 已有的配置文件。
+
+- 启动时**不会**探测 Outlook。没有配置文件的机器上 `MAPILogon` 会卡几秒并弹出系统的「没有关联的电子邮件程序」警告框，所以探测只在你**添加或测试 MAPI 账号**时按需执行一次，之后结果缓存。
+- 收信只覆盖默认配置文件的**收件箱**，没有文件夹、已读标记与移动；附件会从 MAPI 临时文件复制到本地，下载/预览照常。
+- 发信走 `MAPISendMailW`，附件先落到临时目录再交给 Outlook，发完即删。
+- 只支持与程序**同位数**的 Outlook（64 位程序配 64 位 Office）。
+- 需要完整文件夹访问，请改用 EWS。
+
+### 2. 接自己的模型
+
+设置 → AI 模型（BYOK）：
+
+| 提供方 | 填什么 |
+| --- | --- |
+| OpenAI | `sk-…`，Base URL 默认 `https://api.openai.com/v1` |
+| Anthropic | `sk-ant-…`，模型如 `claude-3-5-sonnet-latest` |
+| Gemini | AI Studio Key，模型如 `gemini-2.0-flash` |
+| Ollama | 不用 Key，Base URL `http://127.0.0.1:11434`，先 `ollama pull qwen2.5` |
+| OpenAI 兼容 | DeepSeek / 通义 / 智谱 / Moonshot / vLLM / LM Studio / OpenRouter，填对应 `base_url` |
+
+点「测试连通性」应返回 `pong`；再点「拉取模型列表」可看到账号下可用的模型。
+
+### 3. 翻译
+
+设置 → 翻译，六选一：
+
+| 服务 | 是否需要 Key | 说明 |
+| --- | --- | --- |
+| Google 翻译（免密钥） | 否 | 公开端点，读信用足够，高频会限流 |
+| Google Cloud Translation v2 | 是 | 官方接口，按字符计费 |
+| Microsoft Translator | 是 + 区域 | 中文自动用 `zh-Hans` |
+| DeepL | 是 | 以 `:fx` 结尾的免费 Key 自动走 api-free |
+| LibreTranslate | 否 | 自建 `http://localhost:5000`，完全离线 |
+| 当前 AI 模型 | 复用模型 | 小语种/意译更自然 |
+
+首选服务不可达时（例如在中国大陆访问 Google 公开端点），后端会自动改用你配置的模型完成这一次翻译，界面标签上会写明「首选 X 不可达，已自动切换」，不会静默失败也不会整封报错。
+
+### 4. 语音
+
+- 朗读：阅读窗格的喇叭按钮，或顶栏喇叭进设置。语言在「语音」里选，支持中/英/日/韩/德/法/西/葡/俄/阿/印地等。
+- 听写：写信窗口的麦克风，或设置里的「测试听写」。需要 WebView2 / Chromium 内核（Web Speech API）。
+- 两者都用系统引擎，不经过网络服务商。
+
+---
+
+## AI 的边界（重要）
+
+- 摘要 / 待办 / 草稿只发送**当前打开的线程**（默认最多 40 封，正文截断到约 26k 字符）。
+- 语义检索只发送候选邮件的**发件人、日期、主题、摘要片段**，不发正文。
+- 设置里可开「发送前脱敏邮箱/电话」，会降低摘要质量。
+- 模型返回必须是严格 JSON；解析失败会直接报错，不会把半截文本塞进界面。
+- 结果按「线程 + 邮件数 + 提供方 + 模型」缓存 15 分钟，避免重复计费。
+
+## 已知限制
+
+- **OAuth 客户端标识走环境变量**（`GOOGLE_CLIENT_ID` 等），还没有设置界面；桌面应用读的是进程环境，`setx` 之后要重新登录才生效。
+- **MAPI/HTTP 仍未实现**。它是 Outlook Anywhere 用的二进制 RPC（`MS-OXCMAPIHTTP`），没有经过审计的 Rust 实现。已有的 MAPI 支持是 **Simple MAPI**（`mapi32.dll`），靠本机 Outlook 配置文件工作，只覆盖收件箱；要文件夹级访问请走 EWS。
+- **MAPI 的身份是「当前登录的 Windows 用户」**，程序里无法切换配置文件，多账号需要装多个 Outlook 配置文件或在 EWS 里单独配。
+- **IDLE 只在 IMAP 上生效**。POP3 天生没有推送，EWS 也没做 `StreamingSubscription`，这两类账号仍然是打开时同步 + 手动刷新。
+- **附件上限 20 MB / 封**（合计）。本地原始报文按 48 MB 截断保存，超过就不存原文——只有存了原文才能下载附件。
+- **EWS 用 Basic 认证**；OAuth 访问 EWS 需要额外的 `EWS.AccessAsUser.All` 作用域，未包含在默认流程里。
+- 本地副本存在 `data/messages.jsonl`，原始报文与附件在 `data/blobs/`；删除账号会一并清理并按引用计数回收孤儿文件。
+- 浏览器演示模式（用任意静态服务器托管 `web/`，访问 `?demo=1`）里的 AI 结果是预置示例，界面会标注「演示数据」。ES 模块不能从 `file://` 直接打开，必须经 HTTP 提供。
+
+## 安全模型
+
+- 应用不监听任何常驻端口；唯一的监听是 OAuth 握手期间、绑定在 `127.0.0.1` 随机端口上的一次性回环监听，握手结束即释放。
+- 前端能力受 `src-tauri/capabilities/default.json` 约束（窗口控制、通知、对话框、外链打开），内容安全策略在 `tauri.conf.json` 的 `app.security.csp`。
+- 密码与令牌只写在 `data/settings.json`；前端只能看到 `keyConfigured` 与末四位提示。
+- 邮件 HTML 在渲染前经过白名单清洗（移除 script/iframe/on* 属性与 `javascript:` 链接）。
+- API Key 不写日志；上游错误只透传状态码与截断后的错误消息。
+- 没有遥测、没有账号体系、没有云端同步。
+
+## 开发
+
+```bash
+cd src-tauri
+cargo check --all-targets            # 类型检查
+cargo clippy --all-targets           # lint（CI 里 -D warnings）
+cargo test                           # 19 个单元测试 + 2 个前后端接口奇偶性测试
+```
+
+改前端后需要重新 `cargo build`（资源在编译期嵌入）；只有 `cargo tauri dev` 会自动重建。
+
+测试说明：
+
+- **前后端接口奇偶性**：`tests/command_parity.rs` 读取 `web/js/api.js` 的 `toCommand` 映射和 `src/lib.rs` 的 `generate_handler!`，两边集合必须完全相等——任何一边多出或少掉一个 command 都会失败，防止「前端映射了后端没注册」这类只在运行时才炸的问题。
+- **Windows 上测试可执行文件需要应用清单**：Tauri 把资源（含 Common Controls v6 清单）只链接进 bin；lib 的单元测试 harness 没有清单时，Windows 会把它绑到旧版 `comctl32`，启动即报 `STATUS_ENTRYPOINT_NOT_FOUND (0xC0000139)`。`lib.rs` 里的 `#[cfg(all(test, windows))] #[link(name = "resource")]` 与 `build.rs` 里的 `rustc-link-arg-tests` 负责把清单补进测试可执行文件。
+
+排查工具（`src-tauri/tools/`）：
+
+| 脚本 | 用途 |
+| --- | --- |
+| `pe-deps.py <exe>` | 解析 PE 导入表，按 Windows 搜索顺序逐个解析 DLL 并校验导出，定位「缺哪个入口点」 |
+| `run-suppress.py <exe> [args]` | 关闭硬错误弹窗运行程序并打印真实退出码（`0xC0000139` 等） |
+| `make-icon.py` | 重新生成 `assets/` 下的图标 |
+
+排查协议问题的小抄：
+
+- 想知道某台服务器到底支不支持 IDLE：账号卡片上的「测试连接」会在结果里附一行 `IDLE: 支持实时推送`。
+- 想知道 163/QQ 的 `ID` 握手是否正常：IMAP 登录后必须连发 `ID`，服务端会回一条**未标记**的 `* ID (...)`；`imap` 3.x 之前的解析器在这里会直接 panic。
+- 想知道本机 Outlook 能不能用：在账号设置里选 MAPI 后点「测试连接」，结果就是真实探测。
+
+## License
+
+MIT。见 [LICENSE](LICENSE)。

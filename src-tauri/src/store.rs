@@ -1,0 +1,325 @@
+//! Append-only JSONL store.
+//!
+//! Mail is append-heavy (flags flip, bodies arrive, summaries get cached) and a
+//! local client should never need a native database to boot. Each file is a log
+//! where the *last* line for an id wins; `__deleted` tombstones remove a row.
+//! Compaction rewrites the log once it grows past 3x the live row count.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
+
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::model::{Account, Draft, Message};
+
+pub trait HasId {
+    fn id(&self) -> &str;
+}
+
+impl HasId for Account {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+impl HasId for Message {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+impl HasId for Draft {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+pub struct Jsonl<T> {
+    path: PathBuf,
+    rows: RwLock<HashMap<String, T>>,
+    lines: AtomicUsize,
+    /// Guards every byte written to `path` and the rename in `compact()`.
+    ///
+    /// Without this, a concurrent `put` opens the file for append exactly while
+    /// `compact` renames it: on Windows the rename fails (file in use), and even
+    /// where it succeeds the append lands on the renamed-away inode and is lost
+    /// from the new file. Holding this mutex across append+flush and across the
+    /// rename makes compaction atomic with respect to writers.
+    file_lock: Mutex<()>,
+}
+
+impl<T> Jsonl<T>
+where
+    T: HasId + Serialize + DeserializeOwned + Clone,
+{
+    pub fn open(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let (rows, lines) = Self::load(&path);
+        Self {
+            path,
+            rows: RwLock::new(rows),
+            lines: AtomicUsize::new(lines),
+            file_lock: Mutex::new(()),
+        }
+    }
+
+    fn load(path: &Path) -> (HashMap<String, T>, usize) {
+        let mut out: HashMap<String, T> = HashMap::new();
+        let mut lines = 0usize;
+        let Ok(file) = fs::File::open(path) else {
+            return (out, 0);
+        };
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            lines += 1;
+            let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+                continue; // truncated tail after a crash
+            };
+            let Some(id) = value.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
+                continue;
+            };
+            if value.get("__deleted").and_then(|v| v.as_bool()).unwrap_or(false) {
+                out.remove(&id);
+                continue;
+            }
+            match serde_json::from_value::<T>(value) {
+                Ok(row) => {
+                    out.insert(id, row);
+                }
+                Err(_) => continue,
+            }
+        }
+        (out, lines)
+    }
+
+    pub fn all(&self) -> Vec<T> {
+        let guard = self.rows.read().unwrap_or_else(|e| e.into_inner());
+        guard.values().cloned().collect()
+    }
+
+    pub fn get(&self, id: &str) -> Option<T> {
+        let guard = self.rows.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(id).cloned()
+    }
+
+    pub fn count(&self) -> usize {
+        self.rows.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn put(&self, item: T) -> std::io::Result<()> {
+        let line = serde_json::to_string(&item)?;
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // file_lock is held across append + sync so compaction cannot rename
+        // the file out from under us mid-write, and so two writers do not
+        // interleave half-lines.
+        let _file_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        append_line(&self.path, &line)?;
+
+        let key = item.id().to_string();
+        {
+            let mut guard = self.rows.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(key, item);
+        }
+        let lines = self.lines.fetch_add(1, Ordering::Relaxed) + 1;
+        let live = self.count();
+        if lines > live * 3 + 500 {
+            self.compact_locked();
+        }
+        Ok(())
+    }
+
+    pub fn put_many(&self, items: Vec<T>) -> std::io::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let count = items.len();
+        // Serialize once outside the lock, then append all lines under the
+        // file_lock so the batch is contiguous on disk and not split by a
+        // concurrent compaction rename.
+        let serialized: Vec<String> = items
+            .iter()
+            .map(|item| serde_json::to_string(item))
+            .collect::<Result<_, _>>()?;
+        let _file_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+            for line in &serialized {
+                writeln!(file, "{line}")?;
+            }
+            file.flush()?;
+            // fsync so a crash right after the batch does not lose the whole
+            // sync worth of mail. The cost is one syscall per sync, not per row.
+            let _ = file.sync_all();
+        }
+
+        {
+            let mut guard = self.rows.write().unwrap_or_else(|e| e.into_inner());
+            for item in items {
+                guard.insert(item.id().to_string(), item);
+            }
+        }
+        // Was fetch_add(1) — that under-counted by `count - 1` per batch, so a
+        // store receiving only put_many never compacted. Add the real number.
+        self.lines.fetch_add(count, Ordering::Relaxed);
+
+        let lines = self.lines.load(Ordering::Relaxed);
+        let live = self.count();
+        if lines > live * 3 + 500 {
+            self.compact_locked();
+        }
+        Ok(())
+    }
+
+    pub fn delete(&self, id: &str) -> std::io::Result<bool> {
+        {
+            let mut guard = self.rows.write().unwrap_or_else(|e| e.into_inner());
+            if guard.remove(id).is_none() {
+                return Ok(false);
+            }
+        }
+        let tombstone = serde_json::json!({ "id": id, "__deleted": true });
+        let _file_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        append_line(&self.path, &tombstone.to_string())?;
+        Ok(true)
+    }
+
+    /// Delete many ids in one file open + fsync, instead of one per id. Used
+    /// when an account is removed: a thousand-message mailbox otherwise paid a
+    /// thousand open/flush/sync cycles, each blocking the writer mutex.
+    pub fn delete_many(&self, ids: &[String]) -> std::io::Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
+        let tombstones: Vec<String> = {
+            let mut guard = self.rows.write().unwrap_or_else(|e| e.into_inner());
+            ids.iter()
+                .filter_map(|id| {
+                    if guard.remove(id).is_some() {
+                        removed += 1;
+                        Some(serde_json::json!({ "id": id, "__deleted": true }).to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if tombstones.is_empty() {
+            return Ok(0);
+        }
+        let _file_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+            for line in &tombstones {
+                writeln!(file, "{line}")?;
+            }
+            file.flush()?;
+            let _ = file.sync_all();
+        }
+        let lines = self.lines.fetch_add(tombstones.len(), Ordering::Relaxed) + tombstones.len();
+        let live = self.count();
+        if lines > live * 3 + 500 {
+            self.compact_locked();
+        }
+        Ok(removed)
+    }
+
+    /// Rewrite the file with one line per live row and reset the counters.
+    /// Kept as a public entry point for an explicit maintenance call; the
+    /// automatic trigger inside `put`/`put_many` uses `compact_locked`.
+    #[allow(dead_code)]
+    pub fn compact(&self) {
+        // Public entry point: acquire the file_lock ourselves, then defer to
+        // compact_locked so the internal caller in `put`/`put_many` can reuse
+        // the same path without double-locking.
+        let _guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.compact_locked();
+    }
+
+    /// Caller already holds `file_lock`.
+    fn compact_locked(&self) {
+        let rows: Vec<T> = self.all();
+        let tmp = self.path.with_extension("compact");
+        {
+            let Ok(mut file) = File::create(&tmp) else { return };
+            for row in &rows {
+                if let Ok(line) = serde_json::to_string(row) {
+                    let _ = writeln!(file, "{line}");
+                }
+            }
+            let _ = file.flush();
+            let _ = file.sync_all();
+        }
+        // Safe now: file_lock blocks concurrent appends, so no writer holds the
+        // target open and the rename cannot lose data on Windows.
+        if fs::rename(&tmp, &self.path).is_ok() {
+            self.lines.store(rows.len(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Append one JSONL line under the caller's `file_lock`, with an fsync so a
+/// power loss does not roll back the last account/draft change.
+fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{line}")?;
+    file.flush()?;
+    let _ = file.sync_all();
+    Ok(())
+}
+
+pub struct Store {
+    #[allow(dead_code)]
+    pub dir: PathBuf,
+    pub accounts: Jsonl<Account>,
+    pub messages: Jsonl<Message>,
+    pub drafts: Jsonl<Draft>,
+}
+
+impl Store {
+    pub fn open(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        let _ = fs::create_dir_all(&dir);
+        Self {
+            accounts: Jsonl::open(dir.join("accounts.jsonl")),
+            messages: Jsonl::open(dir.join("messages.jsonl")),
+            drafts: Jsonl::open(dir.join("drafts.jsonl")),
+            dir,
+        }
+    }
+
+    pub fn messages_for_account(&self, account_id: &str) -> Vec<Message> {
+        let mut rows: Vec<Message> = self
+            .messages
+            .all()
+            .into_iter()
+            .filter(|m| m.account_id == account_id)
+            .collect();
+        rows.sort_by(|a, b| a.date.cmp(&b.date).then(a.uid.cmp(&b.uid)));
+        rows
+    }
+
+    #[allow(dead_code)]
+    pub fn messages_in(&self, account_id: &str, mailbox: &str) -> Vec<Message> {
+        let mut rows: Vec<Message> = self
+            .messages
+            .all()
+            .into_iter()
+            .filter(|m| m.account_id == account_id && m.mailbox == mailbox)
+            .collect();
+        rows.sort_by(|a, b| a.date.cmp(&b.date).then(a.uid.cmp(&b.uid)));
+        rows
+    }
+}

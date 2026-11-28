@@ -1,0 +1,185 @@
+//! POP3 transport, hand-rolled on top of `native-tls`.
+//!
+//! Only ~120 lines of protocol, and the alternative (a short-lived crate with
+//! its own TLS stack) would drag in a second TLS implementation for no gain.
+//! POP3 cannot report flags or folders, so results are mapped onto a single
+//! synthetic inbox.
+
+use std::io::{BufReader, Read, Write};
+use std::net::TcpStream;
+
+use native_tls::TlsStream;
+
+use crate::mail::imap::{Credential, RemoteMessage};
+use crate::mail::mime;
+use crate::model::{Account, Flags};
+
+type Conn = BufReader<TlsStream<TcpStream>>;
+
+fn connect(acc: &Account) -> Result<Conn, String> {
+    if acc.pop3.host.is_empty() {
+        return Err("该账号没有配置 POP3 服务器地址".into());
+    }
+    let stream = TcpStream::connect((acc.pop3.host.as_str(), acc.pop3.port))
+        .map_err(|e| format!("连接 {}:{} 失败: {e}", acc.pop3.host, acc.pop3.port))?;
+    // Without a read timeout a server that hangs mid-response (or a network
+    // black hole) blocks the spawn_blocking thread forever, and the request
+    // never returns to the user. 30s is generous for a single POP3 round-trip.
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+    let tls = native_tls::TlsConnector::new()
+        .map_err(|e| format!("TLS 初始化失败: {e}"))?
+        .connect(acc.pop3.host.as_str(), stream)
+        .map_err(|e| format!("POP3 TLS 握手失败: {e}"))?;
+    Ok(BufReader::new(tls))
+}
+
+fn send(conn: &mut Conn, line: &str) -> Result<(), String> {
+    let writer = conn.get_mut();
+    writer
+        .write_all(format!("{line}\r\n").as_bytes())
+        .map_err(|e| format!("POP3 写入失败: {e}"))?;
+    writer.flush().map_err(|e| format!("POP3 写入失败: {e}"))
+}
+
+/// Read one line as raw bytes. POP3 control lines are ASCII, but a RETR
+/// response carries the full RFC 822 message which may contain non-UTF-8
+/// bytes (legacy charsets, binary attachment boundaries). Using
+/// `BufReader::read_line` (which decodes to `String`) would return
+/// `InvalidData` on the first non-UTF-8 byte and lose the whole message;
+/// reading bytes sidesteps that entirely.
+fn read_line_bytes(conn: &mut Conn) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    loop {
+        let mut one = [0u8; 1];
+        let n = conn.get_mut().read(&mut one).map_err(|e| format!("POP3 读取失败: {e}"))?;
+        if n == 0 {
+            return Err("POP3 连接被服务器关闭".into());
+        }
+        if one[0] == b'\n' {
+            break;
+        }
+        buf.push(one[0]);
+    }
+    // Strip a trailing CR if present.
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(buf)
+}
+
+/// Read one control line as a `String` (always ASCII: `+OK`, `-ERR`, UIDL).
+fn read_line(conn: &mut Conn) -> Result<String, String> {
+    let bytes = read_line_bytes(conn)?;
+    String::from_utf8(bytes).map_err(|e| format!("POP3 控制行不是 UTF-8: {e}"))
+}
+
+/// Read a multi-line response (RETR / UIDL / LIST) until the lone `.`
+/// terminator, as raw bytes per line so message bodies survive intact.
+fn read_multiline_bytes(conn: &mut Conn) -> Result<Vec<Vec<u8>>, String> {
+    let mut lines = Vec::new();
+    loop {
+        let line = read_line_bytes(conn)?;
+        if line == b"." {
+            break;
+        }
+        // RFC 1939 dot-stuffing: a leading `..` in a line represents a single
+        // `.` in the original. Strip exactly one leading dot.
+        let unescaped = if line.starts_with(b"..") {
+            &line[1..]
+        } else {
+            &line[..]
+        };
+        lines.push(unescaped.to_vec());
+    }
+    Ok(lines)
+}
+
+fn expect_ok(conn: &mut Conn, what: &str) -> Result<String, String> {
+    let line = read_line(conn)?;
+    if line.starts_with("+OK") {
+        Ok(line)
+    } else {
+        Err(format!("{what} 失败: {line}"))
+    }
+}
+
+fn hash_uidl(uidl: &str) -> u32 {
+    // FNV-1a, stable across runs; POP3 has no numeric UID so we synthesise one.
+    let mut hash: u32 = 2_166_136_261;
+    for byte in uidl.as_bytes() {
+        hash ^= *byte as u32;
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    hash
+}
+
+pub fn fetch_recent(acc: &Account, cred: &Credential, limit: u32) -> Result<Vec<RemoteMessage>, String> {
+    let password = match cred {
+        Credential::Password(p) => p.clone(),
+        Credential::OAuth(_) => return Err("POP3 仅支持密码/授权码登录，请改用 IMAP".into()),
+    };
+
+    let mut conn = connect(acc)?;
+    expect_ok(&mut conn, "POP3 欢迎语")?;
+
+    let user = if acc.username.is_empty() { acc.email.clone() } else { acc.username.clone() };
+    send(&mut conn, &format!("USER {user}"))?;
+    expect_ok(&mut conn, "POP3 USER")?;
+    send(&mut conn, &format!("PASS {password}"))?;
+    expect_ok(&mut conn, "POP3 登录")?;
+
+    send(&mut conn, "UIDL")?;
+    expect_ok(&mut conn, "POP3 UIDL")?;
+    let uidl_lines = read_multiline_bytes(&mut conn)?;
+
+    let mut entries: Vec<(u32, u32, String)> = Vec::new(); // (seq, uid, uidl)
+    for line in uidl_lines {
+        // UIDL lines are server-generated ASCII; lossy conversion is safe and
+        // never rejects a message over a stray high byte.
+        let text = String::from_utf8_lossy(&line);
+        let mut parts = text.split_whitespace();
+        let seq = parts.next().and_then(|s| s.parse::<u32>().ok());
+        let uidl = parts.next().unwrap_or_default().to_string();
+        if let Some(seq) = seq {
+            entries.push((seq, hash_uidl(&uidl), uidl));
+        }
+    }
+
+    let mut out = Vec::new();
+    for (seq, uid, _uidl) in entries.iter().rev().take(limit as usize) {
+        send(&mut conn, &format!("RETR {seq}"))?;
+        match expect_ok(&mut conn, "POP3 RETR") {
+            Ok(_) => {}
+            Err(_) => continue,
+        }
+        // Assemble the message as raw bytes — the body may be in a legacy
+        // charset or contain binary attachment boundaries that are not valid
+        // UTF-8. `mime::parse` takes `&[u8]` and handles decoding itself.
+        let mut bytes: Vec<u8> = Vec::new();
+        for line in read_multiline_bytes(&mut conn)? {
+            bytes.extend_from_slice(&line);
+            bytes.extend_from_slice(b"\r\n");
+        }
+        out.push(RemoteMessage { uid: *uid, flags: Flags::default(), parsed: mime::parse(&bytes) });
+    }
+
+    let _ = send(&mut conn, "QUIT");
+    Ok(out)
+}
+
+pub fn test(acc: &Account, cred: &Credential) -> Result<(), String> {
+    let password = match cred {
+        Credential::Password(p) => p.clone(),
+        Credential::OAuth(_) => return Err("POP3 仅支持密码登录".into()),
+    };
+    let mut conn = connect(acc)?;
+    expect_ok(&mut conn, "POP3 欢迎语")?;
+    let user = if acc.username.is_empty() { acc.email.clone() } else { acc.username.clone() };
+    send(&mut conn, &format!("USER {user}"))?;
+    expect_ok(&mut conn, "POP3 USER")?;
+    send(&mut conn, &format!("PASS {password}"))?;
+    expect_ok(&mut conn, "POP3 登录")?;
+    let _ = send(&mut conn, "QUIT");
+    Ok(())
+}

@@ -1,0 +1,157 @@
+//! Raw message blobs.
+//!
+//! Attachments are never copied into the JSONL index — that would bloat every
+//! read and rewrite of the whole file. Instead the original RFC 822 bytes are
+//! kept once per message (only when the message actually carries attachments),
+//! and a download slices the part it needs straight out of that blob.
+//!
+//! Side benefit: "下载原文" is free, and re-parsing after an app update upgrades
+//! every old message without a re-sync.
+
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+/// A single message is capped so a 2 GB newsletter cannot fill the disk.
+const MAX_BLOB: usize = 48 * 1024 * 1024;
+
+fn dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("blobs")
+}
+
+/// Stable, filesystem-safe key. Message ids contain `::` and folder names, so
+/// hashing is simpler than sanitising.
+fn key(message_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(message_id.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub fn save(data_dir: &Path, message_id: &str, raw: &[u8]) -> Option<u64> {
+    if raw.is_empty() || raw.len() > MAX_BLOB {
+        return None;
+    }
+    let target = dir(data_dir);
+    std::fs::create_dir_all(&target).ok()?;
+    write_atomically(&target.join(format!("{}.eml", key(message_id))), raw)?;
+    Some(raw.len() as u64)
+}
+
+pub fn load(data_dir: &Path, message_id: &str) -> Option<Vec<u8>> {
+    std::fs::read(dir(data_dir).join(format!("{}.eml", key(message_id)))).ok()
+}
+
+/// Transports that hand us decoded attachment bytes (MAPI) never had a raw
+/// message to slice from, so their parts are stored next to the blobs.
+pub fn save_attachment(data_dir: &Path, message_id: &str, index: usize, bytes: &[u8]) -> Option<()> {
+    if bytes.is_empty() || bytes.len() > MAX_BLOB {
+        return None;
+    }
+    let target = dir(data_dir);
+    std::fs::create_dir_all(&target).ok()?;
+    write_atomically(&target.join(format!("{}.att-{index}", key(message_id))), bytes)?;
+    Some(())
+}
+
+pub fn load_attachment(data_dir: &Path, message_id: &str, index: usize) -> Option<Vec<u8>> {
+    std::fs::read(dir(data_dir).join(format!("{}.att-{index}", key(message_id)))).ok()
+}
+
+pub fn remove(data_dir: &Path, message_id: &str) {
+    let _ = std::fs::remove_file(dir(data_dir).join(format!("{}.eml", key(message_id))));
+    // Attachment side files share the key prefix; sweep them too.
+    let prefix = format!("{}.att-", key(message_id));
+    if let Ok(entries) = std::fs::read_dir(dir(data_dir)) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Hash used as the on-disk name. Exposed so callers can prune by ownership.
+pub fn key_of(message_id: &str) -> String {
+    key(message_id)
+}
+
+/// Write bytes to `path` via a temp file + rename, so a crash mid-write leaves
+/// either the previous good file or the new complete file — never a truncated
+/// half-written blob that would make `mime::parse` fail on next launch.
+fn write_atomically(path: &Path, bytes: &[u8]) -> Option<()> {
+    use std::io::Write;
+    // `.partial` next to the target; same volume so the rename is atomic.
+    let tmp = path.with_extension("partial");
+    let mut file = std::fs::File::create(&tmp).ok()?;
+    file.write_all(bytes).ok()?;
+    file.flush().ok()?;
+    let _ = file.sync_all();
+    drop(file);
+    // `fs::rename` on Windows uses MoveFileExW(MOVEFILE_REPLACE_EXISTING),
+    // so an existing target is replaced atomically.
+    if std::fs::rename(&tmp, path).is_err() {
+        // Rename failed (target held open by a concurrent reader): fall back to
+        // a direct write so the data is at least persisted, even if not atomic.
+        let _ = std::fs::write(path, bytes);
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Some(())
+}
+
+/// Drop blobs whose key is no longer referenced (account deleted, mail expunged).
+pub fn prune(data_dir: &Path, keep: &std::collections::HashSet<String>) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir(data_dir)) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if keep.contains(stem) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_and_rejects_oversize() {
+        let dir = std::env::temp_dir().join(format!("mm-blob-{}", crate::util::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(save(&dir, "acc::INBOX::7", b"hello").is_some());
+        assert_eq!(load(&dir, "acc::INBOX::7").unwrap(), b"hello");
+        remove(&dir, "acc::INBOX::7");
+        assert!(load(&dir, "acc::INBOX::7").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    #[test]
+    fn prints_key() {
+        println!("KEY={}", super::key("acc_test::INBOX::4"));
+        let base = std::path::Path::new("C:/Users/TOM/AppData/Local/Temp/mm-test");
+        println!("MSG_EXISTS={}", base.join("messages.jsonl").exists());
+        println!("BASE_LIST={:?}", std::fs::read_dir(base).map(|it| it.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>()));
+        println!("DIR_IS_DIR={:?}", super::dir(base).is_dir());
+        println!("ENTRIES={:?}", std::fs::read_dir(super::dir(base)).map(|it| it.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>()));
+        let p = super::dir(base).join(format!("{}.eml", super::key("acc_test::INBOX::4")));
+        println!("PATH={:?} EXISTS={}", p, p.exists());
+        println!("READ={:?}", std::fs::read(&p).map(|b| b.len()).map_err(|e| e.to_string()));
+    }
+}

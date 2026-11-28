@@ -1,0 +1,161 @@
+# Cloud build for the Windows installers.
+#
+# Why this exists: Tauri's CLI (`cargo install tauri-cli`) does not build on
+# the local MinGW / x86_64-pc-windows-gnu toolchain, so `tauri build` cannot
+# run there. GitHub's `windows-latest` runner ships MSVC + Windows SDK, where
+# both the CLI and the bundlers (NSIS for the setup .exe, WiX for the .msi)
+# build without any local setup.
+#
+# Triggers:
+#   - push a tag `v*` (e.g. v0.2.0)   -> draft release with the installers
+#   - manual run (workflow_dispatch)  -> draft release for the current version
+#
+# Layout note: the repo root is the Tauri "project root" (`web/` is the
+# frontend, `src-tauri/` holds the Rust crate and `tauri.conf.json`), which is
+# the standard Tauri v2 layout, so `projectPath` stays at its default.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+# Nothing here needs to write to the repo; the release is created through the
+# API with GITHUB_TOKEN, which only needs `contents: write`.
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Gate the release on the test suite. This is also the only place the MSVC
+  # target gets compiled, so a toolchain-specific breakage surfaces here
+  # instead of in a published installer.
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+
+      - name: Verify tag matches the app version
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          app="$(sed -n 's/^version *= *"\([^"]*\)"/\1/p' src-tauri/Cargo.toml | head -n1)"
+          conf="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' src-tauri/tauri.conf.json | head -n1)"
+          echo "tag=$tag  Cargo.toml=$app  tauri.conf.json=$conf"
+          if [ "$tag" != "$app" ] || [ "$tag" != "$conf" ]; then
+            echo "::error::tag v$tag does not match the app version (Cargo.toml=$app, tauri.conf.json=$conf). Bump both before tagging."
+            exit 1
+          fi
+
+      # Each step is two commands on purpose. `generate_context!` embeds the web
+      # assets by writing them to OUT_DIR/tauri-codegen-assets, and tauri-codegen
+      # (2.7.6) does `if !path.exists() { File::create(path) }`. All compilation
+      # units of the crate share that OUT_DIR, so when `--all-targets` compiles
+      # e.g. the lib and its unit-test harness in parallel on a cold tree, both
+      # can decide to create the same file and the loser dies with "Access is
+      # denied (os error 5)". The first command compiles one unit at a time
+      # (the bin depends on the lib, so they never overlap) and leaves every
+      # asset file in place; the second then only finds them existing.
+      # `shell: bash` is required so a failing first command fails the step.
+      - name: Lint (warnings are errors)
+        shell: bash
+        run: |
+          cargo clippy --manifest-path src-tauri/Cargo.toml --lib --bins -- -D warnings
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      # Same pattern: `--lib` builds lib -> lib-test strictly one after the
+      # other (and runs the unit tests), then `--all-targets` adds the bin and
+      # integration tests with the assets already on disk.
+      - name: Test
+        shell: bash
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --lib
+          cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+
+      - name: Frontend syntax check (no build step, plain ES modules)
+        shell: bash
+        run: for f in web/js/*.js; do node --check "$f"; done
+
+  # Build and attach the installers to a *draft* release. Drafts are invisible
+  # to users until you click "Publish" — nothing ships by accident.
+  publish:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - name: Install Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+
+      # The frontend is plain ES modules served by Tauri (`frontendDist: ../web`,
+      # no bundler), so there is no `npm install` step. tauri-action installs the
+      # Tauri CLI itself when the project has no package.json.
+      - name: Build installers and upload to draft release
+        id: tauri
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          # Tag push: use the tag that triggered the run. Manual run: derive a
+          # tag from the app version (`__VERSION__` is replaced by tauri-action).
+          tagName: ${{ github.event_name == 'push' && github.ref_name || 'v__VERSION__' }}
+          releaseName: 'MailMuse v__VERSION__'
+          releaseBody: |
+            Windows installers built by GitHub Actions from ${{ github.sha }}.
+
+            | File | What it is |
+            | --- | --- |
+            | `MailMuse_<version>_x64-setup.exe` | NSIS setup, per-user install, no admin needed |
+            | `MailMuse_<version>_x64_en-US.msi` | WiX MSI, for managed / enterprise deployment |
+
+            Both need the Microsoft Edge WebView2 runtime; the installers fetch it
+            automatically if it is missing. Data lives in `%APPDATA%\MailMuse`.
+          releaseDraft: true
+          prerelease: false
+          # No in-app updater is configured, so do not generate `latest.json`.
+          # (May be flipped to `true` once tauri-plugin-updater is wired up.)
+          uploadUpdaterJson: false
+          # Targets come from tauri.conf.json `bundle.targets` (["msi", "nsis"]).
+          # Pass `--target x86_64-pc-windows-msvc` explicitly so the artifact
+          # names carry the triple and the build never depends on the runner's
+          # default host target.
+          args: '--target x86_64-pc-windows-msvc'
+
+      - name: Summary
+        if: success()
+        shell: bash
+        run: |
+          {
+            echo "### MailMuse v${{ steps.tauri.outputs.appVersion }}"
+            echo ""
+            echo "Draft release: ${{ steps.tauri.outputs.releaseHtmlUrl }}"
+            echo ""
+            echo '```'
+            echo "${{ steps.tauri.outputs.artifactPaths }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,371 @@
+//! Account lifecycle + credential resolution.
+//!
+//! Every transport asks this module for a credential, so token refresh happens
+//! in exactly one place and a rotated refresh token is persisted immediately.
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::auth;
+use crate::error::{ApiError, ApiResult};
+use crate::mail::imap::Credential;
+use crate::mail::providers;
+use crate::model::{Account, OauthTokens};
+use crate::state::AppState;
+use crate::util::{new_id, now_iso, now_ms};
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewAccount {
+    pub provider_id: String,
+    pub email: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub transport: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+    #[serde(default)]
+    pub imap_host: Option<String>,
+    #[serde(default)]
+    pub imap_port: Option<u16>,
+    #[serde(default)]
+    pub smtp_host: Option<String>,
+    #[serde(default)]
+    pub smtp_port: Option<u16>,
+    #[serde(default)]
+    pub smtp_secure: Option<bool>,
+    #[serde(default)]
+    pub smtp_plain: Option<bool>,
+    #[serde(default)]
+    pub insecure_tls: Option<bool>,
+    #[serde(default)]
+    pub pop3_host: Option<String>,
+    #[serde(default)]
+    pub pop3_port: Option<u16>,
+    #[serde(default)]
+    pub ews_url: Option<String>,
+}
+
+pub fn list(state: &AppState) -> Vec<Value> {
+    let mut accounts = state.store.accounts.all();
+    accounts.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    accounts.iter().map(|a| a.to_public()).collect()
+}
+
+pub fn get(state: &AppState, id: &str) -> ApiResult<Account> {
+    state.store.accounts.get(id).ok_or_else(|| ApiError::not_found("账号不存在"))
+}
+
+pub fn create(state: &AppState, input: NewAccount) -> ApiResult<Account> {
+    let preset = providers::provider_by_id(&input.provider_id);
+    let email = input.email.trim().to_lowercase();
+    if !email.contains('@') {
+        return Err(ApiError::bad("请输入有效的邮箱地址"));
+    }
+    if let Some(existing) = state
+        .store
+        .accounts
+        .all()
+        .into_iter()
+        .find(|a| a.email.eq_ignore_ascii_case(&email) && a.provider_id == input.provider_id)
+    {
+        return Ok(existing);
+    }
+
+    let mut imap = preset.imap.clone();
+    if let Some(host) = input.imap_host.filter(|h| !h.trim().is_empty()) {
+        imap.host = host;
+    }
+    if let Some(port) = input.imap_port.filter(|p| *p > 0) {
+        imap.port = port;
+    }
+    let mut smtp = preset.smtp.clone();
+    if let Some(host) = input.smtp_host.filter(|h| !h.trim().is_empty()) {
+        smtp.host = host;
+    }
+    if let Some(port) = input.smtp_port.filter(|p| *p > 0) {
+        smtp.port = port;
+    }
+    if let Some(secure) = input.smtp_secure {
+        smtp.secure = secure;
+    }
+    if let Some(plain) = input.smtp_plain {
+        smtp.plain = plain;
+    }
+    let insecure_tls = input.insecure_tls.unwrap_or(false);
+    if insecure_tls {
+        imap.insecure = true;
+        smtp.insecure = true;
+    }
+    let mut pop3 = preset.pop3.clone();
+    pop3.insecure = insecure_tls;
+    if let Some(host) = input.pop3_host.filter(|h| !h.trim().is_empty()) {
+        pop3.host = host;
+    }
+    if let Some(port) = input.pop3_port.filter(|p| *p > 0) {
+        pop3.port = port;
+    }
+    let mut ews = preset.ews.clone();
+    if let Some(url) = input.ews_url.filter(|u| !u.trim().is_empty()) {
+        ews.url = url;
+    }
+
+    let transport = input
+        .transport
+        .filter(|t| ["imap", "pop3", "ews", "mapi"].contains(&t.as_str()))
+        .unwrap_or_else(|| {
+            if preset.capabilities.iter().any(|c| c == "imap") && !imap.host.is_empty() {
+                "imap".into()
+            } else if !ews.url.is_empty() {
+                "ews".into()
+            } else if !pop3.host.is_empty() {
+                "pop3".into()
+            } else {
+                "imap".into()
+            }
+        });
+
+    let account = Account {
+        id: new_id("acc_"),
+        provider_id: preset.id.clone(),
+        email,
+        display_name: input.display_name.unwrap_or_default(),
+        auth: preset.auth.clone(),
+        username: input.username.filter(|u| !u.trim().is_empty()).unwrap_or_default(),
+        password: input.password.unwrap_or_default(),
+        oauth: None,
+        oauth_provider: preset.oauth.clone(),
+        imap,
+        smtp,
+        pop3,
+        ews,
+        transport,
+        capabilities: preset.capabilities.clone(),
+        color: preset.color.clone(),
+        signature: input.signature.unwrap_or_default(),
+        last_sync_at: None,
+        status: "ok".into(),
+        status_message: String::new(),
+        created_at: now_iso(),
+    };
+
+    state.store.accounts.put(account.clone()).map_err(ApiError::from)?;
+    Ok(account)
+}
+
+pub fn update(state: &AppState, id: &str, patch: Value) -> ApiResult<Account> {
+    let mut account = get(state, id)?;
+    if let Some(v) = patch.get("displayName").and_then(|v| v.as_str()) {
+        account.display_name = v.to_string();
+    }
+    if let Some(v) = patch.get("signature").and_then(|v| v.as_str()) {
+        account.signature = v.to_string();
+    }
+    if let Some(v) = patch.get("password").and_then(|v| v.as_str()) {
+        if !v.is_empty() {
+            account.password = v.to_string();
+        }
+    }
+    if let Some(v) = patch.get("username").and_then(|v| v.as_str()) {
+        account.username = v.to_string();
+    }
+    if let Some(v) = patch.get("transport").and_then(|v| v.as_str()) {
+        if ["imap", "pop3", "ews"].contains(&v) {
+            account.transport = v.to_string();
+        }
+    }
+    if let Some(v) = patch.get("color").and_then(|v| v.as_str()) {
+        account.color = v.to_string();
+    }
+    state.store.accounts.put(account.clone()).map_err(ApiError::from)?;
+    Ok(account)
+}
+
+pub fn remove(state: &AppState, id: &str) -> ApiResult<()> {
+    get(state, id)?;
+    state.store.accounts.delete(id).map_err(ApiError::from)?;
+    // Collect every message id first, then delete them in one batch (one file
+    // open + one fsync) instead of one tombstone write per message — a large
+    // mailbox otherwise spent seconds opening and syncing the jsonl file in a
+    // tight loop.
+    let messages = state.store.messages_for_account(id);
+    let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
+    let _ = state.store.messages.delete_many(&ids);
+    for message in &messages {
+        crate::blob::remove(&state.data_dir, &message.id);
+    }
+    // Sweep any blob left behind by a message that is no longer indexed.
+    let live: std::collections::HashSet<String> = state
+        .store
+        .messages
+        .all()
+        .iter()
+        .filter(|m| !m.attachments.is_empty())
+        .map(|m| crate::blob::key_of(&m.id))
+        .collect();
+    let _ = crate::blob::prune(&state.data_dir, &live);
+    Ok(())
+}
+
+/// Resolve (and if needed refresh) the credential a transport should use.
+pub async fn credential(state: &AppState, account: &Account) -> ApiResult<Credential> {
+    if account.auth != "oauth2" {
+        if account.password.is_empty() {
+            return Err(ApiError::unauthorized("该账号没有保存密码，请重新填写"));
+        }
+        return Ok(Credential::Password(account.password.clone()));
+    }
+
+    // Fast path: cached token still fresh — no network, no lock.
+    let tokens = account.oauth.clone().unwrap_or_default();
+    if tokens.is_fresh() {
+        return Ok(Credential::OAuth(tokens.access_token));
+    }
+
+    // Slow path: refresh. Serialise per account so two concurrent callers
+    // (IDLE watcher + manual sync) do not both hit the refresh endpoint —
+    // rotating refresh tokens (Google, Microsoft) would let the second call
+    // invalidate the token the first call just minted.
+    let lock = state.refresh_lock(&account.id);
+    let _guard = lock.lock().await;
+
+    // Re-read after acquiring the lock: a concurrent caller that won the lock
+    // first may have already refreshed and persisted the new token.
+    if let Some(refreshed) = state.store.accounts.get(&account.id) {
+        if let Some(t) = &refreshed.oauth {
+            if t.is_fresh() {
+                return Ok(Credential::OAuth(t.access_token.clone()));
+            }
+        }
+    }
+
+    let Some(refresh_token) = tokens.refresh_token.clone().filter(|t| !t.is_empty()) else {
+        return Err(ApiError::unauthorized("登录已过期，请重新授权该账号"));
+    };
+    let provider = account
+        .oauth_provider
+        .clone()
+        .or_else(|| providers::provider_by_id(&account.provider_id).oauth)
+        .ok_or_else(|| ApiError::bad("该账号缺少 OAuth 提供方信息"))?;
+
+    match auth::refresh(&state.http, &provider, &refresh_token).await {
+        Ok(fresh) => {
+            let mut updated = account.clone();
+            updated.oauth = Some(OauthTokens {
+                access_token: fresh.access_token.clone(),
+                refresh_token: fresh.refresh_token.or(Some(refresh_token)),
+                expires_at: fresh.expires_at,
+                scope: fresh.scope,
+            });
+            updated.status = "ok".into();
+            updated.status_message.clear();
+            let _ = state.store.accounts.put(updated);
+            Ok(Credential::OAuth(fresh.access_token))
+        }
+        Err(err) => {
+            let mut failed = account.clone();
+            failed.status = "auth-error".into();
+            failed.status_message = err.clone();
+            let _ = state.store.accounts.put(failed);
+            Err(ApiError::unauthorized(format!("刷新令牌失败，请重新登录：{err}")))
+        }
+    }
+}
+
+/// Called from the OAuth callback once tokens and profile are known.
+pub fn upsert_oauth_account(
+    state: &AppState,
+    provider: &str,
+    tokens: OauthTokens,
+    profile: Option<Value>,
+    fallback_email: Option<&str>,
+) -> ApiResult<Account> {
+    let email = profile
+        .as_ref()
+        .and_then(|p| {
+            p.get("email")
+                .or_else(|| p.get("preferred_username"))
+                .or_else(|| p.get("upn"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::to_string)
+        .or_else(|| fallback_email.map(str::to_string))
+        .ok_or_else(|| ApiError::bad("OAuth 未返回邮箱地址，无法创建账号"))?;
+
+    let provider_id = if provider == "google" { "gmail" } else { "microsoft" };
+    let preset = providers::provider_by_id(provider_id);
+
+    let mut account = state
+        .store
+        .accounts
+        .all()
+        .into_iter()
+        .find(|a| a.email.eq_ignore_ascii_case(&email) && a.provider_id == provider_id)
+        .unwrap_or_else(|| Account {
+            id: new_id("acc_"),
+            provider_id: preset.id.clone(),
+            email: email.clone(),
+            display_name: String::new(),
+            auth: "oauth2".into(),
+            username: email.clone(),
+            password: String::new(),
+            oauth: None,
+            oauth_provider: preset.oauth.clone(),
+            imap: preset.imap.clone(),
+            smtp: preset.smtp.clone(),
+            pop3: preset.pop3.clone(),
+            ews: preset.ews.clone(),
+            transport: "imap".into(),
+            capabilities: preset.capabilities.clone(),
+            color: preset.color.clone(),
+            signature: String::new(),
+            last_sync_at: None,
+            status: "ok".into(),
+            status_message: String::new(),
+            created_at: now_iso(),
+        });
+
+    account.auth = "oauth2".into();
+    account.oauth = Some(tokens);
+    account.oauth_provider = Some(provider.to_string());
+    account.status = "ok".into();
+    account.status_message.clear();
+    if account.display_name.is_empty() {
+        account.display_name = profile
+            .as_ref()
+            .and_then(|p| p.get("name").and_then(|v| v.as_str()))
+            .unwrap_or_else(|| email.split('@').next().unwrap_or("me"))
+            .to_string();
+    }
+
+    state.store.accounts.put(account.clone()).map_err(ApiError::from)?;
+    Ok(account)
+}
+
+/// Human-readable shape of the OAuth redirect. The real port is picked when a
+/// sign-in starts (`api::oauth_start` binds `127.0.0.1:0`), so this is a pattern
+/// for display and documentation, never a URL to register verbatim.
+pub const OAUTH_REDIRECT_PATTERN: &str = "http://127.0.0.1:<随机空闲端口>/callback";
+
+pub fn oauth_state_summary(_state: &AppState) -> Value {
+    json!({
+        "redirectUri": OAUTH_REDIRECT_PATTERN,
+        "redirectUriDynamic": true,
+        "providers": auth::availability(),
+        "note": "桌面版使用一次性本地回环端口接收回调，无需常驻端口。"
+    })
+}
+
+#[allow(dead_code)]
+pub fn expiring_soon(account: &Account) -> bool {
+    account
+        .oauth
+        .as_ref()
+        .map(|t| t.expires_at > 0 && t.expires_at < now_ms() + 5 * 60 * 1000)
+        .unwrap_or(false)
+}

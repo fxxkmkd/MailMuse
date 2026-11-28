@@ -1,0 +1,209 @@
+/**
+ * API client — Tauri IPC first, demo fallback.
+ *
+ * Two transports share one `api(path, options)` surface so `app.js` never has
+ * to care which one is active:
+ *
+ *   1. Tauri (desktop app): `window.__TAURI__.core.invoke(command, args)`. No
+ *      HTTP, no build step, no bundler — the webview talks straight to the
+ *      Rust commands registered in `generate_handler!`.
+ *   2. Demo (plain browser, or `?demo=1`): the in-memory `demo.js` backend with
+ *      the exact same response shapes, labelled in the UI so it is never
+ *      mistaken for real data.
+ *
+ * There is deliberately no `import { invoke } from '@tauri-apps/api/core'` —
+ * that would need a bundler. The Tauri window is configured with
+ * `withGlobalTauri: true`, so the runtime is injected as `window.__TAURI__`.
+ */
+
+import { DEMO } from './demo.js';
+
+const isTauri = Boolean(window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
+const forceDemo = new URLSearchParams(location.search).has('demo');
+
+export const runtime = {
+  demo: forceDemo || !isTauri,
+  tauri: isTauri && !forceDemo,
+  base: '',
+  lastError: '',
+};
+
+/**
+ * Map a REST-style path + verb to a Tauri command name and its argument
+ * object. Keys are camelCase everywhere, matching the Rust `rename_all =
+ * "camelCase"` request structs, so `serde` deserialises them unchanged.
+ */
+function toCommand(path, { method = 'GET', body, query } = {}) {
+  const p = path.split('?')[0].replace(/^\/+|\/+$/g, '');
+  const q = query || {};
+
+  const table = {
+    // bootstrap / meta
+    bootstrap: ['bootstrap', {}],
+    health: ['health', {}],
+    stats: ['stats', {}],
+
+    // oauth
+    'oauth/start': ['oauth_start', { provider: q.provider, loginHint: q.loginHint }],
+
+    // accounts (GET /accounts → list_accounts, POST → create_account)
+    accounts: [
+      method === 'POST' ? 'create_account' : 'list_accounts',
+      method === 'POST' ? body || {} : {},
+    ],
+
+    // mail
+    'mail/threads': [
+      'list_threads',
+      {
+        accountId: q.accountId,
+        folder: q.folder,
+        q: q.q,
+        limit: q.limit,
+        offset: q.offset,
+        unread: q.unread === 'true' ? true : q.unread === 'false' ? false : undefined,
+        starred: q.starred === 'true' ? true : q.starred === 'false' ? false : undefined,
+      },
+    ],
+    'mail/thread': ['get_thread', { accountId: q.accountId, id: q.id }],
+    'mail/flags': ['set_flags', body || {}],
+    'mail/move': ['move_message', body || {}],
+    'mail/send': ['send_mail', body || {}],
+
+    // attachments
+    attachments: ['get_attachment', { messageId: q.messageId, index: q.index, inline: q.inline }],
+    'mail/raw': ['download_raw', { messageId: q.messageId }],
+    'mail/attachment/save': ['save_attachment', { messageId: q.messageId, index: q.index }],
+    'mail/attachment/open': ['open_attachment', { messageId: q.messageId, index: q.index }],
+    'mail/raw/save': ['save_raw', { messageId: q.messageId }],
+
+    // drafts
+    drafts: ['list_drafts', {}],
+    'mail/draft': ['save_draft', body || {}],
+
+    // settings
+    settings: [method === 'PUT' ? 'put_settings' : 'get_settings', method === 'PUT' ? body || {} : {}],
+
+    // ai
+    'ai/summary': ['ai_summary', body || {}],
+    'ai/tasks': ['ai_tasks', body || {}],
+    'ai/draft': ['ai_draft', body || {}],
+    'ai/search': ['ai_search', body || {}],
+    'ai/compose': ['ai_compose', body || {}],
+    'ai/test': ['ai_test', {}],
+    'ai/models': ['ai_models', { provider: q.provider }],
+
+    // translation
+    translate: ['translate_text', body || {}],
+  };
+
+  // Dynamic single-segment routes like `accounts/:id/sync`.
+  const seg = p.split('/');
+  if (seg[0] === 'accounts' && seg.length === 3) {
+    const id = seg[1];
+    const verb = seg[2];
+    if (verb === 'sync') return ['sync_account_cmd', { id }];
+    if (verb === 'test') return ['test_account', { id }];
+    if (verb === 'folders') return ['folders', { id }];
+  }
+  if (seg[0] === 'accounts' && seg.length === 2 && method === 'DELETE') {
+    return ['delete_account', { id: seg[1] }];
+  }
+  // `PATCH /accounts/:id` edits displayName / signature / password.
+  if (seg[0] === 'accounts' && seg.length === 2 && method === 'PATCH') {
+    return ['patch_account', { id: seg[1], body: body || {} }];
+  }
+
+  if (table[p]) return table[p];
+  throw new Error(`未知的接口：${path}`);
+}
+
+async function invokeCommand(command, args) {
+  const core = window.__TAURI__.core;
+  try {
+    return await core.invoke(command, args);
+  } catch (err) {
+    // Tauri rejects with a string (the ApiError message) or an object. Either
+    // way, surface a normal Error carrying a `.status` where available so the
+    // rest of `app.js` (`err.message`, `err.status`) keeps working unchanged.
+    if (typeof err === 'string') {
+      const error = new Error(err);
+      error.status = 500;
+      throw error;
+    }
+    if (err && typeof err === 'object') {
+      const message = err.message || err.error || String(err);
+      const error = new Error(message);
+      error.status = err.status || err.code || 500;
+      throw error;
+    }
+    throw err;
+  }
+}
+
+async function live(path, options) {
+  const [command, args] = toCommand(path, options);
+  return invokeCommand(command, args);
+}
+
+export async function api(path, options = {}) {
+  if (runtime.demo) return demoHandler(path, options);
+  try {
+    return await live(path, options);
+  } catch (err) {
+    // A transport-level failure (webview not ready) is the only reason to fall
+    // back to demo; genuine domain errors must propagate.
+    if (err && err.transport) {
+      runtime.demo = true;
+      runtime.lastError = err.message;
+      document.documentElement.dataset.demo = 'true';
+      return demoHandler(path, options);
+    }
+    throw err;
+  }
+}
+
+export async function boot() {
+  if (forceDemo) {
+    document.documentElement.dataset.demo = 'true';
+    runtime.demo = true;
+    return demoHandler('/bootstrap');
+  }
+  if (!isTauri) {
+    runtime.demo = true;
+    document.documentElement.dataset.demo = 'true';
+    return demoHandler('/bootstrap');
+  }
+  try {
+    const data = await invokeCommand('bootstrap', {});
+    runtime.demo = false;
+    return data;
+  } catch (err) {
+    runtime.demo = true;
+    runtime.lastError = err.message;
+    document.documentElement.dataset.demo = 'true';
+    return demoHandler('/bootstrap');
+  }
+}
+
+/* ------------------------------------------------------------- demo router */
+
+async function demoHandler(path, { method = 'GET', body, query } = {}) {
+  await new Promise((r) => setTimeout(r, 220 + Math.random() * 320));
+  const key = path.split('?')[0].replace(/^\//, '');
+  const entries = DEMO.routes();
+  let handler = entries[key];
+  if (!handler) {
+    // Support ":id" style routes such as accounts/:id/test
+    for (const [pattern, fn] of Object.entries(entries)) {
+      if (!pattern.includes(':')) continue;
+      const regex = new RegExp(`^${pattern.replace(/:[^/]+/g, '[^/]+')}$`);
+      if (regex.test(key)) {
+        handler = fn;
+        break;
+      }
+    }
+  }
+  if (!handler) throw new Error(`演示模式不支持 ${path}`);
+  return handler({ method, body, query });
+}

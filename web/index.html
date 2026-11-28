@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="system">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MailMuse — 本地优先的智能邮箱</title>
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+
+<svg class="sprite" aria-hidden="true">
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4.3-4.3"/></symbol>
+  <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 6.5l4 4"/></symbol>
+  <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M4 13h4l1.5 3h5L16 13h4"/><path d="M5.5 5h13l1.5 8v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-5l1.5-8z"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.6l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.8-5.2 2.8 1-5.8L3.5 9.8l5.9-.9L12 3.6z"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-3-6-7-2z"/></symbol>
+  <symbol id="i-draft" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/><path d="M9 12h6M9 16h4"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/><path d="M10 11v6M14 11v6"/></symbol>
+  <symbol id="i-spam" viewBox="0 0 24 24"><path d="M12 3l9 16H3L12 3z"/><path d="M12 9v5M12 16.5v.5"/></symbol>
+  <symbol id="i-archive" viewBox="0 0 24 24"><path d="M3 5h18v4H3zM5 9v10h14V9"/><path d="M10 13h4"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2 2 2 0 1 1-4 0 1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.7 1.7 0 0 0 3 15a2 2 0 1 1 0-4 1.7 1.7 0 0 0 1.5-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.7 1.7 0 0 0 10 4a2 2 0 1 1 4 0 1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.7 1.7 0 0 0 21 11a2 2 0 1 1 0 4z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18" cy="12" r="1.6"/></symbol>
+  <symbol id="i-reply" viewBox="0 0 24 24"><path d="M9 7L4 12l5 5"/><path d="M4 12h9a6 6 0 0 1 6 6v1"/></symbol>
+  <symbol id="i-forward" viewBox="0 0 24 24"><path d="M15 7l5 5-5 5"/><path d="M20 12h-9a6 6 0 0 0-6 6v1"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></symbol>
+  <symbol id="i-tasks" viewBox="0 0 24 24"><path d="M4 6.5l1.8 1.8L9 5"/><path d="M4 16.5l1.8 1.8L9 15"/><path d="M12 7h8M12 17h8"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5c2.4 2.3 3.6 5.3 3.6 8.5s-1.2 6.2-3.6 8.5c-2.4-2.3-3.6-5.3-3.6-8.5S9.6 5.8 12 3.5z"/></symbol>
+  <symbol id="i-speaker" viewBox="0 0 24 24"><path d="M4 9.5h3L12 5v14l-5-4.5H4z"/><path d="M16 9a4.5 4.5 0 0 1 0 6"/><path d="M18.5 6.5a8 8 0 0 1 0 11"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0"/><path d="M12 18v3M9 21h6"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M19 12H5M11 6l-6 6 6 6"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 6.3"/><path d="M20 5v6h-6"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+  <symbol id="i-attach" viewBox="0 0 24 24"><path d="M20 11.5l-8.2 8.2a5 5 0 0 1-7-7l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8"/></symbol>
+  <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 5.2a3.5 3.5 0 0 1 0 6.6M17 14.2c2.3.8 4 3 4 5.8"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v5.5M12 16.4v.6"/></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2L5 13h5l-1 9 8-11h-5l1-9z"/></symbol>
+  <symbol id="i-doc" viewBox="0 0 24 24"><path d="M6 3.5h8l4 4V20a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 20V3.5z"/><path d="M14 3.5V8h4"/><path d="M9 13h6M9 16.5h6"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11"/><path d="M7.5 10.5L12 15l4.5-4.5"/><path d="M4.5 19.5h15"/></symbol>
+</svg>
+
+<header class="topbar">
+  <button class="icon-btn" id="btn-nav" title="折叠导航"><svg><use href="#i-menu"/></svg></button>
+  <a class="brand" href="#" aria-label="MailMuse 首页">
+    <span class="brand-mark">M</span>
+    <span class="brand-name">MailMuse</span>
+  </a>
+
+  <div class="searchbox" id="searchbox">
+    <svg class="searchbox-icon"><use href="#i-search"/></svg>
+    <input id="search" type="search" placeholder="搜索邮件（支持 from:  subject:  has:attachment  is:unread）" autocomplete="off" spellcheck="false">
+    <button class="chip-ai" id="btn-ai-search" title="用模型做语义检索">
+      <svg><use href="#i-spark"/></svg><span>智能检索</span>
+    </button>
+    <kbd class="search-kbd">/</kbd>
+  </div>
+
+  <div class="topbar-right">
+    <button class="icon-btn" id="btn-theme" title="切换明暗模式"><svg><use href="#i-sun"/></svg></button>
+    <button class="icon-btn" id="btn-voice-global" title="语音朗读设置"><svg><use href="#i-speaker"/></svg></button>
+    <button class="icon-btn" id="btn-refresh" title="同步全部账号"><svg><use href="#i-refresh"/></svg></button>
+    <button class="icon-btn" id="btn-settings" title="设置"><svg><use href="#i-settings"/></svg></button>
+    <button class="avatar" id="btn-account" title="账号">M</button>
+  </div>
+</header>
+
+<div class="app" id="app">
+
+  <aside class="rail" id="rail">
+    <button class="compose-btn" id="btn-compose"><svg><use href="#i-pencil"/></svg><span>写邮件</span></button>
+
+    <nav class="folders" id="folders">
+      <button class="folder" data-folder="inbox"><svg><use href="#i-inbox"/></svg><span>收件箱</span><em class="count" data-count="inbox"></em></button>
+      <button class="folder" data-folder="starred"><svg><use href="#i-star"/></svg><span>已加星标</span><em class="count" data-count="starred"></em></button>
+      <button class="folder" data-folder="snoozed"><svg><use href="#i-clock"/></svg><span>稍后处理</span></button>
+      <button class="folder" data-folder="sent"><svg><use href="#i-send"/></svg><span>已发送</span></button>
+      <button class="folder" data-folder="drafts"><svg><use href="#i-draft"/></svg><span>草稿</span></button>
+      <button class="folder" data-folder="archive"><svg><use href="#i-archive"/></svg><span>归档</span></button>
+      <button class="folder" data-folder="spam"><svg><use href="#i-spam"/></svg><span>垃圾邮件</span></button>
+      <button class="folder" data-folder="trash"><svg><use href="#i-trash"/></svg><span>已删除</span></button>
+    </nav>
+
+    <div class="rail-section">
+      <div class="rail-title">账号</div>
+      <div id="account-list" class="account-list"></div>
+      <button class="rail-add" id="btn-add-account"><svg><use href="#i-plus"/></svg><span>添加账号</span></button>
+    </div>
+
+    <div class="rail-footer">
+      <div class="engine-status" id="engine-status">
+        <span class="dot"></span><span class="engine-text">未配置模型</span>
+      </div>
+      <div class="engine-status on live-status" id="live-status" hidden title="IMAP IDLE 长连接在线，新邮件会立即出现">
+        <span class="dot"></span><span class="engine-text">实时推送已连接</span>
+      </div>
+    </div>
+  </aside>
+
+  <main class="mail" id="mail">
+    <section class="list-pane" id="list-pane">
+      <div class="list-toolbar">
+        <label class="checkbox"><input type="checkbox" id="select-all"><span></span></label>
+        <button class="icon-btn sm" id="btn-refresh-list" title="刷新"><svg><use href="#i-refresh"/></svg></button>
+        <button class="icon-btn sm" id="btn-mark-read" title="全部标为已读"><svg><use href="#i-check"/></svg></button>
+        <span class="spacer"></span>
+        <span class="list-meta" id="list-meta"></span>
+      </div>
+      <div class="ai-banner" id="ai-banner" hidden>
+        <svg><use href="#i-spark"/></svg>
+        <div><strong>模型检索结果</strong><p id="ai-answer"></p></div>
+        <button class="icon-btn sm" id="btn-ai-clear"><svg><use href="#i-close"/></svg></button>
+      </div>
+      <div class="thread-list" id="thread-list"></div>
+      <div class="list-empty" id="list-empty" hidden>
+        <div class="empty-art">
+          <svg><use href="#i-inbox"/></svg>
+        </div>
+        <h3 id="empty-title">收件箱是空的</h3>
+        <p id="empty-hint">添加一个账号并同步，或者打开演示数据看看界面。</p>
+        <button class="btn-ghost" id="btn-demo">载入演示邮件</button>
+      </div>
+    </section>
+
+    <section class="reader" id="reader" hidden>
+      <div class="reader-main">
+      <div class="reader-toolbar">
+        <button class="icon-btn" id="btn-back" title="返回列表"><svg><use href="#i-back"/></svg></button>
+        <button class="icon-btn" id="btn-archive" title="归档 (e)"><svg><use href="#i-archive"/></svg></button>
+        <button class="icon-btn" id="btn-trash" title="删除 (#)"><svg><use href="#i-trash"/></svg></button>
+        <button class="icon-btn" id="btn-unread" title="标为未读"><svg><use href="#i-inbox"/></svg></button>
+        <span class="divider"></span>
+        <button class="icon-btn" id="btn-ai-panel" title="AI 助手"><svg><use href="#i-spark"/></svg></button>
+        <button class="icon-btn" id="btn-translate" title="翻译整封邮件"><svg><use href="#i-globe"/></svg></button>
+        <button class="icon-btn" id="btn-speak" title="朗读"><svg><use href="#i-speaker"/></svg></button>
+        <button class="icon-btn" id="btn-export-eml" title="导出原始邮件 (.eml)"><svg><use href="#i-download"/></svg></button>
+        <span class="spacer"></span>
+        <button class="icon-btn" id="btn-reply" title="回复 (r)"><svg><use href="#i-reply"/></svg></button>
+        <button class="icon-btn" id="btn-forward" title="转发"><svg><use href="#i-forward"/></svg></button>
+      </div>
+
+      <div class="reader-scroll" id="reader-scroll">
+        <div class="thread-head" id="thread-head"></div>
+        <div class="thread-messages" id="thread-messages"></div>
+
+        <div class="quick-reply" id="quick-reply">
+          <div class="qr-row">
+            <button class="qr-pill" data-reply="reply"><svg><use href="#i-reply"/></svg>回复</button>
+            <button class="qr-pill" data-reply="reply-all"><svg><use href="#i-users"/></svg>回复全部</button>
+            <button class="qr-pill" data-reply="forward"><svg><use href="#i-forward"/></svg>转发</button>
+          </div>
+        </div>
+      </div>
+      </div>
+
+      <aside class="ai-panel" id="ai-panel" hidden>
+        <div class="ai-panel-head">
+          <div class="ai-tabs">
+            <button class="ai-tab active" data-tab="summary">摘要</button>
+            <button class="ai-tab" data-tab="tasks">待办</button>
+            <button class="ai-tab" data-tab="draft">草稿</button>
+          </div>
+          <button class="icon-btn sm" id="btn-ai-close"><svg><use href="#i-close"/></svg></button>
+        </div>
+        <div class="ai-panel-body" id="ai-panel-body"></div>
+      </aside>
+    </section>
+  </main>
+</div>
+
+<!-- compose -->
+<div class="compose" id="compose" hidden>
+  <div class="compose-head">
+    <span id="compose-title">新邮件</span>
+    <div class="compose-head-actions">
+      <button class="icon-btn sm" id="btn-compose-ai" title="AI 润色 / 续写"><svg><use href="#i-spark"/></svg></button>
+      <button class="icon-btn sm" id="btn-compose-min" title="收起"><svg><use href="#i-chevron" style="transform:rotate(90deg)"/></svg></button>
+      <button class="icon-btn sm" id="btn-compose-close" title="关闭"><svg><use href="#i-close"/></svg></button>
+    </div>
+  </div>
+  <div class="compose-body">
+    <div class="compose-field"><label>收件人</label><input id="compose-to" placeholder="姓名或邮箱，逗号分隔"></div>
+    <div class="compose-field"><label>主题</label><input id="compose-subject" placeholder="主题"></div>
+    <div class="compose-field"><label>抄送</label><input id="compose-cc" placeholder="可选"></div>
+    <textarea id="compose-body" class="compose-text" placeholder="写点什么…（⌘/Ctrl + Enter 发送，麦克风可语音输入）"></textarea>
+    <div class="compose-files" id="compose-files" hidden></div>
+    <div class="compose-ai-hint" id="compose-ai-hint" hidden></div>
+  </div>
+  <input type="file" id="compose-file" multiple hidden>
+  <div class="compose-foot">
+    <button class="send-btn" id="btn-send">发送<svg><use href="#i-send"/></svg></button>
+    <button class="icon-btn sm" id="btn-compose-mic" title="语音输入"><svg><use href="#i-mic"/></svg></button>
+    <button class="icon-btn sm" id="btn-compose-attach" title="添加附件（也可直接拖文件进来）"><svg><use href="#i-attach"/></svg></button>
+    <span class="spacer"></span>
+    <span class="compose-status" id="compose-status"></span>
+  </div>
+</div>
+
+<!-- attachment preview -->
+<div class="lightbox" id="lightbox" hidden>
+  <div class="lightbox-bar">
+    <svg><use href="#i-attach"/></svg>
+    <span class="lightbox-name" id="lightbox-name"></span>
+    <span class="lightbox-size" id="lightbox-size"></span>
+    <span class="spacer"></span>
+    <a class="mini-btn" id="lightbox-download" download>下载</a>
+    <button class="icon-btn sm" id="lightbox-close" title="关闭"><svg><use href="#i-close"/></svg></button>
+  </div>
+  <div class="lightbox-stage" id="lightbox-stage"></div>
+</div>
+
+<!-- settings -->
+<div class="modal" id="settings-modal" hidden>
+  <div class="modal-card">
+    <aside class="settings-nav">
+      <h2>设置</h2>
+      <button class="settings-tab active" data-tab="accounts">账号与协议</button>
+      <button class="settings-tab" data-tab="models">AI 模型（BYOK）</button>
+      <button class="settings-tab" data-tab="translation">翻译</button>
+      <button class="settings-tab" data-tab="voice">语音</button>
+      <button class="settings-tab" data-tab="appearance">外观</button>
+      <button class="settings-tab" data-tab="about">关于</button>
+    </aside>
+    <section class="settings-body" id="settings-body"></section>
+  </div>
+</div>
+
+<div class="toast-stack" id="toasts"></div>
+<div class="voice-bar" id="voice-bar" hidden>
+  <span class="pulse"></span><span id="voice-text">正在聆听…</span>
+  <button class="icon-btn sm" id="voice-stop"><svg><use href="#i-close"/></svg></button>
+</div>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

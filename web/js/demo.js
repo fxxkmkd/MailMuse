@@ -1,0 +1,781 @@
+/**
+ * Demo dataset.
+ *
+ * Mirrors the real API shapes exactly, so every screen can be exercised without
+ * an account. AI answers here are pre-written examples, and the UI shows a
+ * "演示数据" badge so they are never mistaken for live model output.
+ */
+
+const NOW = Date.now();
+const ago = (mins) => new Date(NOW - mins * 60_000).toISOString();
+const ME = { name: '林可', email: 'ke.lin@acme.io' };
+
+const ACCOUNT = {
+  id: 'acc_demo',
+  providerId: 'gmail',
+  providerName: 'Gmail / Google Workspace',
+  providerColor: '#ea4335',
+  email: 'ke.lin@acme.io',
+  displayName: '林可',
+  auth: 'oauth2',
+  username: 'ke.lin@acme.io',
+  oauthProvider: 'google',
+  transport: 'imap',
+  capabilities: ['oauth2', 'imap', 'smtp', 'pop3'],
+  signature: '',
+  lastSyncAt: ago(3),
+  status: 'ok',
+  statusMessage: '',
+  createdAt: ago(60 * 24 * 90),
+  servers: { imap: 'imap.gmail.com:993', smtp: 'smtp.gmail.com:465', pop3: '', ews: '' },
+  credentials: { mode: 'oauth2', passwordConfigured: false, tokenValid: true },
+};
+
+const PERSON = {
+  priya: { name: 'Priya Raman', email: 'priya@acme.io' },
+  marco: { name: 'Marco Silva', email: 'marco@acme.io' },
+  dana: { name: 'Dana Whitfield', email: 'dana@acme.io' },
+  tom: { name: 'Tom Berger', email: 'tom@legal-acme.com' },
+  sofia: { name: 'Sofia Ruiz', email: 'sofia@acme.io' },
+  me: ME,
+  billing: { name: 'Northwind Billing', email: 'billing@northwind.example' },
+  alerts: { name: 'Deploy Bot', email: 'deploy@acme.io' },
+  talent: { name: 'Mira Chen', email: 'mira@acme.io' },
+  digest: { name: 'TLDR Product', email: 'hello@tldr.example' },
+  calendar: { name: 'Calendar', email: 'calendar-notification@google.com' },
+};
+
+let uid = 100;
+const msg = (from, date, text, extra = {}) => {
+  uid += 1;
+  return {
+    id: `acc_demo::INBOX::${uid}`,
+    accountId: 'acc_demo',
+    mailbox: 'INBOX',
+    uid,
+    messageId: `<demo-${uid}@acme.io>`,
+    from,
+    to: [{ name: ME.name, email: ME.email }],
+    cc: [],
+    subject: '',
+    date,
+    snippet: '',
+    text,
+    html: null,
+    flags: { seen: true, flagged: false, answered: false, draft: false, forwarded: false },
+    size: text.length + 900,
+    attachments: [],
+    labels: [],
+    folderRole: 'inbox',
+    ...extra,
+  };
+};
+
+/* --------------------------------------------------------------- main thread */
+
+const launchSubject = 'Q3 launch readiness — remaining blockers';
+const launchMessages = [
+  msg(
+    PERSON.priya,
+    ago(60 * 26),
+    `Hi all,
+
+Locking the Q3 launch to September 18. That is two weeks from Friday, so I need a go/no-go from each of you by September 10 EOD.
+
+What I need to know:
+1. Eng: is SSO ready for enterprise tenants?
+2. Security: anything outstanding on the vendor review?
+3. Legal: DPA status for the two EU pilots.
+
+Please reply in this thread so we have one source of truth. I will send a consolidated status every Monday and Thursday.
+
+— Priya`,
+    { subject: launchSubject, flags: { seen: true, flagged: true, answered: false, draft: false, forwarded: false } },
+  ),
+  msg(
+    PERSON.marco,
+    ago(60 * 24),
+    `Priya,
+
+SSO is not ready. Two enterprise tenants still fail the SAML assertion because we are missing their IdP metadata — I asked for it on Aug 12 and again on Aug 19, no reply from either side.
+
+If we get the metadata by Sept 4 I can have it in staging by Sept 8, production by Sept 11. That is a one-day buffer before your Sept 18 date, which is thin.
+
+If the metadata does not arrive, my recommendation is to launch without SSO for those two tenants and onboard them manually.
+
+Marco`,
+    { subject: `Re: ${launchSubject}` },
+  ),
+  msg(
+    PERSON.dana,
+    ago(60 * 21),
+    `Adding security's view.
+
+Two things block my sign-off:
+- SOC 2 evidence for the new transcription vendor is missing. They sent a pen-test summary but not the control matrix.
+- We still have not confirmed data residency. If any EU customer audio is processed in us-east-1, that is a GDPR problem, not a documentation problem.
+
+I need an answer on residency before I can approve. Please do not treat this as a paperwork item.
+
+Dana`,
+    { subject: `Re: ${launchSubject}` },
+  ),
+  msg(
+    PERSON.priya,
+    ago(60 * 20),
+    `Dana — decision on residency: EU customer audio stays in eu-central-1 from day one. Non-EU goes to us-east-1. I have asked infra to confirm the routing table today and will paste the link here.
+
+On SOC 2: I am escalating to the vendor's AE this afternoon and will ask for the control matrix with a Sept 9 deadline.
+
+Priya`,
+    { subject: `Re: ${launchSubject}` },
+  ),
+  msg(
+    PERSON.tom,
+    ago(60 * 18),
+    `On the DPA: the template is approved on our side as of this morning. Two EU pilots need signatures; I sent both to their legal contacts yesterday.
+
+One caveat — the signature page references the old sub-processor list. I need the final vendor list from Priya before the pilots can sign. Realistically that pushes signature to September 12.
+
+Tom`,
+    { subject: `Re: ${launchSubject}` },
+  ),
+  msg(
+    PERSON.marco,
+    ago(60 * 9),
+    `Update: SSO works in staging as of 09:20 today. Both tenants' metadata arrived Friday.
+
+Sofia is running the regression suite now. QA sign-off is the last gate on my side.
+
+Marco`,
+    { subject: `Re: ${launchSubject}` },
+  ),
+  msg(
+    PERSON.sofia,
+    ago(60 * 6),
+    `QA status: 3 P1s found, 2 fixed and verified (session timeout, CSV encoding).
+
+One still open: bulk import times out above roughly 10k rows. Root cause is a synchronous row-by-row insert. A proper fix is a batching rewrite, estimate 4–5 days including regression — which does not fit before Sept 18.
+
+I can also ship with a hard 5k cap and a clear error message. Your call, but I would not ship it silently.
+
+Sofia`,
+    { subject: `Re: ${launchSubject}` },
+  ),
+  msg(
+    PERSON.priya,
+    ago(60 * 3),
+    `Decision: we keep September 18.
+
+- Bulk import ships capped at 5,000 rows. Sofia, please make the error message explicit and link to the docs page.
+- The batching rewrite goes into the Q4 hardening epic.
+- EU residency confirmed as eu-central-1 for EU customers.
+- DPA signature target is Sept 12; if it slips we launch the two EU pilots on the existing MSA.
+
+Remaining asks before Friday:
+- Marco: release notes entry for the import cap, and confirm the Q4 ticket exists.
+- Sofia: regression sign-off by Sept 16 EOD.
+- Tom: confirmation that the MSA path is acceptable if the DPA slips.
+
+Priya`,
+    { subject: `Re: ${launchSubject}` },
+  ),
+  msg(
+    PERSON.marco,
+    ago(52),
+    `Confirmed, with one gap: I can write the release note, but I need the customer-facing wording for the cap from you — "5,000 rows per import" is fine internally, less so in the changelog.
+
+Q4 ticket exists: ENG-2841 (batching rewrite, 5 pts).
+
+Send me two sentences and I will have the notes done by Sept 15.
+
+Marco`,
+    { subject: `Re: ${launchSubject}`, flags: { seen: false, flagged: false, answered: false, draft: false, forwarded: false } },
+  ),
+];
+
+const launchHtml = `<div style="font-family:-apple-system,Segoe UI,sans-serif;font-size:14px;line-height:1.65">
+<p>Decision: we keep <strong>September 18</strong>.</p>
+<ul>
+  <li>Bulk import ships capped at <strong>5,000 rows</strong>. Sofia, please make the error message explicit and link to the docs page.</li>
+  <li>The batching rewrite goes into the Q4 hardening epic.</li>
+  <li>EU residency confirmed as <code>eu-central-1</code> for EU customers.</li>
+  <li>DPA signature target is Sept 12; if it slips we launch the two EU pilots on the existing MSA.</li>
+</ul>
+<table style="border-collapse:collapse;margin:12px 0">
+  <tr><th style="text-align:left;padding:4px 10px;border:1px solid #ddd">Owner</th><th style="text-align:left;padding:4px 10px;border:1px solid #ddd">Ask</th><th style="text-align:left;padding:4px 10px;border:1px solid #ddd">By</th></tr>
+  <tr><td style="padding:4px 10px;border:1px solid #ddd">Marco</td><td style="padding:4px 10px;border:1px solid #ddd">Release notes + Q4 ticket</td><td style="padding:4px 10px;border:1px solid #ddd">Sep 15</td></tr>
+  <tr><td style="padding:4px 10px;border:1px solid #ddd">Sofia</td><td style="padding:4px 10px;border:1px solid #ddd">Regression sign-off</td><td style="padding:4px 10px;border:1px solid #ddd">Sep 16</td></tr>
+  <tr><td style="padding:4px 10px;border:1px solid #ddd">Tom</td><td style="padding:4px 10px;border:1px solid #ddd">MSA fallback confirmation</td><td style="padding:4px 10px;border:1px solid #ddd">Sep 12</td></tr>
+</table>
+<p>— Priya</p></div>`;
+launchMessages[7].html = launchHtml;
+
+/* ------------------------------------------------------------ other threads */
+
+const threads = [
+  {
+    id: 'demo-launch',
+    accountId: 'acc_demo',
+    subject: launchSubject,
+    participants: [PERSON.priya, PERSON.marco, PERSON.dana, PERSON.tom, PERSON.sofia, ME],
+    folderRole: 'inbox',
+    labels: ['项目', 'Q3'],
+    messages: launchMessages,
+  },
+  {
+    id: 'demo-invoice',
+    accountId: 'acc_demo',
+    subject: 'Invoice NW-88213 is 12 days overdue',
+    participants: [PERSON.billing, ME],
+    folderRole: 'inbox',
+    labels: [],
+    messages: [
+      msg(
+        PERSON.billing,
+        ago(60 * 30),
+        `Hello,
+
+Invoice NW-88213 (USD 4,280.00, issued Aug 1) is now 12 days past due. Our records show no payment and no dispute on file.
+
+Please confirm the payment date, or reply with the PO number if this needs to be re-routed for approval.
+
+Accounts Receivable
+Northwind`,
+        {
+          subject: 'Invoice NW-88213 is 12 days overdue',
+          attachments: [{ filename: 'NW-88213.pdf', mime: 'application/pdf', size: 184_320 }],
+          flags: { seen: false, flagged: false, answered: false, draft: false, forwarded: false },
+        },
+      ),
+    ],
+  },
+  {
+    id: 'demo-deploy',
+    accountId: 'acc_demo',
+    subject: '[ALERT] api-gateway error rate above threshold (2.4%)',
+    participants: [PERSON.alerts],
+    folderRole: 'inbox',
+    labels: ['告警'],
+    messages: [
+      msg(
+        PERSON.alerts,
+        ago(84),
+        `api-gateway: error rate 2.4% over 5 minutes (threshold 1.0%).
+
+Top route: POST /v1/import (503, 1,208 errors)
+First seen: 20:14 UTC
+Dashboard: https://grafana.acme.io/d/api-gateway
+
+This alert repeats every 30 minutes while the condition holds.`,
+        {
+          subject: '[ALERT] api-gateway error rate above threshold (2.4%)',
+          flags: { seen: false, flagged: false, answered: false, draft: false, forwarded: false },
+        },
+      ),
+    ],
+  },
+  {
+    id: 'demo-hiring',
+    accountId: 'acc_demo',
+    subject: 'Offer approval — Staff Engineer (backend)',
+    participants: [PERSON.talent, ME],
+    folderRole: 'inbox',
+    labels: ['招聘'],
+    messages: [
+      msg(
+        PERSON.talent,
+        ago(60 * 5),
+        `Hi Ke,
+
+Candidate is through the final loop with a hire recommendation from all four interviewers. Proposed offer: 180k base + 0.15% equity, start date flexible.
+
+I need your approval by Thursday so we can move before their competing offer expires on the 20th.
+
+Scorecard and comp band are in the sheet.
+
+Mira`,
+        {
+          subject: 'Offer approval — Staff Engineer (backend)',
+          attachments: [
+            { filename: 'scorecard.pdf', mime: 'application/pdf', size: 96_400 },
+            { filename: 'comp-band.xlsx', mime: 'application/vnd.ms-excel', size: 24_100 },
+          ],
+        },
+      ),
+    ],
+  },
+  {
+    id: 'demo-security',
+    accountId: 'acc_demo',
+    subject: '新设备登录提醒 / New sign-in from Chrome on Windows',
+    participants: [{ name: 'Google', email: 'no-reply@accounts.google.com' }],
+    folderRole: 'inbox',
+    labels: [],
+    messages: [
+      msg(
+        { name: 'Google', email: 'no-reply@accounts.google.com' },
+        ago(60 * 12),
+        `我们检测到您的账号在新设备上登录。
+
+设备：Chrome on Windows
+位置：Shanghai, China
+时间：今天 09:12 (GMT+8)
+
+如果这是您本人操作，无需采取任何措施。如果不是，请立即更改密码并检查账号活动。`,
+        { subject: '新设备登录提醒 / New sign-in from Chrome on Windows' },
+      ),
+    ],
+  },
+  {
+    id: 'demo-digest',
+    accountId: 'acc_demo',
+    subject: 'The quiet shift in developer tooling',
+    participants: [PERSON.digest],
+    folderRole: 'inbox',
+    labels: [],
+    messages: [
+      msg(
+        PERSON.digest,
+        ago(60 * 40),
+        `This week: three acquisitions nobody covered, a benchmark that changes the agent-cost conversation, and why "context engineering" replaced prompt engineering in every job post.
+
+Read time: 6 minutes.
+
+— TLDR Product`,
+        { subject: 'The quiet shift in developer tooling' },
+      ),
+    ],
+  },
+  {
+    id: 'demo-sent',
+    accountId: 'acc_demo',
+    subject: 'Re: Weekly sync — agenda',
+    participants: [ME, PERSON.marco],
+    folderRole: 'sent',
+    labels: [],
+    messages: [
+      msg(
+        ME,
+        ago(60 * 7),
+        `Agenda for Thursday:
+
+1. Import cap wording (10 min)
+2. Q4 hardening epic scope (15 min)
+3. On-call handover (5 min)
+
+I will keep it to 30 minutes.
+
+Ke`,
+        {
+          subject: 'Re: Weekly sync — agenda',
+          from: ME,
+          to: [PERSON.marco],
+          flags: { seen: true, flagged: false, answered: true, draft: false, forwarded: false },
+          folderRole: 'sent',
+          mailbox: 'Sent',
+        },
+      ),
+    ],
+  },
+];
+
+/* --------------------------------------------------------- derived helpers */
+
+const threadSummary = (t) => {
+  const last = t.messages[t.messages.length - 1];
+  const unreadCount = t.messages.filter((m) => !m.flags.seen).length;
+  return {
+    id: t.id,
+    accountId: t.accountId,
+    subject: t.subject,
+    snippet: (last.text || '').replace(/\s+/g, ' ').slice(0, 180),
+    participants: t.participants.slice(0, 4),
+    participantCount: t.participants.length,
+    lastDate: last.date,
+    firstDate: t.messages[0].date,
+    messageCount: t.messages.length,
+    unread: unreadCount > 0,
+    unreadCount,
+    starred: t.messages.some((m) => m.flags.flagged),
+    hasAttachments: t.messages.some((m) => m.attachments.length),
+    labels: t.labels,
+    folderRole: t.folderRole,
+    isLastFromMe: last.from.email === ME.email,
+  };
+};
+
+const threadDetail = (t) => ({
+  id: t.id,
+  accountId: t.accountId,
+  subject: t.subject,
+  participants: t.participants,
+  messages: t.messages.map((m) => ({ ...m, snippet: m.text.slice(0, 160) })),
+  labels: t.labels,
+  folderRole: t.folderRole,
+  unread: t.messages.some((m) => !m.flags.seen),
+  starred: t.messages.some((m) => m.flags.flagged),
+});
+
+/* --------------------------------------------------------------- AI answers */
+
+const SUMMARY = {
+  tldr:
+    '发布日期定在 9 月 18 日不变；批量导入以 5000 行为上限发布，SSO 已在预发环境跑通，等 QA 签字。剩余风险是 DPA 签署可能拖到 9 月 12 日，届时两个 EU 试点改用现有 MSA。',
+  language: 'en',
+  conclusions: [
+    '发布日保持 9 月 18 日，不再延期。',
+    '批量导入以 5000 行硬上限发布，错误提示必须明确并链接到文档页；批处理重写放进 Q4 hardening（ENG-2841）。',
+    'EU 客户音频自上线起固定在 eu-central-1 处理，非 EU 走 us-east-1。',
+    'SSO 两个企业租户的 IdP 元数据已到，预发环境 09:20 验证通过。',
+  ],
+  openQuestions: [
+    '发布说明里对「5000 行上限」的对外措辞还没定 —— Marco 需要 Priya 给两句客户可读的表述。',
+    '若 DPA 在 9 月 12 日前签不下来，改用现有 MSA 是否被法务正式确认（Tom 未回复）。',
+    '供应商 SOC 2 控制矩阵仍未提供，Dana 的安全签核处于待定状态。',
+  ],
+  deadlines: [
+    { what: 'DPA 签署完成（两个 EU 试点）', due: '2026-09-12', owner: 'Tom Berger', confidence: 'medium' },
+    { what: '发布说明与 Q4 工单（ENG-2841）确认', due: '2026-09-15', owner: 'Marco Silva', confidence: 'high' },
+    { what: '回归测试签字', due: '2026-09-16', owner: 'Sofia Ruiz', confidence: 'high' },
+    { what: '供应商 SOC 2 控制矩阵', due: '2026-09-09', owner: 'Priya Raman', confidence: 'low' },
+  ],
+  nextActionForUser: '给 Marco 两句客户可读的导入上限说明，今天发出。',
+  sentiment: 'tense',
+  topics: ['发布就绪', 'SSO', '合规', 'QA'],
+  messageCount: 9,
+  generatedAt: new Date(NOW - 30_000).toISOString(),
+};
+
+const TASKS = {
+  tasks: [
+    {
+      id: 't0',
+      title: '写给客户的导入上限说明（两句）',
+      detail: 'Marco 需要可对外发布的措辞，内部表述「5000 rows per import」不适合放进 changelog。',
+      due: '2026-09-15',
+      owner: 'me',
+      priority: 'high',
+      source: '#9',
+      done: false,
+    },
+    {
+      id: 't1',
+      title: '确认 MSA 兜底方案可接受',
+      detail: '若 DPA 9 月 12 日前未签，两个 EU 试点改用现有 MSA 发布，需要 Tom 正式确认。',
+      due: '2026-09-12',
+      owner: 'Tom Berger',
+      priority: 'high',
+      source: '#8',
+      done: false,
+    },
+    {
+      id: 't2',
+      title: '催供应商 SOC 2 控制矩阵',
+      detail: 'Dana 的安全签核依赖该文件，Priya 已升级给供应商 AE，承诺 9 月 9 日给到。',
+      due: '2026-09-09',
+      owner: 'Priya Raman',
+      priority: 'normal',
+      source: '#4',
+      done: false,
+    },
+    {
+      id: 't3',
+      title: '完成回归测试签字',
+      detail: 'Sofia 负责；除批量导入上限外，P1 已全部修复并验证。',
+      due: '2026-09-16',
+      owner: 'Sofia Ruiz',
+      priority: 'normal',
+      source: '#7',
+      done: false,
+    },
+    {
+      id: 't4',
+      title: '确认 Q4 工单 ENG-2841 已建',
+      detail: '批处理重写，5 点，进入 Q4 hardening epic。',
+      due: null,
+      owner: 'Marco Silva',
+      priority: 'low',
+      source: '#9',
+      done: false,
+    },
+  ],
+  generatedAt: new Date(NOW - 20_000).toISOString(),
+};
+
+const DRAFT = {
+  subject: `Re: ${launchSubject}`,
+  body: `Marco,
+
+Here is the customer-facing wording for the import cap:
+
+"Bulk import supports up to 5,000 rows per file in this release. Larger files will be rejected with a clear message; batched imports are planned for the Q4 hardening release."
+
+Use that verbatim in the changelog, and link the docs page from the error message.
+
+On the Q4 ticket — ENG-2841 looks right, thanks for creating it.
+
+Ke`,
+  notes: 'DPA 的兜底结论还没写进去，等 Tom 确认后再补一句。',
+  tone: 'professional',
+  generatedAt: new Date(NOW - 12_000).toISOString(),
+};
+
+const TRANSLATION = {
+  'demo-launch':
+    '决定：发布时间保持 9 月 18 日。\n\n- 批量导入以 5,000 行为上限发布。Sofia，请把错误提示写清楚，并链接到文档页。\n- 批处理重写放进 Q4 hardening epic。\n- EU 客户的数据驻留确认为 eu-central-1。\n- DPA 签署目标 9 月 12 日；如果延期，两个 EU 试点按现有 MSA 发布。\n\n周五前的剩余事项：\n- Marco：导入上限的发布说明条目，并确认 Q4 工单已建。\n- Sofia：9 月 16 日下班前给出回归签字。\n- Tom：确认 DPA 延期时走 MSA 是否可接受。\n\nPriya',
+};
+
+/* ------------------------------------------------------------------- state */
+
+const demoThreads = threads.map((t) => ({ ...t, messages: t.messages.map((m) => ({ ...m, subject: t.subject })) }));
+const settings = {
+  appearance: { theme: 'system', density: 'comfortable', readingPane: 'right', accent: '#0b57d0', fontScale: 1 },
+  ai: {
+    activeProvider: 'openai',
+    temperature: 0.3,
+    providers: {
+      openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini', keyConfigured: false, keyHint: null },
+      anthropic: { baseUrl: 'https://api.anthropic.com', model: 'claude-3-5-sonnet-latest', keyConfigured: false, keyHint: null },
+      gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.0-flash', keyConfigured: false, keyHint: null },
+      ollama: { baseUrl: 'http://127.0.0.1:11434', model: 'llama3.1', keyConfigured: false, keyHint: null },
+      compatible: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', keyConfigured: false, keyHint: null },
+    },
+    features: {
+      autoSummary: true,
+      extractTasks: true,
+      drafting: true,
+      semanticSearch: true,
+      redactPii: false,
+      maxThreadMessages: 40,
+      autoSyncMinutes: 5,
+    },
+  },
+  translation: {
+    provider: 'google-free',
+    targetLang: 'zh-CN',
+    autoTranslate: false,
+    keys: { google: { configured: false, hint: null }, microsoft: { configured: false, hint: null }, microsoftRegion: '', deepl: { configured: false, hint: null }, libretranslateUrl: 'http://localhost:5000' },
+  },
+  voice: { language: 'zh-CN', rate: 1, pitch: 1, autoSpeak: false, dictationLanguage: 'zh-CN' },
+  sync: { initialLimit: 120, markReadOnOpen: true, fetchHtml: true },
+};
+
+const AI_PROVIDERS = [
+  { id: 'openai', label: 'OpenAI', needsKey: true, defaultBaseUrl: 'https://api.openai.com/v1', suggestedModels: ['gpt-4o-mini', 'gpt-4o'], note: '官方 API。邮件正文会发送到 OpenAI。' },
+  { id: 'anthropic', label: 'Anthropic Claude', needsKey: true, defaultBaseUrl: 'https://api.anthropic.com', suggestedModels: ['claude-3-5-sonnet-latest'], note: '长上下文，适合几十封往来的线程。' },
+  { id: 'gemini', label: 'Google Gemini', needsKey: true, defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta', suggestedModels: ['gemini-2.0-flash'], note: 'Flash 系列便宜量大。' },
+  { id: 'ollama', label: 'Ollama（本地）', needsKey: false, defaultBaseUrl: 'http://127.0.0.1:11434', suggestedModels: ['llama3.1', 'qwen2.5'], note: '完全本地，邮件不出机器。' },
+  { id: 'compatible', label: 'OpenAI 兼容端点', needsKey: true, defaultBaseUrl: 'https://api.deepseek.com/v1', suggestedModels: ['deepseek-chat'], note: 'DeepSeek / 通义 / vLLM / LM Studio 等。' },
+];
+
+const TRANSLATORS = [
+  { id: 'google-free', label: 'Google 翻译（免密钥）', needsKey: '', note: '无需 API Key，高频可能限流。' },
+  { id: 'google', label: 'Google Cloud Translation v2', needsKey: 'google', note: '官方接口，按字符计费。' },
+  { id: 'microsoft', label: 'Microsoft Translator (Azure)', needsKey: 'microsoft', note: '需要 Key 与区域。' },
+  { id: 'deepl', label: 'DeepL', needsKey: 'deepl', note: '欧洲语系质量最好。' },
+  { id: 'libretranslate', label: 'LibreTranslate（自建）', needsKey: '', note: '完全离线。' },
+  { id: 'llm', label: '当前 AI 模型', needsKey: '', note: '复用你配置的模型。' },
+];
+
+const findThread = (id) => demoThreads.find((t) => t.id === id) || demoThreads[0];
+
+/* ------------------------------------------------------------------ routes */
+
+export const DEMO = {
+  isDemo: true,
+  routes() {
+    return {
+      bootstrap: () => ({
+        version: '0.1.0-demo',
+        accounts: [ACCOUNT],
+        settings,
+        providers: [
+          { id: 'gmail', name: 'Gmail / Google Workspace', auth: 'oauth2', oauth: 'google', color: '#ea4335', capabilities: ['oauth2', 'imap', 'smtp', 'pop3'], hint: '需要 Google Cloud 的 OAuth 客户端。', imap: { host: 'imap.gmail.com', port: 993 }, smtp: { host: 'smtp.gmail.com', port: 465 } },
+          { id: 'microsoft', name: 'Outlook / Microsoft 365', auth: 'oauth2', oauth: 'microsoft', color: '#0f6cbd', capabilities: ['oauth2', 'imap', 'smtp', 'ews'], hint: '需 Azure AD 应用。', imap: { host: 'outlook.office365.com', port: 993 }, smtp: { host: 'smtp.office365.com', port: 587 } },
+          { id: 'qq', name: 'QQ 邮箱', auth: 'password', color: '#12b7f5', capabilities: ['imap', 'smtp', 'pop3'], hint: '使用授权码。', imap: { host: 'imap.qq.com', port: 993 }, smtp: { host: 'smtp.qq.com', port: 465 } },
+          { id: '163', name: '网易 163 邮箱', auth: 'password', color: '#d92b2b', capabilities: ['imap', 'smtp', 'pop3'], hint: '授权码 + ID 命令。', imap: { host: 'imap.163.com', port: 993 }, smtp: { host: 'smtp.163.com', port: 465 } },
+          { id: 'exchange', name: 'Exchange Server (EWS)', auth: 'password', color: '#0f6cbd', capabilities: ['ews'], hint: 'SOAP + Basic 认证。', imap: { host: '', port: 0 }, smtp: { host: '', port: 0 } },
+          { id: 'custom', name: '自定义 IMAP / POP3 / SMTP', auth: 'password', color: '#5f6368', capabilities: ['imap', 'smtp', 'pop3', 'ews'], hint: '手动填写服务器。', imap: { host: '', port: 993 }, smtp: { host: '', port: 465 } },
+        ],
+        aiProviders: AI_PROVIDERS,
+        translators: TRANSLATORS,
+        oauth: { redirectUri: 'http://127.0.0.1:8787/api/oauth/callback', providers: { google: { configured: false, envVar: 'GOOGLE_CLIENT_ID' }, microsoft: { configured: false, envVar: 'MICROSOFT_CLIENT_ID' } } },
+        capabilities: { imap: true, pop3: true, smtp: true, ews: true, mapi: false, oauthGoogle: false, oauthMicrosoft: false, ai: true, translation: true, voice: true, mapiNote: 'MAPI/HTTP 未实现：二进制 RPC 协议；Exchange 走 EWS。' },
+        redirectUri: 'http://127.0.0.1:8787/api/oauth/callback',
+        demo: true,
+      }),
+
+      'mail/threads': ({ query }) => {
+        let list = demoThreads.slice();
+        const folder = query?.folder || 'inbox';
+        if (folder === 'starred') list = list.filter((t) => t.messages.some((m) => m.flags.flagged));
+        else if (folder && folder !== 'all') list = list.filter((t) => t.folderRole === folder);
+        if (query?.unread === 'true') list = list.filter((t) => t.messages.some((m) => !m.flags.seen));
+        const q = (query?.q || '').trim().toLowerCase();
+        let mode = 'folder';
+        if (q) {
+          const free = q.replace(/\b(from|subject|has|is|after|before|label|in|larger):(\S+|"[^"]+")/g, '').trim();
+          const tokens = free ? free.split(/\s+/).filter(Boolean) : [];
+          const fromMatch = q.match(/from:(\S+)/);
+          list = list.filter((t) =>
+            t.messages.some((m) => {
+              const blob = `${t.subject} ${m.text} ${m.from.name} ${m.from.email}`.toLowerCase();
+              const okTokens = tokens.every((tok) => blob.includes(tok));
+              const okFrom = !fromMatch || blob.includes(fromMatch[1]);
+              const okUnread = !q.includes('is:unread') || !m.flags.seen;
+              const okAttach = !q.includes('has:attachment') || m.attachments.length > 0;
+              return okTokens && okFrom && okUnread && okAttach;
+            }),
+          );
+          mode = 'local';
+        }
+        const summaries = list.map(threadSummary).sort((a, b) => b.lastDate.localeCompare(a.lastDate));
+        return {
+          threads: summaries,
+          total: summaries.length,
+          unread: demoThreads.filter((t) => t.folderRole === 'inbox' && t.messages.some((m) => !m.flags.seen)).length,
+          mode,
+          answer: '',
+          elapsedMs: 34,
+        };
+      },
+
+      'mail/thread': ({ query }) => ({ ...threadDetail(findThread(query?.id)), ai: { autoSummary: true } }),
+
+      'mail/flags': ({ body }) => {
+        for (const t of demoThreads) {
+          for (const m of t.messages) {
+            if (m.id === body.id) {
+              if (body.seen !== undefined) m.flags.seen = body.seen;
+              if (body.flagged !== undefined) m.flags.flagged = body.flagged;
+              return { ...m };
+            }
+          }
+        }
+        throw new Error('找不到该邮件');
+      },
+
+      'mail/move': ({ body }) => {
+        const role = body.folder;
+        for (const t of demoThreads) {
+          const idx = t.messages.findIndex((m) => m.id === body.id);
+          if (idx >= 0) {
+            if (role === 'trash' || role === 'archive' || role === 'spam') {
+              t.messages.splice(idx, 1);
+              if (!t.messages.length) demoThreads.splice(demoThreads.indexOf(t), 1);
+            } else {
+              t.messages[idx].folderRole = role;
+            }
+            return { ok: true, movedTo: role };
+          }
+        }
+        return { ok: true, local: true };
+      },
+
+      'mail/send': () => ({ ok: true, server: '250 2.0.0 Ok: queued as DEMO' }),
+
+      'ai/summary': ({ body }) => ({ ...SUMMARY, messageCount: findThread(body.threadId).messages.length }),
+      'ai/tasks': () => TASKS,
+      'ai/draft': ({ body }) => ({ ...DRAFT, tone: body?.tone || 'professional' }),
+      'ai/search': ({ body }) => {
+        const q = (body?.query || '').toLowerCase();
+        const hits = demoThreads.filter((t) => {
+          const blob = `${t.subject} ${t.messages.map((m) => m.text).join(' ')}`.toLowerCase();
+          if (/发票|invoice|付款|overdue/.test(q)) return /invoice|overdue/i.test(blob);
+          if (/发布|launch|q3|延期/.test(q)) return t.id === 'demo-launch';
+          if (/招聘|offer|候选人/.test(q)) return t.id === 'demo-hiring';
+          return blob.includes(q);
+        });
+        return {
+          threads: hits.map(threadSummary),
+          answer: hits.length
+            ? `找到 ${hits.length} 个相关会话，最相关的是「${hits[0].subject}」。`
+            : '没有找到匹配的邮件，试试换一种说法（例如「上个月那张没付的发票」）。',
+          explanation: '按主题、发件人与正文语义匹配',
+          localMatches: hits.length,
+        };
+      },
+      'ai/compose': ({ body }) => ({
+        subject: body?.subject || '',
+        body: `${body?.body || ''}\n\n（演示模式：润色结果由本地模拟生成，启动后端后由你配置的模型处理。）`,
+      }),
+      'ai/test': () => ({ ok: true, provider: 'demo', model: 'demo-model', latencyMs: 42, reply: 'pong' }),
+      'ai/models': ({ query }) => ({
+        provider: query?.provider || 'openai',
+        models: AI_PROVIDERS.find((p) => p.id === (query?.provider || 'openai'))?.suggestedModels || [],
+      }),
+
+      translate: ({ body }) => {
+        const id = body?.threadId || 'demo-launch';
+        const text = TRANSLATION[id] || '演示模式：启动 Rust 后端并配置翻译服务后，这里会显示真实译文。';
+        return { text, provider: 'google-free', providerLabel: 'Google 翻译（演示）', target: body?.target || 'zh-CN', detected: 'en', skipped: false, demo: true };
+      },
+
+      settings: ({ method, body }) => {
+        if (method === 'PUT' && body) {
+          Object.assign(settings.appearance, body.appearance || {});
+          if (body.ai) {
+            settings.ai.activeProvider = body.ai.activeProvider || settings.ai.activeProvider;
+            if (body.ai.features) Object.assign(settings.ai.features, body.ai.features);
+            for (const [name, cfg] of Object.entries(body.ai.providers || {})) {
+              if (!settings.ai.providers[name]) settings.ai.providers[name] = {};
+              Object.assign(settings.ai.providers[name], { baseUrl: cfg.baseUrl, model: cfg.model });
+              if (cfg.apiKey) {
+                settings.ai.providers[name].keyConfigured = true;
+                settings.ai.providers[name].keyHint = `${cfg.apiKey.slice(0, 4)}…${cfg.apiKey.slice(-4)}`;
+              }
+            }
+          }
+          if (body.translation) {
+            settings.translation.provider = body.translation.provider || settings.translation.provider;
+            settings.translation.targetLang = body.translation.targetLang || settings.translation.targetLang;
+            settings.translation.autoTranslate = !!body.translation.autoTranslate;
+            for (const key of ['google', 'microsoft', 'deepl']) {
+              if (body.translation.keys?.[key]) {
+                settings.translation.keys[key] = { configured: true, hint: '••••' };
+              }
+            }
+            if (body.translation.keys?.microsoftRegion) settings.translation.keys.microsoftRegion = body.translation.keys.microsoftRegion;
+            if (body.translation.keys?.libretranslateUrl) settings.translation.keys.libretranslateUrl = body.translation.keys.libretranslateUrl;
+          }
+          if (body.voice) Object.assign(settings.voice, body.voice);
+          if (body.sync) Object.assign(settings.sync, body.sync);
+          return settings;
+        }
+        return settings;
+      },
+
+      'accounts': ({ method, body }) =>
+        method === 'POST'
+          ? { ...ACCOUNT, id: `acc_${Date.now()}`, email: body?.email || ACCOUNT.email, providerId: body?.providerId || 'custom', status: 'ok' }
+          : [{ ...ACCOUNT }],
+      'accounts/:id': ({ method, body }) => {
+        if (method === 'PATCH') return { ...ACCOUNT, displayName: body?.displayName || ACCOUNT.displayName };
+        if (method === 'DELETE') return { ok: true };
+        return { ...ACCOUNT };
+      },
+      'accounts/:id/test': () => ({ ok: true, transport: 'imap', folders: ['INBOX', 'Sent', 'Drafts', 'Trash'] }),
+      'accounts/:id/sync': () => ({ accountId: 'acc_demo', mailbox: 'INBOX', transport: 'imap', fetched: 42, total: 42, newMessages: 0 }),
+      'accounts/:id/folders': () => [
+        { name: 'INBOX', role: 'inbox' },
+        { name: '[Gmail]/Sent Mail', role: 'sent' },
+        { name: '[Gmail]/Drafts', role: 'drafts' },
+        { name: '[Gmail]/Trash', role: 'trash' },
+        { name: '[Gmail]/Spam', role: 'spam' },
+      ],
+
+      // Demo placeholder for an attachment payload: a tiny valid text body so
+      // the preview lightbox still renders something in demo mode.
+      'attachments': () => ({
+        filename: 'demo-attachment.txt',
+        mime: 'text/plain',
+        size: 42,
+        data: btoa(unescape(encodeURIComponent('MailMuse 演示附件内容。\n这是一段占位文本，演示模式下没有真实附件。'))),
+      }),
+      drafts: () => [],
+      stats: () => ({ accounts: [{ email: ACCOUNT.email, messages: 11, status: 'ok' }], byFolder: { inbox: 10, sent: 1 }, totalMessages: 11 }),
+      health: () => ({ ok: true, version: '0.1.0-demo', demo: true }),
+    };
+  },
+};

@@ -1,0 +1,452 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::util::{format_address, snippet};
+
+/* ------------------------------------------------------------------ address */
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Address {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub email: String,
+}
+
+impl Address {
+    pub fn header(&self) -> String {
+        format_address(self)
+    }
+
+    pub fn to_value(&self) -> Value {
+        json!({ "name": self.name, "email": self.email })
+    }
+}
+
+/* -------------------------------------------------------------------- flags */
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Flags {
+    pub seen: bool,
+    pub flagged: bool,
+    pub answered: bool,
+    pub draft: bool,
+    pub forwarded: bool,
+}
+
+/* -------------------------------------------------------------- attachments */
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Attachment {
+    pub filename: String,
+    pub mime: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
+}
+
+/* ------------------------------------------------------------------ message */
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub id: String,
+    pub account_id: String,
+    pub mailbox: String,
+    pub uid: u32,
+    #[serde(default)]
+    pub message_id: String,
+    #[serde(default)]
+    pub in_reply_to: Option<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
+    pub from: Address,
+    #[serde(default)]
+    pub to: Vec<Address>,
+    #[serde(default)]
+    pub cc: Vec<Address>,
+    #[serde(default)]
+    pub bcc: Vec<Address>,
+    #[serde(default)]
+    pub reply_to: Option<Address>,
+    pub subject: String,
+    /// RFC 3339, always UTC — safe to sort lexicographically.
+    pub date: String,
+    #[serde(default)]
+    pub snippet: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub html: Option<String>,
+    #[serde(default)]
+    pub flags: Flags,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub snooze_until: Option<String>,
+    #[serde(default)]
+    pub folder_role: String,
+}
+
+impl Message {
+    pub fn preview(&self, max: usize) -> String {
+        if !self.snippet.is_empty() {
+            return self.snippet.chars().take(max).collect();
+        }
+        snippet(&self.text, max)
+    }
+
+    /// Header block used in AI prompts.
+    pub fn prompt_header(&self, index: usize) -> String {
+        let from = if self.from.name.is_empty() {
+            self.from.email.clone()
+        } else {
+            format!("{} <{}>", self.from.name, self.from.email)
+        };
+        let to = self.to.iter().map(|a| a.email.clone()).collect::<Vec<_>>().join(", ");
+        format!(
+            "#{index} | From: {from} | To: {to} | Date: {} | Subject: {}",
+            self.date, self.subject
+        )
+    }
+
+    pub fn to_value(&self) -> Value {
+        json!({
+            "id": self.id,
+            "accountId": self.account_id,
+            "mailbox": self.mailbox,
+            "uid": self.uid,
+            "messageId": self.message_id,
+            "from": self.from.to_value(),
+            "to": self.to.iter().map(|a| a.to_value()).collect::<Vec<_>>(),
+            "cc": self.cc.iter().map(|a| a.to_value()).collect::<Vec<_>>(),
+            "subject": self.subject,
+            "date": self.date,
+            "snippet": self.preview(200),
+            "text": self.text,
+            "html": self.html,
+            "flags": self.flags,
+            "size": self.size,
+            "attachments": self.attachments,
+            "labels": self.labels,
+            "folderRole": self.folder_role,
+        })
+    }
+}
+
+/* ------------------------------------------------------------------ account */
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerConfig {
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+    /// Implicit TLS from the first byte (465). `false` means STARTTLS (587).
+    #[serde(default)]
+    pub secure: bool,
+    /// No TLS at all. Only for a relay on localhost or a trusted LAN — some
+    /// corporate and test relays never offer STARTTLS.
+    #[serde(default)]
+    pub plain: bool,
+    /// Accept a self-signed or hostname-mismatched certificate. Needed for
+    /// in-house servers with a private CA; off by default.
+    #[serde(default)]
+    pub insecure: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EwsConfig {
+    #[serde(default)]
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthTokens {
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    /// Unix milliseconds.
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub scope: String,
+}
+
+impl OauthTokens {
+    pub fn is_fresh(&self) -> bool {
+        !self.access_token.is_empty() && self.expires_at > crate::util::now_ms() + 30_000
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub id: String,
+    pub provider_id: String,
+    pub email: String,
+    #[serde(default)]
+    pub display_name: String,
+    /// "oauth2" | "password"
+    #[serde(default = "default_auth")]
+    pub auth: String,
+    #[serde(default)]
+    pub username: String,
+    /// Write-only: never leaves the process.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+    #[serde(default)]
+    pub oauth: Option<OauthTokens>,
+    #[serde(default)]
+    pub oauth_provider: Option<String>,
+    #[serde(default)]
+    pub imap: ServerConfig,
+    #[serde(default)]
+    pub smtp: ServerConfig,
+    #[serde(default)]
+    pub pop3: ServerConfig,
+    #[serde(default)]
+    pub ews: EwsConfig,
+    /// "imap" | "pop3" | "ews"
+    #[serde(default = "default_transport")]
+    pub transport: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub signature: String,
+    #[serde(default)]
+    pub last_sync_at: Option<String>,
+    #[serde(default = "default_status")]
+    pub status: String,
+    #[serde(default)]
+    pub status_message: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+fn default_auth() -> String {
+    "password".into()
+}
+fn default_transport() -> String {
+    "imap".into()
+}
+fn default_status() -> String {
+    "ok".into()
+}
+
+impl Account {
+    pub fn has_password(&self) -> bool {
+        !self.password.is_empty()
+    }
+
+    pub fn usable_transport(&self) -> &str {
+        match self.transport.as_str() {
+            "pop3" => "pop3",
+            "ews" => "ews",
+            "mapi" => "mapi",
+            _ => "imap",
+        }
+    }
+
+    /// Everything the browser is allowed to see. Secrets are reduced to booleans.
+    pub fn to_public(&self) -> Value {
+        let preset = crate::mail::providers::provider_by_id(&self.provider_id);
+        json!({
+            "id": self.id,
+            "providerId": self.provider_id,
+            "providerName": preset.name,
+            "providerColor": if self.color.is_empty() { preset.color } else { self.color.clone() },
+            "email": self.email,
+            "displayName": if self.display_name.is_empty() { self.email.clone() } else { self.display_name.clone() },
+            "auth": self.auth,
+            "username": self.username,
+            "oauthProvider": self.oauth_provider,
+            "transport": self.transport,
+            "capabilities": self.capabilities,
+            "signature": self.signature,
+            "lastSyncAt": self.last_sync_at,
+            "status": self.status,
+            "statusMessage": self.status_message,
+            "createdAt": self.created_at,
+            "servers": {
+                "imap": format!("{}:{}", self.imap.host, self.imap.port),
+                "smtp": format!("{}:{}", self.smtp.host, self.smtp.port),
+                "pop3": format!("{}:{}", self.pop3.host, self.pop3.port),
+                "ews": self.ews.url,
+            },
+            "credentials": {
+                "mode": self.auth,
+                "passwordConfigured": self.has_password(),
+                "tokenValid": self.oauth.as_ref().map(|o| o.is_fresh()).unwrap_or(self.auth != "oauth2"),
+            },
+        })
+    }
+}
+
+/* -------------------------------------------------------------------- draft */
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Draft {
+    pub id: String,
+    pub account_id: String,
+    #[serde(default)]
+    pub to: String,
+    #[serde(default)]
+    pub cc: String,
+    #[serde(default)]
+    pub bcc: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub in_reply_to: Option<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/* ------------------------------------------------------------------- thread */
+
+#[derive(Debug, Clone)]
+pub struct Thread {
+    pub id: String,
+    pub account_id: String,
+    pub subject: String,
+    pub messages: Vec<Message>,
+    pub participants: Vec<Address>,
+    pub last_date: String,
+    pub unread: bool,
+    pub starred: bool,
+    pub has_attachments: bool,
+    pub labels: Vec<String>,
+    pub folder_role: String,
+}
+
+impl Thread {
+    /// List-view projection: no bodies, just what a row needs.
+    pub fn summary(&self) -> Value {
+        let last = self.messages.last();
+        let unread_count = self.messages.iter().filter(|m| !m.flags.seen).count();
+        json!({
+            "id": self.id,
+            "accountId": self.account_id,
+            "subject": if self.subject.is_empty() { "(无主题)".to_string() } else { self.subject.clone() },
+            "snippet": last.map(|m| m.preview(180)).unwrap_or_default(),
+            "participants": self.participants.iter().take(4).map(|a| a.to_value()).collect::<Vec<_>>(),
+            "participantCount": self.participants.len(),
+            "lastDate": self.last_date,
+            "firstDate": self.messages.first().map(|m| m.date.clone()),
+            "messageCount": self.messages.len(),
+            "unread": self.unread,
+            "unreadCount": unread_count,
+            "starred": self.starred,
+            "hasAttachments": self.has_attachments,
+            "labels": self.labels,
+            "folderRole": self.folder_role,
+            "isLastFromMe": last.map(|m| m.flags.answered).unwrap_or(false),
+        })
+    }
+
+    pub fn detail(&self) -> Value {
+        json!({
+            "id": self.id,
+            "accountId": self.account_id,
+            "subject": if self.subject.is_empty() { "(无主题)".to_string() } else { self.subject.clone() },
+            "participants": self.participants.iter().map(|a| a.to_value()).collect::<Vec<_>>(),
+            "messages": self.messages.iter().map(|m| m.to_value()).collect::<Vec<_>>(),
+            "labels": self.labels,
+            "folderRole": self.folder_role,
+            "unread": self.unread,
+            "starred": self.starred,
+        })
+    }
+
+    pub fn last_message(&self) -> Option<&Message> {
+        self.messages.last()
+    }
+}
+
+/* --------------------------------------------------------------- ai results */
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSummary {
+    #[serde(default)]
+    pub tldr: String,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub conclusions: Vec<String>,
+    #[serde(default)]
+    pub open_questions: Vec<String>,
+    #[serde(default)]
+    pub deadlines: Vec<Deadline>,
+    #[serde(default)]
+    pub next_action_for_user: String,
+    #[serde(default)]
+    pub sentiment: String,
+    #[serde(default)]
+    pub topics: Vec<String>,
+    #[serde(default)]
+    pub message_count: usize,
+    #[serde(default)]
+    pub generated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Deadline {
+    #[serde(default)]
+    pub what: String,
+    #[serde(default)]
+    pub due: String,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub confidence: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub due: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default = "normal_priority")]
+    pub priority: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub done: bool,
+}
+
+fn normal_priority() -> String {
+    "normal".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskList {
+    pub tasks: Vec<Task>,
+    pub generated_at: String,
+}

@@ -1,0 +1,21 @@
+# Rust / Tauri build output (src-tauri/target/<profile>/… in cargo ≥ 1.100's
+# build-dir layout, plus the classic deps/ form for older toolchains)
+target/
+
+# Tauri bundler output
+src-tauri/gen/schemas/
+
+# Local data: never commit mail, credentials or AI keys
+data/
+*.jsonl
+settings.json
+.env
+.env.*
+*.pem
+*.key
+
+# OS / editor
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

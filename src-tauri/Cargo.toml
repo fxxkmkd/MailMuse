@@ -1,0 +1,59 @@
+[package]
+name = "mailmuse"
+version = "0.2.0"
+description = "Local-first, open-source mail client with bring-your-own-model AI"
+authors = ["MailMuse"]
+edition = "2021"
+rust-version = "1.78"
+license = "MIT"
+repository = "https://github.com/your-org/mailmuse"
+default-run = "mailmuse"
+
+# Tauri v2 looks for the app crate at the library target `mailmuse_lib` and the
+# thin binary `mailmuse`. Desktop-only builds need just `rlib`: the `cdylib`/
+# `staticlib` crate types are required only for mobile shells, and on
+# windows-gnu (MinGW) the cdylib's huge symbol table overflows the linker's
+# export-ordinal limit.
+[lib]
+name = "mailmuse_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# Tauri v2 core + the plugins the desktop shell needs.
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+
+# Async runtime. `full` keeps the blocking-pool and timers IDLE/sync rely on.
+tokio = { version = "1", features = ["full"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "rustls-tls"] }
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+sha2 = "0.10"
+rand = "0.8"
+url = "2"
+percent-encoding = "2"
+imap = "3.0.0-alpha.15"
+native-tls = "0.2"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "native-tls", "hostname"] }
+mailparse = "0.15"
+quick-xml = "0.31"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+# Release: optimise for size with cargo's default parallel codegen. Fat LTO and
+# `codegen-units = 1` were tried first but stalled the build on the local MinGW
+# toolchain (0% CPU for >10 min), so they are deliberately left out — they are
+# the two options that turn the final link into a single-threaded whole-program
+# job. `strip` removes symbols. Tests use the `dev`/`test` profiles.
+[profile.release]
+opt-level = "z"
+strip = true
