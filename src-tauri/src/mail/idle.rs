@@ -53,6 +53,12 @@ fn wait_for_change(acc: &Account, cred: &imap::Credential) -> Result<(), String>
 }
 
 /// Start watchers for every IMAP account that does not have one yet.
+///
+/// Spawns through [`tauri::async_runtime`] rather than [`tokio::spawn`]: this
+/// runs from the `setup` hook on the main thread, which has no Tokio runtime
+/// in scope, and `tokio::spawn` panics there (`there is no reactor running`).
+/// The Tauri runtime is global, so it works from any thread — and from an
+/// async command too.
 pub fn ensure(state: &Arc<AppState>) {
     let idle_enabled = state.settings.read().unwrap_or_else(|e| e.into_inner()).get().sync.idle;
     if !idle_enabled {
@@ -69,7 +75,7 @@ pub fn ensure(state: &Arc<AppState>) {
         drop(running);
         let state = state.clone();
         let account_id = account.id.clone();
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             watch(state.clone(), account_id.clone()).await;
             state
                 .idle_accounts

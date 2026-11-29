@@ -100,8 +100,38 @@ const TRAY_QUIT: &str = "tray_quit";
 #[link(name = "resource", kind = "static")]
 extern "C" {}
 
+/// Append panics to `crash.log` beside the mailbox data.
+///
+/// The shipped binary uses the `windows` subsystem, so it has no console to
+/// print to: a panic during `setup` makes the process disappear with exit code
+/// 101 and nothing on screen, and Windows logs no Application Error either
+/// (the process exits instead of faulting). That is exactly how a
+/// "double-click, nothing happens" report looks, so keep a file trail.
+fn install_panic_log() {
+    let dir = resolve_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    std::panic::set_hook(Box::new(move |info| {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default();
+        let mut text = format!("[{since}] {info}\n");
+        if let Some(location) = info.location() {
+            text.push_str(&format!("  at {}:{}:{}\n", location.file(), location.line(), location.column()));
+        }
+        // The default hook's backtrace hint is useless without a console.
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("crash.log"))
+            .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()));
+        eprintln!("{text}");
+    }));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_panic_log();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // A second launch: surface the running window instead of starting
