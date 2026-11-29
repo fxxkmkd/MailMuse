@@ -881,12 +881,13 @@ pub async fn schedule_mail(
 }
 
 /// Probe a domain for its mail servers (autoconfig → SRV → Exchange → guesses).
+///
+/// The module owns its own HTTP client: discovery needs a 3 s connect timeout
+/// that the shared 120 s client cannot express, and reusing one client across
+/// clicks keeps the DoH TLS sessions warm.
 #[tauri::command]
-pub async fn discover_mail_config(
-    state: tauri::State<'_, Arc<AppState>>,
-    email: String,
-) -> ApiResult<Value> {
-    crate::mail::autodiscover::discover(&state.http, &email)
+pub async fn discover_mail_config(_state: tauri::State<'_, Arc<AppState>>, email: String) -> ApiResult<Value> {
+    crate::mail::autodiscover::discover(&email)
         .await
         .map_err(ApiError::bad)
 }

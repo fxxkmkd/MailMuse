@@ -355,6 +355,13 @@ const state = {
   /** Content kept when the composer is closed without sending. */
   composeStash: null,
   settingsTab: 'accounts',
+  /** Auto-discovery: last result, which address it belongs to, and the run in
+   *  flight (so a second click cannot start a duplicate probe). */
+  discovery: null,
+  discoveryEmail: '',
+  discoveryPick: '',
+  discovering: '',
+  discoverSeq: 0,
   loadingThreads: false,
   demo: false,
 };
@@ -2509,11 +2516,22 @@ async function runDiscover({ auto = false } = {}) {
     if (!auto) toast('先填一个完整的邮箱地址，例如 you@your-domain.com', 'error');
     return;
   }
+  // A probe run now takes up to a few seconds, so overlapping runs are easy to
+  // trigger (blur fires one, then the button). Probing the same address twice
+  // in parallel would double the SYN burst we work hard to avoid, so the second
+  // request is dropped; a run for a *different* address supersedes the first and
+  // only the latest result is allowed to paint.
+  if (state.discovering === email) return;
+  const seq = (state.discoverSeq || 0) + 1;
+  state.discoverSeq = seq;
+  state.discovering = email;
+
   const box = $('#acc-discover');
   box.hidden = false;
-  box.innerHTML = `<div class="discover-loading"><span class="spinner"></span>正在探测 autoconfig → DNS SRV → Exchange → 常见主机名…</div>`;
+  box.innerHTML = `<div class="discover-loading"><span class="spinner"></span>正在探测 autoconfig → DNS SRV → Exchange → 常见主机名…（通常 1–3 秒）</div>`;
   try {
     const result = await api(`/discover?email=${encodeURIComponent(email)}`);
+    if (state.discoverSeq !== seq) return;
     state.discovery = result;
     state.discoveryEmail = email;
     state.discoveryPick = (result.protocols || [])[0] || '';
@@ -2524,7 +2542,10 @@ async function runDiscover({ auto = false } = {}) {
       toast('没有自动识别到服务器，请手动填写', 'error', 6000);
     }
   } catch (err) {
+    if (state.discoverSeq !== seq) return;
     box.innerHTML = `<div class="discover-head error">${icon('alert')} ${esc(err.message)}</div>`;
+  } finally {
+    if (state.discovering === email) state.discovering = '';
   }
 }
 

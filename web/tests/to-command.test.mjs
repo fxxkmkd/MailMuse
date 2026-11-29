@@ -46,7 +46,9 @@ function backendCommands() {
       // by `name:` or `mut name:`; commas inside `<_, Arc<T>>` are not.
       .split(/\s*,\s*(?=(?:mut\s+)?\w+\s*:)/)
       .map((p) => p.replace(/^mut\s+/, '').split(':')[0].trim())
-      .filter((name) => name && !INJECTED.has(name))
+      // `_state` is the same injected `State` with Rust's "intentionally
+      // unused" prefix, so strip leading underscores before the lookup.
+      .filter((name) => name && !INJECTED.has(name.replace(/^_+/, '')))
       .map(camel);
     out[match[1]] = params.sort();
   }
