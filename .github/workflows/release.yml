@@ -80,19 +80,27 @@ jobs:
       - name: Lint (warnings are errors)
         shell: bash
         run: |
-          set -euo pipefail
-          lint () {
-            local log="$RUNNER_TEMP/clippy.log"
-            if ! cargo clippy --manifest-path src-tauri/Cargo.toml "$@" -- -D warnings >"$log" 2>&1; then
-              grep -E '^(error|warning)(\[[^]]+\])?:|^ *--> |^ *= (note|help):' "$log" \
-                | head -n 20 \
-                | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
-              cat "$log"
-              return 1
+          # Deliberately no `set -e`: the exit status is inspected by hand so a
+          # failing lint can still report its diagnostics. `RUNNER_TEMP` is
+          # expanded defensively (no `set -u`, no bare variable).
+          run_lint () {
+            local log="${RUNNER_TEMP:-/tmp}/clippy.log"
+            cargo clippy --manifest-path src-tauri/Cargo.toml "$@" -- -D warnings >"$log" 2>&1
+            local rc=$?
+            if [ "$rc" -eq 0 ]; then
+              return 0
             fi
+            printf '::error::clippy failed (exit %s) for: %s\n' "$rc" "$*"
+            grep -E '^(error|warning)|^ *--> |^ *= (note|help):' "$log" 2>/dev/null | head -n 12 >"$log.diag"
+            while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done <"$log.diag"
+            echo "=== clippy output (last 120 lines) ==="
+            tail -n 120 "$log"
+            return 1
           }
-          lint --lib --bins
-          lint --all-targets
+          run_lint --lib --bins || exit 1
+          run_lint --all-targets || exit 1
 
       # Same pattern: `--lib` builds lib -> lib-test strictly one after the
       # other (and runs the unit tests), then `--all-targets` adds the bin and
