@@ -913,15 +913,18 @@ fn percent_decode_path(path: &str) -> String {
     }
 }
 
-/// Rebuild a callback whose absolute-form request line was mangled in transit.
+/// Rebuild a callback whose request target was mangled in transit.
 ///
 /// Chrome hands a system proxy an absolute-form request line —
 /// `GET http://localhost:57279/callback?state=…&code=4/0AUn6…&scope=… HTTP/1.1` —
-/// and a proxy that reduces it to origin-form by cutting at the *last* `/` of
-/// the URL (instead of the one after the host) keeps everything from the slash
+/// and a proxy that rebuilds it by cutting at the *last* `/` of the URL
+/// (instead of the one after the host) keeps everything from the slash
 /// *inside the authorization code*: the request arrives as
-/// `GET /0AUn6…&scope=email%20profile%20…&authuser=0&prompt=consent HTTP/1.1`,
-/// with no `/callback`, no `?`, no `state` and no `code=` key. The whole
+/// `…/0AUn6…&scope=email%20profile%20…&authuser=0&prompt=consent`, with no
+/// `/callback`, no `?`, no `state` and no `code=` key. The mangled form can be
+/// delivered either way — origin-form (`GET /0AUn6…`) or absolute-form kept
+/// intact (`GET http://localhost:57279/0AUn6…`) — so the absolute prefix is
+/// reduced first, exactly like [`parse_request_target`] does. The whole
 /// handshake then looks like an off-route probe, the listener answers `204`,
 /// and Chrome sits on the consent page until the deadline. Microsoft never
 /// trips this because "cut at the last slash" happens to equal "cut at the
@@ -936,10 +939,21 @@ fn percent_decode_path(path: &str) -> String {
 /// random 3-minute port is the judge. The route check has already failed for
 /// this target, so `path` is inert.
 fn recover_mangled_callback(target: &str, code_prefix: &str) -> Option<Callback> {
-    if target.contains('?') {
+    // The mangle is delivered in either request form; reduce absolute-form to
+    // origin-form first, exactly as the strict parse does, so the body slice
+    // below sees the same thing in both cases.
+    let head = target.split('#').next().unwrap_or(target);
+    let reduced = match head.split_once("://") {
+        Some((_, rest)) => match rest.find('/') {
+            Some(idx) => &rest[idx..],
+            None => "/",
+        },
+        None => head,
+    };
+    if reduced.contains('?') {
         return None;
     }
-    let rest = target.strip_prefix('/').unwrap_or(target);
+    let rest = reduced.strip_prefix('/').unwrap_or(reduced);
     // The first `&` ends the code body: a code itself never contains one.
     let amp = rest.find('&')?;
     let (body, params) = (&rest[..amp], &rest[amp + 1..]);
@@ -1049,8 +1063,8 @@ where
             callback = recovered;
         } else {
             crate::trace::log(&format!(
-                "conn | off-route (expected {}), answering 204 and waiting",
-                expected.path
+                "conn | off-route (expected {}), answering 204 and waiting; raw target: {:.120}",
+                expected.path, target
             ));
             respond(&mut stream, 204, "").await;
             return Outcome::KeepWaiting;
@@ -2787,6 +2801,17 @@ mod callback_tests {
         assert_eq!(got.state.as_deref(), Some("kept"));
         // An explicit state survives the recovery and must still be checked.
         assert!(got.recovered);
+
+        // The proxy may deliver the mangled URL in absolute form, authority
+        // intact — v0.2.17 rejected exactly this shape because the body slice
+        // started at `http:` instead of after the host.
+        let absolute = "http://localhost:51404/0AUn6abcdefghij123456&authuser=0&prompt=consent";
+        let got = recover_mangled_callback(absolute, prefix).expect("the absolute-form mangle recovers");
+        assert_eq!(got.code.as_deref(), Some("4/0AUn6abcdefghij123456"));
+        assert!(got.recovered && got.state.is_none());
+
+        // Intact absolute-form callbacks stay with the strict parse.
+        assert!(recover_mangled_callback("http://localhost:57279/callback?state=s&code=4/0AUn6", prefix).is_none());
     }
     #[tokio::test]
     async fn a_long_microsoft_callback_is_read_whole_on_the_bare_origin() {
