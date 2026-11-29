@@ -79,12 +79,6 @@ pub async fn bootstrap(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Valu
 
 /* --------------------------------------------------------------- ui / shell */
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ThemeRequest {
-    pub theme: String,
-}
-
 /// Mirror the web theme onto the OS window decoration.
 ///
 /// Windows paints the title bar itself, so a light palette would otherwise sit
@@ -92,6 +86,10 @@ pub struct ThemeRequest {
 /// `None` would mean "follow the OS", which is not the palette the user picked.
 /// The frontend prefers the webview's own window API and falls back to this
 /// command when that capability is unavailable.
+///
+/// The argument is a bare `String` rather than a request struct: Tauri looks
+/// each parameter up by name in the argument object, so the payload stays the
+/// flat `{"theme":"dark"}` that `web/js/api.js` sends.
 #[tauri::command]
 pub async fn set_window_theme(window: tauri::Window, theme: String) -> ApiResult<Value> {
     let dark = theme.trim().eq_ignore_ascii_case("dark");
@@ -1833,7 +1831,17 @@ mod wire_args {
 
         match command {
             "oauth_start" => parse::<OauthStart>(wrapped("body")?, command),
-            "set_window_theme" => parse::<ThemeRequest>(args.clone(), command),
+            "set_window_theme" => {
+                // The command takes a bare `String`, so the payload is flat.
+                let theme = args
+                    .get("theme")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("{command}: arguments have no string `theme`"))?;
+                if theme != "light" && theme != "dark" {
+                    return Err(format!("{command}: expected light or dark, got {theme:?}"));
+                }
+                Ok(())
+            }
             "create_account" => parse::<accounts::NewAccount>(wrapped("body")?, command),
             "list_threads" => parse::<ThreadQuery>(wrapped("params")?, command),
             "get_thread" => parse::<ThreadRef>(wrapped("params")?, command),
