@@ -31,7 +31,7 @@ const SLOW_INTERVAL: Duration = Duration::from_secs(45);
 /// Spawn one poller task per account that needs one.
 pub fn ensure(state: &Arc<AppState>) {
     for account in state.store.accounts.all() {
-        if !needs_polling(&state, &account.id) {
+        if !needs_polling(state, &account.id) {
             continue;
         }
         let state = state.clone();
