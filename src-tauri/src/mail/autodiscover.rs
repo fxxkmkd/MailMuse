@@ -45,12 +45,14 @@
 //! as soon as a mailbox (IMAP/POP3 plus SMTP) is in hand the remaining probes
 //! are aborted rather than awaited.
 //!
-//! SRV records are looked up over DNS-over-HTTPS, racing Cloudflare against
-//! Google so a cold TLS handshake to one resolver cannot sink the whole level.
-//! Both expose the same tiny JSON API, and adding a native resolver stack to a
-//! desktop client that only needs six TXT-shaped queries is not worth the
-//! dependency. Every request is bounded by the shared deadline, so a domain
-//! whose DNS black-holes the query costs one timeout, not a hang.
+//! SRV records are looked up over DNS-over-HTTPS, racing Alibaba's resolver
+//! against Cloudflare so a cold TLS handshake to one resolver cannot sink the
+//! whole level. Both are reachable from mainland China — Google's DoH, which
+//! this used to race, is not, and a dead racer makes every negative answer wait
+//! for its timeout. Both speak the same tiny JSON API, and adding a native
+//! resolver stack to a desktop client that only needs six SRV-shaped queries is
+//! not worth the dependency. Every request is bounded by the shared deadline,
+//! so a domain whose DNS black-holes the query costs one timeout, not a hang.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -726,10 +728,29 @@ fn socket_for(declared: &str, port: u16) -> &'static str {
 
 /* ------------------------------------------------------------ level 2 */
 
+/// The two resolvers every SRV lookup races, both reachable from mainland
+/// China. `dns.alidns.com` answers from inside the country, so it is the one
+/// that carries the level when the international route is throttled;
+/// `cloudflare-dns.com` is kept as the second racer because it is a little
+/// faster on some networks and because two independent caches disagree on stale
+/// records less often than one.
+///
+/// Google's `dns.google` was dropped: from most mainland networks it is simply
+/// unreachable, and a dead endpoint in a two-way race makes every *negative*
+/// answer (a name with no SRV record, which is the majority of the seven) wait
+/// for its own timeout before the level can move on.
+///
+/// Both speak the same tiny JSON API (`?name=&type=` → `{"Status":…,"Answer":[…]}`),
+/// so no native resolver stack is needed for six SRV-shaped queries.
 const DOH_ENDPOINTS: [&str; 2] = [
+    "https://dns.alidns.com/resolve",
     "https://cloudflare-dns.com/dns-query",
-    "https://dns.google/resolve",
 ];
+
+/// How long to keep waiting for the second resolver after the first one has
+/// answered "no such record". Long enough for a warm resolver to disagree,
+/// short enough that a blocked endpoint never stalls the level.
+const EMPTY_GRACE: Duration = Duration::from_millis(250);
 
 /// The seven SRV names Thunderbird asks for, in the order that matters.
 const SRV_NAMES: [&str; 7] = [
@@ -792,50 +813,80 @@ async fn srv_stage(
     Cheap::Srv { servers: verify_targets(list, deadline).await, autodiscover_host }
 }
 
-/// DNS SRV lookup over DoH, racing both resolvers.
+/// DNS SRV lookup over DoH, racing Alibaba against Cloudflare.
 ///
 /// A cold TLS handshake to one resolver regularly eats the whole per-request
 /// timeout, which used to make the entire level look empty. Whichever resolver
-/// answers with records first wins and the other is aborted.
+/// answers with records first wins and the other is aborted. An answer that
+/// says "no record" is honoured too — otherwise six of the seven names (the ones
+/// a domain does not publish) would each wait out the slower resolver.
 async fn srv(client: &'static reqwest::Client, name: &str, deadline: Instant) -> Vec<(u16, String)> {
-    let mut racers: JoinSet<Vec<(u16, String)>> = JoinSet::new();
+    let mut racers: JoinSet<Option<Vec<(u16, String)>>> = JoinSet::new();
     for endpoint in DOH_ENDPOINTS {
         let name = name.to_string();
         racers.spawn(async move { srv_via(client, endpoint, &name, deadline).await });
     }
 
-    let mut winner = Vec::new();
-    while let Some(joined) = racers.join_next().await {
-        let Ok(records) = joined else { continue };
-        if records.is_empty() {
-            // NXDOMAIN or "service not offered": let the other resolver speak.
-            continue;
+    let mut grace: Option<tokio::time::Instant> = None;
+    loop {
+        let joined = match grace {
+            // Both resolvers have spoken; the graceful one is just a hedge
+            // against a stale cache, not worth a full timeout.
+            Some(at) => tokio::select! {
+                joined = racers.join_next() => joined,
+                _ = tokio::time::sleep_until(at) => break,
+            },
+            None => racers.join_next().await,
+        };
+        let Some(joined) = joined else { break };
+        match joined {
+            Ok(Some(records)) if !records.is_empty() => {
+                racers.abort_all();
+                return records;
+            }
+            Ok(Some(_)) if grace.is_none() => {
+                grace = Some(tokio::time::Instant::now() + EMPTY_GRACE);
+            }
+            // `None` is a transport/parse failure, not an answer: the other
+            // resolver still gets its chance.
+            _ => {}
         }
-        winner = records;
-        break;
     }
     racers.abort_all();
-    winner
+    Vec::new()
 }
 
+/// One resolver, one SRV question. `Some` means the resolver answered (the list
+/// may be empty — that is a real "no record"), `None` means it never did.
 async fn srv_via(
     client: &'static reqwest::Client,
     endpoint: &str,
     name: &str,
     deadline: Instant,
-) -> Vec<(u16, String)> {
-    let Some(left) = remaining(deadline) else { return Vec::new() };
-    let Ok(response) = client
+) -> Option<Vec<(u16, String)>> {
+    let left = remaining(deadline)?;
+    let response = client
         .get(endpoint)
         .query(&[("name", name), ("type", "SRV")])
         .header("accept", "application/dns-json")
         .timeout(left.min(HTTP_TIMEOUT))
         .send()
         .await
-    else {
-        return Vec::new();
-    };
-    let Ok(body) = response.json::<Value>().await else { return Vec::new() };
+        .ok()?;
+    let body = response.json::<Value>().await.ok()?;
+    parse_srv_answers(&body)
+}
+
+/// Split a DoH JSON body into `(port, target)` pairs. `None` when the resolver
+/// did not give a verdict at all, `Some(vec![])` when it said "no such record".
+fn parse_srv_answers(body: &Value) -> Option<Vec<(u16, String)>> {
+    // 0 = NOERROR, 3 = NXDOMAIN: the resolver gave a verdict. Anything else
+    // (2 SERVFAIL, 5 REFUSED, a captive-portal page) is a failure, so the
+    // racing resolver is still worth waiting for.
+    match body.get("Status").and_then(Value::as_u64) {
+        Some(0) | Some(3) => {}
+        _ => return None,
+    }
 
     let mut out = Vec::new();
     for answer in body.get("Answer").and_then(|a| a.as_array()).into_iter().flatten() {
@@ -856,7 +907,7 @@ async fn srv_via(
         }
         out.push((port, target));
     }
-    out
+    Some(out)
 }
 
 /// Confirm SRV targets with the same banner probe the guesses use. A record can
@@ -1606,6 +1657,84 @@ mod tests {
     #[test]
     fn email_addresses_are_url_encoded() {
         assert_eq!(urlencode("a+b@ex.com"), "a%2Bb@ex.com");
+    }
+
+    /// The two racers must both be reachable from mainland China; Google's DoH
+    /// is not, and a dead racer costs every negative answer a full timeout.
+    #[test]
+    fn both_resolvers_are_mainland_reachable() {
+        assert_eq!(DOH_ENDPOINTS.len(), 2);
+        assert!(DOH_ENDPOINTS[0].starts_with("https://dns.alidns.com/"));
+        assert!(
+            !DOH_ENDPOINTS.iter().any(|endpoint| endpoint.contains("dns.google")),
+            "dns.google is unreachable from mainland networks"
+        );
+    }
+
+    /// Field-for-field the shape `dns.alidns.com` returns for a real record.
+    #[test]
+    fn alibaba_srv_payload_parses() {
+        let body: Value = serde_json::from_str(
+            r#"{"Status":0,"TC":false,"RD":true,"RA":true,"AD":false,"CD":false,
+                "Question":{"name":"_imaps._tcp.fastmail.com.","type":33},
+                "Answer":[{"name":"_imaps._tcp.fastmail.com.","TTL":3600,"type":33,
+                           "data":"0 1 993 imap.fastmail.com."}]}"#,
+        )
+        .expect("valid JSON");
+        assert_eq!(
+            parse_srv_answers(&body),
+            Some(vec![(993, "imap.fastmail.com".to_string())])
+        );
+    }
+
+    /// A negative answer is an answer: the race can settle immediately instead
+    /// of waiting for the slower resolver to time out.
+    #[test]
+    fn no_such_record_is_an_answer_but_servfail_is_not() {
+        let empty: Value = serde_json::from_str(r#"{"Status":0}"#).unwrap();
+        assert_eq!(parse_srv_answers(&empty), Some(Vec::new()));
+
+        let nxdomain: Value = serde_json::from_str(r#"{"Status":3}"#).unwrap();
+        assert_eq!(parse_srv_answers(&nxdomain), Some(Vec::new()));
+
+        let servfail: Value = serde_json::from_str(r#"{"Status":2}"#).unwrap();
+        assert_eq!(parse_srv_answers(&servfail), None);
+
+        // A captive portal or a plain-text error page never reaches this far,
+        // but a body without `Status` means "no verdict" too.
+        let junk: Value = serde_json::from_str(r#"{"Answer":[]}"#).unwrap();
+        assert_eq!(parse_srv_answers(&junk), None);
+    }
+
+    /// RFC 2782: target `.` means the service is not offered here.
+    #[test]
+    fn disabled_service_records_are_skipped() {
+        let body: Value = serde_json::from_str(
+            r#"{"Status":0,"Answer":[
+                {"type":33,"data":"0 0 0 ."},
+                {"type":5,"data":"imap.example.com."},
+                {"type":33,"data":"10 5 143 imap.example.com."}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_srv_answers(&body),
+            Some(vec![(143, "imap.example.com".to_string())])
+        );
+    }
+
+    /// The SRV level must work through the mainland resolver on its own, with
+    /// no Autoconfig document to lean on. Run with
+    /// `cargo test --lib live_srv -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "needs network access"]
+    async fn live_srv_level_answers_over_mainland_doh() {
+        let client = http().expect("http client");
+        let name = "_imaps._tcp.gmail.com";
+        let started = Instant::now();
+        let records = srv(client, name, Instant::now() + BUDGET).await;
+        println!("{name} → {records:?} in {} ms", started.elapsed().as_millis());
+        assert!(!records.is_empty(), "level 2 came back empty");
+        assert!(records.iter().any(|(port, host)| *port == 993 && host.contains("imap")));
     }
 
     /// End-to-end against real servers. Ignored by default because it needs

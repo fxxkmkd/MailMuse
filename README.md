@@ -202,11 +202,13 @@ setx MICROSOFT_CLIENT_SECRET "yyy"                        # 可选
 | 级别 | 手段 | 说明 |
 | --- | --- | --- |
 | 1 | Mozilla Autoconfig / ISPDB | `autoconfig.<domain>` → `<domain>/.well-known/autoconfig` → `autoconfig.thunderbird.net`，解析 `clientConfig` 取主机、端口与 `socketType` |
-| 2 | DNS SRV（DoH 查询，双端点竞速） | `_imaps._tcp` / `_imap._tcp` / `_pop3s._tcp` / `_pop3._tcp` / `_submissions._tcp` / `_submission._tcp`，跳过 target 为 `.` 的禁用记录；命中的目标再探一次 Banner 校验，顺带纠正真实的加密方式 |
+| 2 | DNS SRV（DoH 查询，双端点竞速） | `_imaps._tcp` / `_imap._tcp` / `_pop3s._tcp` / `_pop3._tcp` / `_submissions._tcp` / `_submission._tcp`，跳过 target 为 `.` 的禁用记录；命中的目标再探一次 Banner 校验，顺带纠正真实的加密方式。DoH 同时打阿里 `dns.alidns.com` 与 Cloudflare，取先给出记录的那个——两个都能在大陆直接访问，`dns.google` 已移除（大陆不可达，会让每次「没有 SRV 记录」都白等到超时） |
 | 3 | Exchange Autodiscover | `autodiscover.<domain>/autodiscover/autodiscover.xml` 与 `_autodiscover._tcp`，只取 EWS 地址（不做 NTLM 认证探测） |
 | 4 | 常见主机名 + Banner 探测 | `mail.` / `imap.` / `pop.` / `smtp.<domain>` 的 993·143·995·465·587，先 TLS 再 STARTTLS，用协议 Banner（`* OK` / `+OK` / `220`）确认协议 |
 
 第 4 级最多 3 个探测同时在线，每个任务启动前随机错开 50–150 ms——自建邮局（Mailcow / Poste.io / 宝塔）的 Fail2ban 会把同一毫秒的多个 SYN 当端口扫描。`mail.<domain>` 的 993/465/587/995 与 SRV 目标遇到超时会等 300 ms 重试一次（首次 DNS 未命中、TLS 握手偏慢都能被这一次救回来），明确的 `ConnectionRefused` 则直接跳过。
+
+「没有 SRV 记录」本身也算答复：一个解析器给出否定答案后，最多再等另一个 250 ms，不会因为某个端点慢或被墙就让整级卡在那儿。
 
 探测结果里若有多个协议，输入框上方会出现 IMAP / POP3 / EWS 切换标签（默认 IMAP，其次 EWS），点一下即换一套服务器配置。加密方式按端口权重推断（993/995/465 → SSL，143/110/587 → STARTTLS），探测到的 `plain` 也会保留——这三档 POP3 都支持，账号里还能手动勾「明文 / 忽略证书错误」。
 
