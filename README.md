@@ -107,7 +107,7 @@ mailmuse/
 | 升级 | 直接安装新版本；数据目录独立，不受影响 |
 | 卸载 | 卸载只删程序，**不会**删除 `%APPDATA%\MailMuse` 里的邮件与账号；想彻底清除请手动删该目录 |
 
-发布流程：维护者推送形如 `v0.2.0` 的标签后，GitHub Actions 自动编译并把两种安装包挂到一个**草稿** Release 上；点「Publish」之前对外不可见。
+发布流程：维护者推送形如 `v0.2.1` 的标签后，GitHub Actions 自动编译并把两种安装包挂到一个**草稿** Release 上；点「Publish」之前对外不可见。
 
 ---
 
@@ -152,7 +152,7 @@ cargo tauri build
 
 | 触发 | 行为 |
 | --- | --- |
-| 推送 `v*` 标签（如 `v0.2.0`） | 先校验标签与 `Cargo.toml` / `tauri.conf.json` 里的版本一致，跑 `clippy`、`cargo test`，再构建 NSIS + MSI 并上传到**草稿** Release |
+| 推送 `v*` 标签（如 `v0.2.1`） | 先校验标签与 `Cargo.toml` / `tauri.conf.json` 里的版本一致，跑 `clippy`、`cargo test`，再构建 NSIS + MSI 并上传到**草稿** Release |
 | 手动 `workflow_dispatch` | 同上，但以当前应用版本号（`v<version>`）建草稿 Release |
 
 两种安装包都会作为 Release 资产上传；Release 保持草稿状态，确认无误后手动点「Publish」。
