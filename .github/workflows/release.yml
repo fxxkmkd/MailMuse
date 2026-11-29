@@ -72,11 +72,27 @@ jobs:
       # (the bin depends on the lib, so they never overlap) and leaves every
       # asset file in place; the second then only finds them existing.
       # `shell: bash` is required so a failing first command fails the step.
+      #
+      # On failure the diagnostics are re-emitted as workflow annotations.
+      # Reading the raw step log needs admin rights on the repository (the logs
+      # API answers 403 otherwise), while check annotations stay public, so this
+      # is the only way an outside contributor can see what broke.
       - name: Lint (warnings are errors)
         shell: bash
         run: |
-          cargo clippy --manifest-path src-tauri/Cargo.toml --lib --bins -- -D warnings
-          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+          set -euo pipefail
+          lint () {
+            local log="$RUNNER_TEMP/clippy.log"
+            if ! cargo clippy --manifest-path src-tauri/Cargo.toml "$@" -- -D warnings >"$log" 2>&1; then
+              grep -E '^(error|warning)(\[[^]]+\])?:|^ *--> |^ *= (note|help):' "$log" \
+                | head -n 20 \
+                | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+              cat "$log"
+              return 1
+            fi
+          }
+          lint --lib --bins
+          lint --all-targets
 
       # Same pattern: `--lib` builds lib -> lib-test strictly one after the
       # other (and runs the unit tests), then `--all-targets` adds the bin and
