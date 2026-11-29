@@ -130,6 +130,23 @@ fn redirect_path(provider: &str) -> &'static str {
     }
 }
 
+/// The prefix a mangled-callback recovery must re-attach to a bare code body.
+///
+/// Google's authorization codes are `4/<body>`; a proxy that rebuilds the
+/// origin-form by cutting at the last `/` of the absolute-form request line
+/// slices exactly at that slash, so recovery sees the body only. Microsoft's
+/// codes contain no slash and its redirect lands on `/`, so nothing was cut
+/// and the prefix is empty. If Google ever changes the prefix the recovery
+/// produces a code the token endpoint rejects — a loud `invalid_grant`, never
+/// silent data loss.
+fn code_prefix(provider: &str) -> &'static str {
+    if provider == "microsoft" {
+        ""
+    } else {
+        "4/"
+    }
+}
+
 /// The loopback redirect to advertise and to exchange for `provider` on `port`.
 ///
 /// `localhost`, not `127.0.0.1`: both registrations use that host, and RFC 8252
@@ -259,8 +276,19 @@ pub async fn oauth_complete_manual(
         ));
     }
 
-    let callback = parse_request_target(&manual_request_target(&callback_url));
+    let normalized = manual_request_target(&callback_url);
+    let mut callback = parse_request_target(&normalized);
     let route = redirect_path(&pending.provider);
+    // The address bar shows the *same* mangled URL a proxy delivered to the
+    // listener, so the paste box must accept what the listener would have.
+    if !callback.route_matches(route) && !callback.carries_result() {
+        if let Some(recovered) =
+            recover_mangled_callback(&normalized, code_prefix(&pending.provider))
+        {
+            crate::trace::log("manual | mangled absolute-form callback recovered");
+            callback = recovered;
+        }
+    }
     if !callback.route_matches(route) {
         let expected = if route == "/" {
             "根路径（http://localhost:端口/…）".to_string()
@@ -273,9 +301,15 @@ pub async fn oauth_complete_manual(
         )));
     }
 
-    let Callback { code, state: got_state, error, error_description, .. } = callback;
+    let Callback { code, state: got_state, error, error_description, recovered } = callback;
 
-    if got_state.as_deref() != Some(pending.state.as_str()) {
+    // Same rule as the listener: a recovered callback has no `state` to compare
+    // (the mangler cut it off), but a *present* one must still match.
+    let state_ok = match got_state.as_deref() {
+        Some(s) => s == pending.state.as_str(),
+        None => recovered,
+    };
+    if !state_ok {
         return Err(ApiError::bad(
             "链接里的 state 与当前这次登录不一致：多半是复制了更早一次登录的地址，或中间又点过一次登录。\
              请重新点一次登录，再粘贴它给出的那条链接。",
@@ -533,7 +567,11 @@ async fn run_oauth_callback(
                 let provider = pending.provider.clone();
                 let expected_state = pending.state.clone();
                 tokio::spawn(async move {
-                    let expected = ExpectedCallback { path: expected_path, state: &expected_state };
+                    let expected = ExpectedCallback {
+                        path: expected_path,
+                        code_prefix: code_prefix(&provider),
+                        state: &expected_state,
+                    };
                     let outcome = handle_callback_connection(
                         stream,
                         &expected,
@@ -645,6 +683,9 @@ enum Outcome {
 struct ExpectedCallback<'a> {
     /// The registered redirect path: `/callback` for Google, `/` for Microsoft.
     path: &'static str,
+    /// What a mangled-callback recovery must re-attach to a bare code body:
+    /// `4/` for Google, empty for Microsoft (see [`code_prefix`]).
+    code_prefix: &'static str,
     /// The `state` minted for this authorize request — and only this one.
     state: &'a str,
 }
@@ -658,6 +699,12 @@ struct Callback {
     state: Option<String>,
     error: Option<String>,
     error_description: Option<String>,
+    /// True when the callback was rebuilt by [`recover_mangled_callback`].
+    ///
+    /// A recovered callback carries no `state` — the mangler cut `?state=…&code=`
+    /// off together with the path — so the caller must accept it in place of the
+    /// state comparison. It does *not* override an explicit (mismatched) state.
+    recovered: bool,
 }
 
 impl Callback {
@@ -866,6 +913,65 @@ fn percent_decode_path(path: &str) -> String {
     }
 }
 
+/// Rebuild a callback whose absolute-form request line was mangled in transit.
+///
+/// Chrome hands a system proxy an absolute-form request line —
+/// `GET http://localhost:57279/callback?state=…&code=4/0AUn6…&scope=… HTTP/1.1` —
+/// and a proxy that reduces it to origin-form by cutting at the *last* `/` of
+/// the URL (instead of the one after the host) keeps everything from the slash
+/// *inside the authorization code*: the request arrives as
+/// `GET /0AUn6…&scope=email%20profile%20…&authuser=0&prompt=consent HTTP/1.1`,
+/// with no `/callback`, no `?`, no `state` and no `code=` key. The whole
+/// handshake then looks like an off-route probe, the listener answers `204`,
+/// and Chrome sits on the consent page until the deadline. Microsoft never
+/// trips this because "cut at the last slash" happens to equal "cut at the
+/// host boundary" for a root redirect with a slash-free code.
+///
+/// The recovery is deliberately narrow: an intact query (`?`) belongs to the
+/// normal parse; the tail must parse as form parameters; and when no explicit
+/// `code` survived (the observed mangle removes the `code=` key with the head),
+/// the body must be long and URL-safe to stand in for one. The cut
+/// `?state=…&code=` head cannot be reconstructed — `code_prefix` re-attaches
+/// the provider's fixed prefix and the PKCE-bound, one-shot exchange on a
+/// random 3-minute port is the judge. The route check has already failed for
+/// this target, so `path` is inert.
+fn recover_mangled_callback(target: &str, code_prefix: &str) -> Option<Callback> {
+    if target.contains('?') {
+        return None;
+    }
+    let rest = target.strip_prefix('/').unwrap_or(target);
+    // The first `&` ends the code body: a code itself never contains one.
+    let amp = rest.find('&')?;
+    let (body, params) = (&rest[..amp], &rest[amp + 1..]);
+    if !params.contains('=') {
+        return None;
+    }
+
+    let mut out = Callback { recovered: true, ..Default::default() };
+    for (key, value) in url::form_urlencoded::parse(params.as_bytes()) {
+        match key.as_ref() {
+            "code" => out.code = Some(value.into_owned()),
+            "state" => out.state = Some(value.into_owned()),
+            "error" => out.error = Some(value.into_owned()),
+            "error_description" => out.error_description = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    // A milder mangle that kept `code=`/`state=`/`error=` in the tail needs no
+    // body at all; the headless shape is the one where the body *is* the code.
+    if out.code.is_none() && out.error.is_none() {
+        if body.len() < 16
+            || !body
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+        {
+            return None;
+        }
+        out.code = Some(format!("{code_prefix}{body}"));
+    }
+    Some(out)
+}
+
 /// Serve one connection on the loopback port.
 ///
 /// `finish` performs the code exchange. It is a parameter rather than a direct
@@ -919,7 +1025,7 @@ where
         return Outcome::KeepWaiting;
     }
 
-    let callback = parse_request_target(target);
+    let mut callback = parse_request_target(target);
     crate::trace::log(&format!(
         "conn | {} {} code={} state={}",
         method,
@@ -932,13 +1038,23 @@ where
     // listener: a request the browser makes on its own. Acknowledge it (nothing
     // to render) and keep the handshake open. This is the *only* branch allowed
     // to answer 204.
-    if !callback.route_matches(expected.path) {
-        crate::trace::log(&format!(
-            "conn | off-route (expected {}), answering 204 and waiting",
-            expected.path
-        ));
-        respond(&mut stream, 204, "").await;
-        return Outcome::KeepWaiting;
+    if !callback.route_matches(expected.path) && !callback.carries_result() {
+        // A system proxy in front of the browser can mangle the absolute-form
+        // request line into a path that *is* the callback, headless. Recovery
+        // only fires when the strict parse found nothing to act on.
+        if let Some(recovered) = recover_mangled_callback(target, expected.code_prefix) {
+            crate::trace::log(
+                "conn | mangled absolute-form callback recovered (a proxy cut the request line inside the code)",
+            );
+            callback = recovered;
+        } else {
+            crate::trace::log(&format!(
+                "conn | off-route (expected {}), answering 204 and waiting",
+                expected.path
+            ));
+            respond(&mut stream, 204, "").await;
+            return Outcome::KeepWaiting;
+        }
     }
 
     // On the registered path but with nothing to act on — a typed URL, a probe.
@@ -956,9 +1072,17 @@ where
         return Outcome::KeepWaiting;
     }
 
-    let Callback { code, state: got_state, error, error_description, .. } = callback;
+    let Callback { code, state: got_state, error, error_description, recovered } = callback;
 
-    if got_state.as_deref() != Some(expected.state) {
+    // A recovered callback lost its `state` to the mangler, so there is nothing
+    // to compare — the recovery signature itself is the identity check. A
+    // *present* state must still match, recovered or not.
+    let state_ok =
+        match got_state.as_deref() {
+            Some(s) => s == expected.state,
+            None => recovered,
+        };
+    if !state_ok {
         // Keep listening: this belongs to another (probably older) sign-in, and
         // the redirect we are waiting for may still be on its way.
         crate::trace::log("conn | state MISMATCH, keeping the listener open");
@@ -2488,7 +2612,8 @@ mod callback_tests {
             let mut outcomes = Vec::new();
             for _ in 0..2 {
                 let (stream, _) = listener.accept().await.expect("accept");
-                let expected = ExpectedCallback { path: "/callback", state: "StateAbC123" };
+                let expected =
+                    ExpectedCallback { path: "/callback", code_prefix: "4/", state: "StateAbC123" };
                 outcomes.push(
                     handle_callback_connection(stream, &expected, None, |code| async move {
                         Ok(format!("signed-in:{code}"))
@@ -2566,7 +2691,8 @@ mod callback_tests {
         let addr = listener.local_addr().expect("addr");
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
-            let expected = ExpectedCallback { path: "/callback", state: "St4tE4f2" };
+            let expected =
+                ExpectedCallback { path: "/callback", code_prefix: "4/", state: "St4tE4f2" };
             handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }).await
         });
 
@@ -2593,15 +2719,82 @@ mod callback_tests {
         }
     }
 
-    /// Microsoft's redirect: an ~890-character `code` on the bare origin, `state`
-    /// after it, again split across reads.
+    /// The request a system proxy delivers when it rebuilds an absolute-form
+    /// request line by cutting at the *last* `/` of the URL: the callback
+    /// arrives headless — no `/callback`, no `?`, no `state`, no `code=` key —
+    /// with Google's code body sitting in the path. This is the exact shape
+    /// observed in the wild (a proxy's "absolute → origin" rewrite slices at
+    /// the slash *inside* Google's `4/…` code, so Microsoft never trips it).
+    #[tokio::test]
+    async fn a_proxy_mangled_absolute_form_callback_is_recovered() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let expected =
+                ExpectedCallback { path: "/callback", code_prefix: "4/", state: "St4tE4f2" };
+            handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }).await
+        });
+
+        let body = format!("0AUn6Hd8{}", "Jnl93tGu".repeat(9));
+        let request = format!(
+            "GET /{body}&scope=email%20profile%20https%3A%2F%2Fwww.googleapis.com%2F\
+             auth%2Fuserinfo.profile&authuser=0&prompt=consent HTTP/1.1\r\n\
+             Host: localhost\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\n\r\n"
+        );
+
+        let response = send_in_pieces(addr, &request, 3).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "a recovered callback must be answered with a document, not a 204: {:?}",
+            &response[..response.len().min(40)]
+        );
+        assert!(response.contains("授权成功"));
+
+        match server.await.expect("server") {
+            Outcome::Done(Ok(got)) => assert_eq!(got, format!("4/{body}")),
+            other => panic!("expected the recovered code to complete the sign-in, got {other:?}"),
+        }
+    }
+
+    /// Recovery must stay narrow: intact queries, plain probes and short or
+    /// exotic "bodies" are not callbacks and must be left to the strict parse.
+    #[test]
+    fn mangled_callback_recovery_rejects_everything_that_is_not_one() {
+        let prefix = "4/";
+        // An intact query is the normal parse's job.
+        assert!(recover_mangled_callback("/callback?code=4/0AUn6&state=s", prefix).is_none());
+        // No parameter tail at all.
+        assert!(recover_mangled_callback("/favicon.ico", prefix).is_none());
+        // A body far too short to be a code.
+        assert!(recover_mangled_callback("/short&scope=email", prefix).is_none());
+        // Path syntax inside the "body".
+        assert!(recover_mangled_callback("/no/slashes/allowed&scope=email", prefix).is_none());
+        // A tail without any `=` is not form data.
+        assert!(recover_mangled_callback("/0AUn6abcdefghij123456&nope", prefix).is_none());
+
+        // The real shape: recovers the body with the prefix re-attached.
+        let target = "/0AUn6abcdefghij123456&authuser=0&prompt=consent";
+        let got = recover_mangled_callback(target, prefix).expect("the observed shape recovers");
+        assert_eq!(got.code.as_deref(), Some("4/0AUn6abcdefghij123456"));
+        assert!(got.recovered);
+        assert!(got.state.is_none(), "the mangler cut the state off with the head");
+
+        // A milder mangle that kept `code=` keeps the parsed value.
+        let kept = "/straypath&code=4/RealCode12345678&state=kept";
+        let got = recover_mangled_callback(kept, prefix).expect("a kept code recovers");
+        assert_eq!(got.code.as_deref(), Some("4/RealCode12345678"));
+        assert_eq!(got.state.as_deref(), Some("kept"));
+        // An explicit state survives the recovery and must still be checked.
+        assert!(got.recovered);
+    }
     #[tokio::test]
     async fn a_long_microsoft_callback_is_read_whole_on_the_bare_origin() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
-            let expected = ExpectedCallback { path: "/", state: "MsState42" };
+            let expected = ExpectedCallback { path: "/", code_prefix: "", state: "MsState42" };
             handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }).await
         });
 
@@ -2635,7 +2828,7 @@ mod callback_tests {
         let addr = listener.local_addr().expect("addr");
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
-            let expected = ExpectedCallback { path: "/", state: "fresh" };
+            let expected = ExpectedCallback { path: "/", code_prefix: "", state: "fresh" };
             handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }).await
         });
 
@@ -2663,7 +2856,8 @@ mod callback_tests {
         });
 
         let (stream, _) = listener.accept().await.expect("accept");
-        let expected = ExpectedCallback { path: "/callback", state: "fresh" };
+        let expected =
+                ExpectedCallback { path: "/callback", code_prefix: "4/", state: "fresh" };
         let outcome = tokio::time::timeout(
             Duration::from_secs(2),
             handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }),
@@ -2686,7 +2880,8 @@ mod callback_tests {
             let mut seen = Vec::new();
             for _ in 0..2 {
                 let (stream, _) = listener.accept().await.expect("accept");
-                let expected = ExpectedCallback { path: "/callback", state: "fresh" };
+                let expected =
+                ExpectedCallback { path: "/callback", code_prefix: "4/", state: "fresh" };
                 seen.push(
                     handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }).await,
                 );
