@@ -595,6 +595,52 @@ a { color: var(--accent); }
 .account-row .addr { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .account-row .warn { color: var(--danger); font-size: 12px; }
 
+/* Outlook-style minimal account tree: one quiet row per account, expanding
+   in place to its own folders. Deliberately plain — no cards, no borders,
+   just indentation, a small arrow and a grey unread badge. */
+.account-tree { display: flex; flex-direction: column; gap: 1px; }
+.acc-empty { color: var(--muted); font-size: 13px; padding: 4px 8px; }
+.acc-node { display: flex; flex-direction: column; gap: 1px; }
+.acc-head {
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 6px; border-radius: 8px;
+  font-size: 13px; color: var(--text-2);
+  width: 100%; min-width: 0; text-align: left;
+  background: none; border: none; cursor: pointer;
+  transition: background .12s;
+}
+.acc-head:hover { background: var(--hover); }
+.acc-node.active > .acc-head { color: var(--text-1); font-weight: 600; background: var(--accent-soft); }
+.acc-arrow {
+  flex: none; width: 12px; text-align: center;
+  font-size: 10px; color: var(--muted);
+  transition: transform .15s ease;
+}
+.acc-arrow.open { transform: rotate(90deg); }
+.acc-head .addr { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acc-warn { color: var(--danger); font-size: 12px; flex: none; }
+.acc-badge {
+  flex: none; font-style: normal;
+  min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px;
+  display: grid; place-items: center;
+  font-size: 11px; font-weight: 600;
+  color: var(--muted);
+}
+.acc-badge.zero { display: none; }
+.acc-folders { display: flex; flex-direction: column; gap: 1px; padding-left: 20px; }
+.acc-folder {
+  display: flex; align-items: center; gap: 8px;
+  padding: 4px 8px; border-radius: 7px;
+  font-size: 12.5px; color: var(--text-2);
+  width: 100%; min-width: 0; text-align: left;
+  background: none; border: none; cursor: pointer;
+  transition: background .12s;
+}
+.acc-folder svg { width: 16px; height: 16px; flex: none; }
+.acc-folder span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acc-folder:hover { background: var(--hover); }
+.acc-folder.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
 .rail-add {
   display: flex; align-items: center; gap: 8px;
   margin-top: 8px; padding: 6px 10px;
@@ -1654,3 +1700,26 @@ a { color: var(--accent); }
   .reader-scroll { padding: 14px 14px 80px; }
   .thread-title { font-size: 18px; }
 }
+
+/* Remote-image privacy banner (reading pane, under the thread header). */
+.image-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin: 0 0 10px; padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--accent-soft, #eef3fb);
+  border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
+  font-size: 12.5px; color: var(--text-2);
+}
+.image-banner .ib-text { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+.image-banner .ib-text svg { width: 15px; height: 15px; flex: none; }
+.image-banner .ib-actions { display: inline-flex; gap: 8px; flex: none; }
+.image-banner .mini-btn { white-space: nowrap; }
+
+/* Zoomable image inside the lightbox (mail pictures, not attachments). */
+.lightbox-zoomable {
+  max-width: 92vw; max-height: 88vh;
+  cursor: grab; user-select: none; -webkit-user-drag: none;
+  transition: transform .06s linear;
+  border-radius: 6px; box-shadow: 0 12px 48px rgba(0,0,0,.35);
+}
+.lightbox-zoomable:active { cursor: grabbing; }

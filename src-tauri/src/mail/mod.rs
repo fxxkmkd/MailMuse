@@ -5,6 +5,7 @@ pub mod idle;
 pub mod imap;
 pub mod mapi;
 pub mod mime;
+pub mod poll;
 pub mod pop3;
 pub mod providers;
 pub mod scheduler;

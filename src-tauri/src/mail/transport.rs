@@ -86,10 +86,32 @@ fn connect_to_proxy(spec: &ProxySpec) -> Result<TcpStream, String> {
 
 /// Without a read timeout a hung server (or a proxy that accepts CONNECT but
 /// never answers) blocks the spawn_blocking thread forever.
+///
+/// The OS-level keepalive matters as much as the timeouts: an IDLE connection
+/// that sits quietly for minutes gets silently dropped by home routers, CGNAT
+/// gateways and proxy software that forgets the mapping. Without keepalive the
+/// next `DONE` write hangs until the 30 s timeout, the watcher reconnects, and
+/// the mail that arrived in between is late by a full reconnect cycle. The
+/// Thunderbird stack (nsSocketTransport) keeps the same budget: probe after
+/// 30 s of silence, then every 10 s, give up after 3 misses.
 fn set_timeouts(stream: &TcpStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_nodelay(true);
+    enable_keepalive(stream);
+}
+
+fn enable_keepalive(stream: &TcpStream) {
+    let mut ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    // The retry count is a Windows extension (SIO_KEEPALIVE_VALS); on other
+    // platforms the OS default count applies, which is fine.
+    #[cfg(windows)]
+    {
+        ka = ka.with_retries(3);
+    }
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&ka);
 }
 
 /* --------------------------------------------------------------- HTTP CONNECT */

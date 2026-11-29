@@ -97,19 +97,14 @@
     <button class="compose-btn" id="btn-compose"><svg><use href="#i-pencil"/></svg><span>写邮件</span></button>
 
     <nav class="folders" id="folders">
-      <button class="folder" data-folder="inbox"><svg><use href="#i-inbox"/></svg><span>收件箱</span><em class="count" data-count="inbox"></em></button>
-      <button class="folder" data-folder="starred"><svg><use href="#i-star"/></svg><span>已加星标</span><em class="count" data-count="starred"></em></button>
-      <button class="folder" data-folder="snoozed"><svg><use href="#i-clock"/></svg><span>稍后处理</span></button>
-      <button class="folder" data-folder="sent"><svg><use href="#i-send"/></svg><span>已发送</span></button>
-      <button class="folder" data-folder="drafts"><svg><use href="#i-draft"/></svg><span>草稿</span></button>
-      <button class="folder" data-folder="archive"><svg><use href="#i-archive"/></svg><span>归档</span></button>
-      <button class="folder" data-folder="spam"><svg><use href="#i-spam"/></svg><span>垃圾邮件</span></button>
-      <button class="folder" data-folder="trash"><svg><use href="#i-trash"/></svg><span>已删除</span></button>
+      <button class="folder" data-view="all" title="所有账号的收件箱"><svg><use href="#i-inbox"/></svg><span>所有收件箱</span><em class="count" data-count="all"></em></button>
+      <button class="folder" data-view="unread" title="所有账号的未读邮件"><svg><use href="#i-clock"/></svg><span>未读</span><em class="count" data-count="unread"></em></button>
+      <button class="folder" data-view="flagged" title="所有账号的旗标邮件"><svg><use href="#i-star"/></svg><span>旗标</span><em class="count" data-count="flagged"></em></button>
     </nav>
 
     <div class="rail-section">
       <div class="rail-title">账号</div>
-      <div id="account-list" class="account-list"></div>
+      <div id="account-tree" class="account-tree"></div>
       <button class="rail-add" id="btn-add-account"><svg><use href="#i-plus"/></svg><span>添加账号</span></button>
     </div>
 
@@ -167,6 +162,7 @@
 
       <div class="reader-scroll" id="reader-scroll">
         <div class="thread-head" id="thread-head"></div>
+        <div class="image-banner" id="image-banner" hidden></div>
         <div class="thread-messages" id="thread-messages"></div>
 
         <div class="quick-reply" id="quick-reply">

@@ -1,12 +1,22 @@
-//! IMAP IDLE (RFC 2177).
+//! IMAP IDLE (RFC 2177) — the primary "new mail" signal path.
 //!
 //! One long-lived connection per account sits in IDLE and tells the UI the
-//! moment the server says the mailbox changed. That is the difference between
-//! "refresh every N minutes" and mail arriving while you look at the list.
+//! moment the server says the mailbox changed. Three layers of heartbeat keep
+//! that connection alive through NATs, home routers and proxy software that
+//! forget silent mappings (the Thunderbird stack does the same):
 //!
-//! Each watcher owns a blocking thread for the lifetime of the process: the
-//! `imap` crate is synchronous, and holding a session open is exactly the point
-//! of IDLE. Failures back off exponentially instead of hammering the server.
+//! 1. **OS keepalive** — `transport::dial` sets SO_KEEPALIVE 30 s/10 s/3.
+//! 2. **Protocol keepalive** — IDLE is re-issued every 240 s instead of the
+//!    RFC-recommended 29 min: far below the idle timeouts seen on domestic
+//!    networks, still negligible traffic.
+//! 3. **Reconnect backoff** — after a drop, reconnection steps 1 s → 2 s →
+//!    5 s → 15 s and stays at 15 s, so the watcher is listening again within
+//!    a quarter minute of the network coming back.
+//!
+//! On a wake-up the fetch is **header-first**: only UIDs above the last one
+//! seen are downloaded (usually one message), the event is pushed to the UI
+//! immediately, and a bounded background sync follows to catch flag/move
+//! changes without ever re-notifying.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,10 +31,18 @@ use crate::mail::{accounts, imap, sync};
 use crate::model::Account;
 use crate::state::AppState;
 
-/// RFC 2177 recommends re-issuing IDLE at least every 29 minutes.
-const KEEPALIVE: Duration = Duration::from_secs(29 * 60);
-const MIN_BACKOFF: Duration = Duration::from_secs(5);
-const MAX_BACKOFF: Duration = Duration::from_secs(300);
+/// Re-issue IDLE every four minutes. RFC 2177's 29-minute advice predates the
+/// reality of CGNAT and always-on proxies: connections that sit silent for
+/// half an hour are routinely dead long before the server says so.
+const KEEPALIVE: Duration = Duration::from_secs(240);
+
+/// Reconnect backoff ladder, seconds. Capped at 15: after a network blip the
+/// watcher must be listening again well inside a minute.
+const BACKOFF_STEPS: [u64; 4] = [1, 2, 5, 15];
+
+fn backoff(step: usize) -> Duration {
+    Duration::from_secs(BACKOFF_STEPS[step.min(BACKOFF_STEPS.len() - 1)])
+}
 
 /// Blocking: returns once the selected mailbox changes.
 fn wait_for_change(acc: &Account, cred: &imap::Credential) -> Result<(), String> {
@@ -34,7 +52,7 @@ fn wait_for_change(acc: &Account, cred: &imap::Credential) -> Result<(), String>
         .select("INBOX")
         .map_err(|e| format!("IDLE 打开收件箱失败: {e}"))?;
 
-    // `keepalive` re-issues IDLE in place when the 29-minute timer fires, so
+    // `keepalive` re-issues IDLE in place when the 240-second timer fires, so
     // this only returns when the mailbox actually moved (or the link died).
     // The handle borrows the session mutably, hence the scoped block.
     let outcome = {
@@ -60,7 +78,13 @@ fn wait_for_change(acc: &Account, cred: &imap::Credential) -> Result<(), String>
 /// The Tauri runtime is global, so it works from any thread — and from an
 /// async command too.
 pub fn ensure(state: &Arc<AppState>) {
-    let idle_enabled = state.settings.read().unwrap_or_else(|e| e.into_inner()).get().sync.idle;
+    let idle_enabled = state
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get()
+        .sync
+        .idle;
     if !idle_enabled {
         return;
     }
@@ -68,7 +92,10 @@ pub fn ensure(state: &Arc<AppState>) {
         if account.usable_transport() != "imap" || account.imap.host.is_empty() {
             continue;
         }
-        let mut running = state.idle_accounts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut running = state
+            .idle_accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !running.insert(account.id.clone()) {
             continue;
         }
@@ -87,7 +114,10 @@ pub fn ensure(state: &Arc<AppState>) {
 }
 
 async fn watch(state: Arc<AppState>, account_id: String) {
-    let mut backoff = MIN_BACKOFF;
+    let mut step = 0usize;
+    // Highest UID already persisted for this mailbox. 0 = no baseline yet, so
+    // the first wake-up falls back to the bounded full sync.
+    let mut last_uid: u32 = 0;
     loop {
         let account = match accounts::get(&state, &account_id) {
             Ok(account) => account,
@@ -103,8 +133,8 @@ async fn watch(state: Arc<AppState>, account_id: String) {
             Err(_) => {
                 // Expired token, bad password, or offline. Retry later; the
                 // inbox listing still works through manual sync.
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(MAX_BACKOFF);
+                tokio::time::sleep(backoff(step)).await;
+                step += 1;
                 continue;
             }
         };
@@ -114,28 +144,63 @@ async fn watch(state: Arc<AppState>, account_id: String) {
 
         match outcome {
             Ok(Ok(())) => {
-                backoff = MIN_BACKOFF;
-                if let Ok(report) = sync::sync_account(state.clone(), &account_id, Some(30)).await {
-                    if report.new_messages > 0 {
-                        let _ = state.events.send(json!({
-                            "type": "sync",
-                            "accountId": report.account_id,
-                            "mailbox": report.mailbox,
-                            "newMessages": report.new_messages,
-                            "total": report.total,
-                            "at": crate::util::now_iso(),
-                        }));
+                step = 0;
+                // Both phases run under the per-account sync guard, the same
+                // one a manual "立即同步" takes — a poll and a click can never
+                // interleave on one mailbox.
+                let _guard = state.sync_guard(&account_id).await;
+                // Phase 1 — download only what is actually new and push the
+                // notification the moment it is persisted.
+                let acc = account.clone();
+                let cred = cred.clone();
+                let since = last_uid;
+                let fetched = tokio::task::spawn_blocking(move || {
+                    imap::fetch_new_since(&acc, &cred, "INBOX", since)
+                })
+                .await;
+                match fetched {
+                    Ok(Ok((remote, highest))) => {
+                        if highest > last_uid {
+                            last_uid = highest;
+                        }
+                        if !remote.is_empty() {
+                            let converted = remote
+                                .into_iter()
+                                .map(|m| (m.uid, m.flags, m.parsed))
+                                .collect();
+                            match sync::ingest_remote(state.clone(), &account_id, "INBOX", converted).await {
+                                Ok(report) => sync::emit_new(&state, &report),
+                                Err(err) => crate::trace::log(&format!(
+                                    "idle | {account_id} ingest failed, falling back to full sync: {}",
+                                    err.message
+                                )),
+                            }
+                        }
                     }
+                    // Incremental path unavailable (uid_search rejected, server
+                    // quirk, transient error): the full sync below covers it.
+                    Ok(Err(err)) => {
+                        crate::trace::log(&format!("idle | {account_id} incremental fetch: {err}"))
+                    }
+                    Err(err) => {
+                        crate::trace::log(&format!("idle | {account_id} fetch task: {err}"))
+                    }
+                }
+
+                // Phase 2 — bounded catch-up for flags/moves (usually finds
+                // nothing new after phase 1, so it stays silent).
+                if let Ok(report) = sync::sync_account(state.clone(), &account_id, Some(30)).await {
+                    sync::emit_new(&state, &report);
                 }
             }
             Ok(Err(err)) => {
-                eprintln!("[idle] {account_id}: {err}");
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(MAX_BACKOFF);
+                crate::trace::log(&format!("idle | {account_id}: {err}"));
+                tokio::time::sleep(backoff(step)).await;
+                step += 1;
             }
             Err(_) => {
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(MAX_BACKOFF);
+                tokio::time::sleep(backoff(step)).await;
+                step += 1;
             }
         }
     }
@@ -150,4 +215,19 @@ pub fn supports_idle(acc: &Account, cred: &imap::Credential) -> ApiResult<bool> 
     let has = caps.has_str("IDLE");
     let _ = session.logout();
     Ok(has)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_ladder_is_capped_at_fifteen_seconds() {
+        assert_eq!(backoff(0), Duration::from_secs(1));
+        assert_eq!(backoff(1), Duration::from_secs(2));
+        assert_eq!(backoff(2), Duration::from_secs(5));
+        assert_eq!(backoff(3), Duration::from_secs(15));
+        assert_eq!(backoff(4), Duration::from_secs(15));
+        assert_eq!(backoff(99), Duration::from_secs(15));
+    }
 }

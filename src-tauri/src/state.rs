@@ -45,6 +45,18 @@ pub struct AppState {
     /// second call, locking the account out until re-login. Uses a tokio mutex
     /// so the guard can be held across the async `auth::refresh` call.
     pub refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// One mutex per account id, serialising mailbox syncs: a background
+    /// poll and a manual "立即同步" must not interleave persist() on the same
+    /// account (the last writer would resurrect stale flags). Same pattern as
+    /// `refresh_locks` — tokio mutexes, held across awaits.
+    pub sync_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Whether the main window is in the foreground. The adaptive poller runs
+    /// 20 s intervals while the user is actively looking (and right after a
+    /// send), 45 s while the app sits in the tray.
+    pub foreground: std::sync::atomic::AtomicBool,
+    /// When the last mail was sent. For three minutes afterwards the poller
+    /// keeps the fast cadence: replies tend to come in a burst.
+    pub last_send_at: Mutex<Option<Instant>>,
     /// The sign-in currently waiting for a code — at most one.
     pending_oauth: Mutex<Option<Arc<PendingOauth>>>,
 }
@@ -189,6 +201,9 @@ impl AppState {
             events,
             idle_accounts: Mutex::new(HashSet::new()),
             refresh_locks: Mutex::new(HashMap::new()),
+            sync_locks: Mutex::new(HashMap::new()),
+            foreground: std::sync::atomic::AtomicBool::new(true),
+            last_send_at: Mutex::new(None),
             pending_oauth: Mutex::new(None),
         })
     }
@@ -274,6 +289,29 @@ impl AppState {
         map.entry(account_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    /// Per-account sync serialisation, same pattern as [`Self::refresh_lock`].
+    /// The guard is held for the whole fetch + persist so a manual refresh and
+    /// a background poll cannot interleave on one account.
+    pub async fn sync_guard(&self, account_id: &str) -> tokio::sync::MutexGuard<'_, ()> {
+        let lock = {
+            let mut map = self.sync_locks.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(account_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        lock.lock().await
+    }
+
+    /// Whether the adaptive poller should use the fast cadence right now:
+    /// the window is focused, or a mail went out less than three minutes ago.
+    pub fn fast_poll_window(&self) -> bool {
+        if self.foreground.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
+        let sent_at = self.last_send_at.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(sent_at, Some(at) if at.elapsed() < Duration::from_secs(3 * 60))
     }
 }
 

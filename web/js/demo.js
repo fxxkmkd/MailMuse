@@ -31,6 +31,27 @@ const ACCOUNT = {
   credentials: { mode: 'oauth2', passwordConfigured: false, tokenValid: true },
 };
 
+const ACCOUNT2 = {
+  id: 'acc_demo2',
+  providerId: 'qq',
+  providerName: 'QQ 邮箱',
+  providerColor: '#12b7f5',
+  email: 'lily.wu@qq.com',
+  displayName: 'Wu Lily',
+  auth: 'password',
+  username: 'lily.wu@qq.com',
+  oauthProvider: '',
+  transport: 'imap',
+  capabilities: ['imap', 'smtp', 'pop3'],
+  signature: '',
+  lastSyncAt: ago(7),
+  status: 'ok',
+  statusMessage: '',
+  createdAt: ago(60 * 24 * 30),
+  servers: { imap: 'imap.qq.com:993', smtp: 'smtp.qq.com:465', pop3: '', ews: '' },
+  credentials: { mode: 'password', passwordConfigured: true, tokenValid: false },
+};
+
 const PERSON = {
   priya: { name: 'Priya Raman', email: 'priya@acme.io' },
   marco: { name: 'Marco Silva', email: 'marco@acme.io' },
@@ -528,7 +549,23 @@ const TRANSLATION = {
 
 /* ------------------------------------------------------------------- state */
 
-const demoThreads = threads.map((t) => ({ ...t, messages: t.messages.map((m) => ({ ...m, subject: t.subject })) }));
+// A second account owns the last two inbox threads (and their message ids),
+// so the sidebar tree and the account switch can be exercised in demo mode.
+const SECOND_ACCOUNT_IDS = new Set(threads.slice(-2).map((t) => t.id));
+const demoThreads = threads.map((t) => {
+  const second = SECOND_ACCOUNT_IDS.has(t.id);
+  return {
+    ...t,
+    accountId: second ? 'acc_demo2' : t.accountId,
+    messages: t.messages.map((m, i) => ({
+      ...m,
+      subject: t.subject,
+      id: second ? `acc_demo2::INBOX::${t.id.slice(-6)}::${i}` : m.id,
+      accountId: second ? 'acc_demo2' : m.accountId,
+      to: second ? [{ name: ACCOUNT2.displayName, email: ACCOUNT2.email }] : m.to,
+    })),
+  };
+});
 const settings = {
   appearance: { theme: 'system', density: 'comfortable', readingPane: 'right', accent: '#0b57d0', fontScale: 1 },
   ai: {
@@ -601,7 +638,7 @@ export const DEMO = {
     return {
       bootstrap: () => ({
         version: '0.1.0-demo',
-        accounts: [ACCOUNT],
+        accounts: [ACCOUNT, ACCOUNT2],
         settings,
         providers: [
           { id: 'gmail', name: 'Gmail / Google Workspace', auth: 'oauth2', oauth: 'google', color: '#ea4335', capabilities: ['oauth2', 'imap', 'smtp', 'pop3'], hint: '需要 Google Cloud 的 OAuth 客户端。', imap: { host: 'imap.gmail.com', port: 993 }, smtp: { host: 'smtp.gmail.com', port: 465 } },
@@ -627,6 +664,7 @@ export const DEMO = {
 
       'mail/threads': ({ query }) => {
         let list = demoThreads.slice();
+        if (query?.accountId) list = list.filter((t) => t.accountId === query.accountId);
         const folder = query?.folder || 'inbox';
         if (folder === 'starred') list = list.filter((t) => t.messages.some((m) => m.flags.flagged));
         else if (folder && folder !== 'all') list = list.filter((t) => t.folderRole === folder);
@@ -653,7 +691,7 @@ export const DEMO = {
         return {
           threads: summaries,
           total: summaries.length,
-          unread: demoThreads.filter((t) => t.folderRole === 'inbox' && t.messages.some((m) => !m.flags.seen)).length,
+          unread: demoThreads.filter((t) => t.folderRole === 'inbox' && (!query?.accountId || t.accountId === query.accountId) && t.messages.some((m) => !m.flags.seen)).length,
           mode,
           answer: '',
           elapsedMs: 34,

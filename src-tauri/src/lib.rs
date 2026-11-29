@@ -21,8 +21,8 @@ mod settings;
 mod state;
 mod store;
 mod threads;
-mod translate;
 mod trace;
+mod translate;
 mod util;
 
 use std::path::PathBuf;
@@ -44,11 +44,16 @@ use crate::state::AppState;
 /// installed copy uses `%APPDATA%\MailMuse` so upgrading never deletes mail.
 /// In a source tree (`cargo run`) data/ in the working directory is used.
 fn env_path(key: &str) -> Option<PathBuf> {
-    std::env::var(key).ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from)
+    std::env::var(key)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
 }
 
 fn exe_dir() -> Option<PathBuf> {
-    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
 }
 
 fn roaming_dir() -> Option<PathBuf> {
@@ -119,7 +124,12 @@ fn install_panic_log() {
             .unwrap_or_default();
         let mut text = format!("[{since}] {info}\n");
         if let Some(location) = info.location() {
-            text.push_str(&format!("  at {}:{}:{}\n", location.file(), location.line(), location.column()));
+            text.push_str(&format!(
+                "  at {}:{}:{}\n",
+                location.file(),
+                location.line(),
+                location.column()
+            ));
         }
         // The default hook's backtrace hint is useless without a console.
         let _ = std::fs::OpenOptions::new()
@@ -156,8 +166,9 @@ pub fn run() {
             // 用户手动测试 / 添加 MAPI 账号时惰性探测（见 mapi::ensure_probed）。
 
             // Hold an IDLE connection per IMAP account so new mail arrives on
-            // its own.
+            // its own; poll POP3/EWS accounts on the adaptive schedule.
             crate::mail::idle::ensure(&state);
+            crate::mail::poll::ensure(&state);
 
             // Deliver anything queued with "定时发送", including messages that
             // were scheduled before the last restart.
@@ -191,6 +202,23 @@ pub fn run() {
                 if window.label() == "main" {
                     api.prevent_close();
                     let _ = window.hide();
+                }
+            }
+            // Focus drives the adaptive poll cadence (20 s vs 45 s), and
+            // regaining focus is the "user is back / network may have
+            // recovered" trigger: sync every account concurrently right now.
+            if let WindowEvent::Focused(focused) = event {
+                if window.label() == "main" {
+                    let state = window.app_handle().state::<std::sync::Arc<AppState>>();
+                    state
+                        .foreground
+                        .store(*focused, std::sync::atomic::Ordering::Relaxed);
+                    if *focused {
+                        let state = state.inner().clone();
+                        tauri::async_runtime::spawn(async move {
+                            crate::mail::poll::sync_all(state).await;
+                        });
+                    }
                 }
             }
         })
@@ -238,23 +266,61 @@ pub fn run() {
 }
 
 /// Re-emit an internal event to the webview and, when it carries new mail,
-/// raise a native desktop notification.
+/// raise a native desktop notification and refresh the tray tooltip.
 fn forward_event(app: &AppHandle, value: &Value) {
     let _ = app.emit("mail:event", value.clone());
 
-    // A sync that produced new messages → desktop notification.
+    // A sync that produced new messages → desktop notification + tray badge.
     if value.get("type").and_then(|v| v.as_str()) == Some("sync") {
         if let Some(new) = value.get("newMessages").and_then(|v| v.as_u64()) {
             if new > 0 {
                 use tauri_plugin_notification::NotificationExt;
-                let account = value.get("accountId").and_then(|v| v.as_str()).unwrap_or("账号");
-                let mailbox = value.get("mailbox").and_then(|v| v.as_str()).unwrap_or("收件箱");
-                let title = format!("{} · {}", account, mailbox);
-                let body = format!("收到 {} 封新邮件", new);
+                let account = value
+                    .get("accountEmail")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| value.get("accountId").and_then(|v| v.as_str()))
+                    .unwrap_or("账号");
+                let mailbox = value
+                    .get("mailbox")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("收件箱");
+                let title = format!("{account} · {mailbox}");
+                let body = format!("收到 {new} 封新邮件");
                 let _ = app.notification().builder().title(title).body(body).show();
             }
         }
+        update_tray_tooltip(app);
     }
+}
+
+/// Recompute the tray tooltip as "MailMuse（N 封未读）".
+///
+/// The count is a plain scan of the local store on the blocking pool — the
+/// store is a few thousand rows at worst and the recomputation runs once per
+/// sync, not per keystroke. A live count beats a counter that drifts (unread
+/// mail is marked read in several places, and each would have to remember to
+/// decrement).
+fn update_tray_tooltip(app: &AppHandle) {
+    let Some(tray) = app.tray_by_id("main-tray") else {
+        return;
+    };
+    let state = app.state::<std::sync::Arc<AppState>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let unread = state
+            .store
+            .messages
+            .all()
+            .iter()
+            .filter(|m| !m.flags.seen && m.folder_role == "inbox")
+            .count();
+        let tooltip = if unread > 0 {
+            format!("MailMuse（{unread} 封未读）")
+        } else {
+            "MailMuse".to_string()
+        };
+        let _ = tray.set_tooltip(Some(&tooltip));
+    });
 }
 
 /// Build the system tray with its right-click menu.
@@ -283,7 +349,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 let state = state.inner().clone();
                 tauri::async_runtime::spawn(async move {
                     for account in state.store.accounts.all() {
-                        let _ = crate::mail::sync::sync_account(state.clone(), &account.id, None).await;
+                        let _ =
+                            crate::mail::sync::sync_account(state.clone(), &account.id, None).await;
                     }
                 });
             }

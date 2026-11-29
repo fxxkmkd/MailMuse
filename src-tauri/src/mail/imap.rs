@@ -18,6 +18,7 @@ use crate::mail::providers;
 use crate::mail::transport;
 use crate::model::{Account, Flags};
 
+#[derive(Clone)]
 pub enum Credential {
     Password(String),
     OAuth(String),
@@ -302,31 +303,96 @@ pub fn fetch_recent(
         .fetch(range, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
         .map_err(|e| format!("拉取邮件失败: {e}"))?;
 
-    let mut out = Vec::with_capacity(fetches.len());
-    for fetch in fetches.iter() {
-        let Some(uid) = fetch.uid else { continue };
-        let Some(body) = fetch.body() else { continue };
-
-        let mut flags = Flags::default();
-        for flag in fetch.flags() {
-            match flag {
-                Flag::Seen => flags.seen = true,
-                Flag::Flagged => flags.flagged = true,
-                Flag::Answered => flags.answered = true,
-                Flag::Draft => flags.draft = true,
-                _ => {}
-            }
-        }
-
-        out.push(RemoteMessage {
-            uid,
-            flags,
-            parsed: mime::parse(body),
-        });
-    }
+    let out = parse_fetches(fetches.iter());
 
     let _ = session.logout();
     Ok((out, total))
+}
+
+/// Fetch only the messages with a UID greater than `after_uid`.
+///
+/// This is the header-first fast path for the IDLE watcher: when the server
+/// says the mailbox moved, most wake-ups are one or two new messages, and
+/// re-downloading the last 30 full bodies for each of them is what made a
+/// notification arrive tens of seconds after the push. The caller usually
+/// learns `after_uid` from the previous sync of the same mailbox.
+///
+/// IMAP's `UID x:*` range has one famous wrinkle: when `x` is above the last
+/// message, the server still answers with the highest message, so the result
+/// is filtered to UIDs strictly above `after_uid`.
+pub fn fetch_new_since(
+    acc: &Account,
+    cred: &Credential,
+    mailbox: &str,
+    after_uid: u32,
+) -> Result<(Vec<RemoteMessage>, u32), String> {
+    if after_uid == 0 {
+        // No baseline yet: the caller must do a full (recent) sync first.
+        return fetch_recent(acc, cred, mailbox, 30);
+    }
+    let mut session = open(acc, cred)?;
+    send_id(&mut session);
+
+    let mailbox_info = session
+        .select(mailbox)
+        .map_err(|e| format!("打开文件夹 {mailbox} 失败: {e}"))?;
+    let total = mailbox_info.exists;
+    if total == 0 {
+        let _ = session.logout();
+        return Ok((Vec::new(), 0));
+    }
+
+    let uids: Vec<u32> = session
+        .uid_search(format!("UID {}:*", after_uid + 1))
+        .map_err(|e| format!("检索新 UID 失败: {e}"))?
+        .into_iter()
+        .filter(|uid| *uid > after_uid)
+        .collect();
+
+    let mut out = Vec::new();
+    let mut highest = after_uid;
+    if !uids.is_empty() {
+        let set = uids
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let fetches = session
+            .uid_fetch(set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+            .map_err(|e| format!("拉取新邮件失败: {e}"))?;
+        out = parse_fetches(fetches.iter());
+        highest = out.iter().map(|m| m.uid).max().unwrap_or(after_uid);
+    }
+
+    let _ = session.logout();
+    Ok((out, highest))
+}
+
+/// Shared body of the two fetch paths: flags + MIME parse per fetch item.
+fn parse_fetches<'a, I: Iterator<Item = &'a imap::types::Fetch<'a>>>(
+    fetches: I,
+) -> Vec<RemoteMessage> {
+    fetches
+        .filter_map(|fetch| {
+            let uid = fetch.uid?;
+            let body = fetch.body()?;
+            let mut flags = Flags::default();
+            for flag in fetch.flags() {
+                match flag {
+                    Flag::Seen => flags.seen = true,
+                    Flag::Flagged => flags.flagged = true,
+                    Flag::Answered => flags.answered = true,
+                    Flag::Draft => flags.draft = true,
+                    _ => {}
+                }
+            }
+            Some(RemoteMessage {
+                uid,
+                flags,
+                parsed: mime::parse(body),
+            })
+        })
+        .collect()
 }
 
 /// All folder names, so the sidebar can mirror the real account.

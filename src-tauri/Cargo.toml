@@ -1,6 +1,6 @@
 [package]
 name = "mailmuse"
-version = "0.2.20"
+version = "0.2.21"
 description = "Local-first, open-source mail client with bring-your-own-model AI"
 authors = ["MailMuse"]
 edition = "2021"
@@ -45,6 +45,10 @@ url = "2"
 percent-encoding = "2"
 imap = "3.0.0-alpha.15"
 native-tls = "0.2"
+# OS-level TCP keepalive on the raw mail transports (SO_KEEPALIVE with a
+# concrete time/interval/retry budget — `std::net` only offers the on/off
+# switch, which keeps the OS default of two hours and defeats the purpose).
+socket2 = "0.6"
 mailparse = "0.15"
 # GBK / GB18030 / Big5 decoding. `mailparse` falls back to ASCII for any charset
 # the `charset` crate does not know, which is exactly the GB2312/GBK case that

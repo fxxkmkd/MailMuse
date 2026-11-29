@@ -25,9 +25,35 @@ pub struct SyncReport {
     pub new_messages: usize,
 }
 
-pub async fn sync_account(state: Arc<AppState>, account_id: &str, limit: Option<u32>) -> ApiResult<SyncReport> {
+pub async fn sync_account(
+    state: Arc<AppState>,
+    account_id: &str,
+    limit: Option<u32>,
+) -> ApiResult<SyncReport> {
+    // Serialise fetch+persist per account: a background poll and a manual
+    // "立即同步" hitting the same mailbox would otherwise interleave and the
+    // older result would overwrite newer flags.
+    let _guard = state.sync_guard(account_id).await;
+    sync_account_locked(state, account_id, limit).await
+}
+
+/// The body of [`sync_account`], for callers that already hold the per-account
+/// sync guard (the IDLE watcher's ingest path).
+async fn sync_account_locked(
+    state: Arc<AppState>,
+    account_id: &str,
+    limit: Option<u32>,
+) -> ApiResult<SyncReport> {
     let account = accounts::get(&state, account_id)?;
-    let limit = limit.unwrap_or_else(|| state.settings.read().unwrap_or_else(|e| e.into_inner()).get().sync.initial_limit);
+    let limit = limit.unwrap_or_else(|| {
+        state
+            .settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get()
+            .sync
+            .initial_limit
+    });
     let transport = account.usable_transport().to_string();
     // MAPI authenticates through the Outlook profile, not a stored secret.
     let cred = if transport == "mapi" {
@@ -58,7 +84,10 @@ pub async fn sync_account(state: Arc<AppState>, account_id: &str, limit: Option<
             }
             let mut converted: Vec<(u32, Flags, mime::Parsed)> = Vec::new();
             for item in items.iter() {
-                let merged = bodies.get(&item.item_id).cloned().unwrap_or_else(|| item.clone());
+                let merged = bodies
+                    .get(&item.item_id)
+                    .cloned()
+                    .unwrap_or_else(|| item.clone());
                 // EWS has no numeric UID; the old code used `len - index`, which
                 // changes when the server reorders, so the same message got a
                 // different `id` on every sync and was duplicated in the store.
@@ -90,16 +119,26 @@ pub async fn sync_account(state: Arc<AppState>, account_id: &str, limit: Option<
             let converted = fetched
                 .into_iter()
                 .enumerate()
-                .map(|(index, parsed)| (index as u32 + 1, Flags { seen: false, ..Default::default() }, parsed))
+                .map(|(index, parsed)| {
+                    (
+                        index as u32 + 1,
+                        Flags {
+                            seen: false,
+                            ..Default::default()
+                        },
+                        parsed,
+                    )
+                })
                 .collect::<Vec<_>>();
             (converted, total, "Inbox".to_string())
         }
         "pop3" => {
             let acc = account.clone();
             let credential = cred;
-            let fetched = tokio::task::spawn_blocking(move || pop3::fetch_recent(&acc, &credential, limit))
-                .await
-                .map_err(|e| ApiError::upstream(format!("POP3 任务失败: {e}")))??;
+            let fetched =
+                tokio::task::spawn_blocking(move || pop3::fetch_recent(&acc, &credential, limit))
+                    .await
+                    .map_err(|e| ApiError::upstream(format!("POP3 任务失败: {e}")))??;
             let total = fetched.len() as u32;
             let converted = fetched
                 .into_iter()
@@ -133,7 +172,13 @@ pub async fn sync_account(state: Arc<AppState>, account_id: &str, limit: Option<
     let mailbox_for_persist = mailbox.clone();
     let role_for_persist = role.clone();
     let new_messages = tokio::task::spawn_blocking(move || {
-        persist(&state_for_persist, &account_id_for_persist, &mailbox_for_persist, &role_for_persist, remote)
+        persist(
+            &state_for_persist,
+            &account_id_for_persist,
+            &mailbox_for_persist,
+            &role_for_persist,
+            remote,
+        )
     })
     .await
     .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))?;
@@ -150,6 +195,53 @@ pub async fn sync_account(state: Arc<AppState>, account_id: &str, limit: Option<
         transport,
         fetched: total as usize,
         total,
+        new_messages,
+    })
+}
+
+/// Persist remote messages that were already fetched (the IDLE watcher's
+/// header-first path: only the UIDs above the last known one) and touch the
+/// account row. The caller must already hold the per-account sync guard.
+pub(crate) async fn ingest_remote(
+    state: Arc<AppState>,
+    account_id: &str,
+    mailbox: &str,
+    remote: Vec<(u32, Flags, mime::Parsed)>,
+) -> ApiResult<SyncReport> {
+    let account = accounts::get(&state, account_id)?;
+    let role = providers::role_for_folder(mailbox);
+    let fetched = remote.len();
+    let mut new_messages = 0usize;
+    if !remote.is_empty() {
+        let state_for_persist = state.clone();
+        let account_id_for_persist = account_id.to_string();
+        let mailbox_for_persist = mailbox.to_string();
+        let role_for_persist = role.to_string();
+        new_messages = tokio::task::spawn_blocking(move || {
+            persist(
+                &state_for_persist,
+                &account_id_for_persist,
+                &mailbox_for_persist,
+                &role_for_persist,
+                remote,
+            )
+        })
+        .await
+        .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))?;
+    }
+
+    let mut updated = account.clone();
+    updated.last_sync_at = Some(now_iso());
+    updated.status = "ok".into();
+    updated.status_message.clear();
+    let _ = state.store.accounts.put(updated);
+
+    Ok(SyncReport {
+        account_id: account_id.to_string(),
+        mailbox: mailbox.to_string(),
+        transport: "imap".into(),
+        fetched,
+        total: fetched as u32,
         new_messages,
     })
 }
@@ -232,6 +324,31 @@ fn persist(
         return 0;
     }
     new_count
+}
+
+/// Push a "sync" event for `report`, but only when it actually brought new
+/// mail — the event is what triggers the desktop notification, the sidebar
+/// badge update and the tray tooltip. Shared by the IDLE watcher and the
+/// adaptive poller.
+pub(crate) fn emit_new(state: &Arc<AppState>, report: &SyncReport) {
+    if report.new_messages == 0 {
+        return;
+    }
+    let email = state
+        .store
+        .accounts
+        .get(&report.account_id)
+        .map(|a| a.email.clone())
+        .unwrap_or_default();
+    let _ = state.events.send(serde_json::json!({
+        "type": "sync",
+        "accountId": report.account_id,
+        "accountEmail": email,
+        "mailbox": report.mailbox,
+        "newMessages": report.new_messages,
+        "total": report.total,
+        "at": now_iso(),
+    }));
 }
 
 /// Folder list straight from the server (IMAP only; others report presets).

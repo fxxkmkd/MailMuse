@@ -88,18 +88,102 @@ function relativeTime(iso) {
  * Scrub an email's CSS. `<style>` blocks are kept (newsletters and corporate
  * signatures are built almost entirely out of them), but the handful of
  * declarations that can execute or escape the frame are neutralised.
+ *
+ * `stripRemoteUrls` also removes `url(http…)` references — used together with
+ * the image blocking so a blocked message can't leak a request through a
+ * background image in its own stylesheet. Every stripped url is parked by
+ * `blockRemoteContent` beforehand when it appears inline; stylesheet urls are
+ * cosmetic enough to simply drop.
  */
-function sanitizeCss(css) {
-  return String(css || '')
+function sanitizeCss(css, { stripRemoteUrls = false } = {}) {
+  let out = String(css || '')
     .replace(/@import[^;]*;?/gi, '')
     .replace(/expression\s*\(/gi, 'none(')
     .replace(/url\(\s*['"]?\s*(javascript|vbscript|data:text\/html)[^)]*\)/gi, 'none')
     .replace(/(behavior|-moz-binding)\s*:[^;}]*;?/gi, '')
     .replace(/position\s*:\s*fixed/gi, 'position:static');
+  if (stripRemoteUrls) {
+    out = out.replace(/url\(\s*['"]?\s*(https?:)?\/\//gi, 'none(').replace(/none\([^)]*\)/g, 'none');
+  }
+  return out;
 }
 
 /** Attributes that are always removed: scripts, inline handlers, form targets. */
 const DANGEROUS_ATTR = /^(on[a-z-]+|srcdoc|formaction|ping|xlink:href|http-equiv)$/i;
+
+/** The placeholder shown where a remote image was blocked. A tiny inline SVG
+ *  (no network, obviously) styled by the frame's own CSS — see the
+ *  `.remote-img-blocked` rules injected with the document below. */
+const BLOCKED_IMG_PLACEHOLDER =
+  'data:image/svg+xml;utf8,' +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80">` +
+      `<rect width="120" height="80" rx="6" fill="#f1f3f4"/>` +
+      `<g fill="none" stroke="#9aa0a6" stroke-width="2.4" stroke-linecap="round">` +
+      `<rect x="38" y="22" width="44" height="34" rx="4"/>` +
+      `<circle cx="52" cy="33" r="3.6"/>` +
+      `<path d="M42 52l10-9 7 6 6-5 13 8"/>` +
+      `</g></svg>`,
+  );
+
+const REMOTE_URL = /^\s*(https?:)?\/\//i;
+
+/** Sender allow-list for remote images, persisted locally (localStorage). */
+const IMAGE_ALLOW_KEY = 'mailmuse.imageAllowlist';
+const REMOTE_IMAGES_KEY = 'mailmuse.remoteImages'; // 'block' (default) | 'allow'
+
+function imageAllowlist() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(IMAGE_ALLOW_KEY) || '[]');
+    return Array.isArray(raw) ? raw.filter((v) => typeof v === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function senderAllowedRemoteImages(email) {
+  return imageAllowlist().includes(String(email || '').toLowerCase());
+}
+
+function setSenderAllowedRemoteImages(email) {
+  const entry = String(email || '').toLowerCase();
+  if (!entry) return;
+  const list = imageAllowlist();
+  if (!list.includes(entry)) list.push(entry);
+  try {
+    localStorage.setItem(IMAGE_ALLOW_KEY, JSON.stringify(list));
+  } catch { /* ignore */ }
+}
+
+/** The user's global preference; "block" is the safe default. */
+function remoteImagesMode() {
+  return localStorage.getItem(REMOTE_IMAGES_KEY) === 'allow' ? 'allow' : 'block';
+}
+
+/** Whether remote images in a message from `email` should load by default. */
+function shouldBlockRemoteImages(fromEmail) {
+  return remoteImagesMode() === 'block' && !senderAllowedRemoteImages(fromEmail);
+}
+
+/** Count the remote-image touchpoints in a message body: <img src=http>,
+ *  <source srcset> and inline background-image url(http…). Used for the
+ *  banner and the placeholder decoration. */
+function countRemoteImages(html) {
+  if (!html) return 0;
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  let count = doc.querySelectorAll('img[src]').length
+    + doc.querySelectorAll('source[srcset]').length;
+  doc.querySelectorAll('[style*="url("]').forEach((node) => {
+    if (REMOTE_URL.test(extractStyleUrl(node.getAttribute('style')))) count += 1;
+  });
+  return count;
+}
+
+/** First url(...) of an inline style, or ''. */
+function extractStyleUrl(style) {
+  const match = /url\(\s*['"]?([^'")]+)/i.exec(style || '');
+  return match ? match[1] : '';
+}
 
 /**
  * Turn a message body into a self-contained, inert HTML document.
@@ -110,8 +194,14 @@ const DANGEROUS_ATTR = /^(on[a-z-]+|srcdoc|formaction|ping|xlink:href|http-equiv
  * this wrong is what made IMAP mail look "broken" next to EWS: the old
  * `sanitize()` stripped every `<style>` element and the table attributes that
  * carry the entire layout of a newsletter.
+ *
+ * With `blockRemote` the tracking-pixel protection applies: every remote
+ * (`http`) image is swapped for a placeholder, the real URL parked in
+ * `data-blocked-src` for the click-to-load restore, and inline
+ * `background-image: url(http…)` declarations are parked the same way. `cid:`
+ * and `data:image/` sources are local to the message and stay untouched.
  */
-function emailDocument(html) {
+function emailDocument(html, { blockRemote = false } = {}) {
   const doc = new DOMParser().parseFromString(html || '', 'text/html');
 
   // Anything that can execute, navigate the frame, or load remote resources
@@ -123,7 +213,7 @@ function emailDocument(html) {
 
   const styleBlocks = [];
   doc.querySelectorAll('style').forEach((node) => {
-    styleBlocks.push(sanitizeCss(node.textContent));
+    styleBlocks.push(sanitizeCss(node.textContent, { stripRemoteUrls: blockRemote }));
     node.remove(); // re-injected into <head> once, below
   });
 
@@ -141,7 +231,7 @@ function emailDocument(html) {
       }
       // Inline `style="..."` gets the same scrub as the stylesheet.
       if (name === 'style' && /expression\s*\(|javascript:/i.test(attr.value)) {
-        node.setAttribute(attr.name, sanitizeCss(attr.value));
+        node.setAttribute('style', sanitizeCss(attr.value));
       }
     }
     if (node.tagName === 'A') {
@@ -149,6 +239,12 @@ function emailDocument(html) {
       node.setAttribute('rel', 'noopener noreferrer');
     }
   });
+
+  // Remote-content blocking runs after the dangerous-attribute pass so it
+  // sees the final attribute set.
+  if (blockRemote) {
+    blockRemoteContent(doc);
+  }
 
   // Body-level colours (`<body bgcolor=…>`) are part of the message design.
   const bg = doc.body.getAttribute('bgcolor');
@@ -169,15 +265,49 @@ function emailDocument(html) {
     pre{white-space:pre-wrap;overflow-wrap:anywhere}
   `;
 
+  const blockedCss = blockRemote
+    ? `
+    img.remote-img-blocked{cursor:zoom-out;outline:1px dashed #bdc1c6;outline-offset:-1px;
+      background:#f1f3f4;border-radius:6px;object-fit:cover;object-position:center}
+    .remote-img-note{display:inline-flex;align-items:center;gap:6px;margin:4px 0;padding:2px 8px;
+      border-radius:6px;background:#f1f3f4;color:#5f6368;font-size:11.5px;cursor:pointer}
+  `
+    : '';
+
   return [
     '<!doctype html><html><head><meta charset="utf-8">',
     `<style>${base}</style>`,
     styleBlocks.length ? `<style>${styleBlocks.join('\n')}</style>` : '',
     bodyBackground ? `<style>${bodyBackground}</style>` : '',
+    blockedCss ? `<style>${blockedCss}</style>` : '',
     '</head><body>',
     doc.body.innerHTML,
     '</body></html>',
   ].join('');
+}
+
+/** Swap every remote image for a placeholder, parking the real address in
+ *  data-attributes so a click can restore exactly this one image. */
+function blockRemoteContent(doc) {
+  doc.querySelectorAll('img[src]').forEach((img) => {
+    const src = img.getAttribute('src') || '';
+    if (!REMOTE_URL.test(src)) return; // cid: / data: / relative stay local
+    img.setAttribute('data-blocked-src', src);
+    img.setAttribute('src', BLOCKED_IMG_PLACEHOLDER);
+    img.classList.add('remote-img-blocked');
+  });
+  doc.querySelectorAll('source[srcset]').forEach((source) => {
+    const srcset = source.getAttribute('srcset') || '';
+    if (!REMOTE_URL.test(srcset)) return;
+    source.setAttribute('data-blocked-srcset', srcset);
+    source.removeAttribute('srcset');
+  });
+  doc.querySelectorAll('[style*="url("]').forEach((node) => {
+    const url = extractStyleUrl(node.getAttribute('style'));
+    if (!REMOTE_URL.test(url)) return;
+    node.setAttribute('data-blocked-bg', url);
+    node.setAttribute('style', sanitizeCss(node.getAttribute('style'), { stripRemoteUrls: true }));
+  });
 }
 
 /** Size a mail frame to its content. `contentDocument` can be replaced when
@@ -191,7 +321,8 @@ function fitEmailFrame(frame) {
   }
 }
 
-/** Route link clicks to the browser and keep the height in sync with images. */
+/** Route link clicks to the browser, restore blocked images on demand, and
+ *  keep the height in sync with images. */
 function wireEmailFrame(frame) {
   const doc = frame.contentDocument;
   if (!doc?.body) return;
@@ -199,6 +330,16 @@ function wireEmailFrame(frame) {
   // bindEvents() never sees them: install one inside the frame. A new document
   // is created for each srcdoc load, so this never stacks up.
   doc.addEventListener('click', (event) => {
+    const img = event.target.closest?.('img');
+    if (img) {
+      event.preventDefault();
+      if (img.classList.contains('remote-img-blocked')) {
+        restoreImage(img);
+      } else if (img.src) {
+        openImageLightbox(img.src);
+      }
+      return;
+    }
     const link = event.target.closest?.('a[href]');
     if (!link) return;
     event.preventDefault();
@@ -220,6 +361,37 @@ function wireEmailFrame(frame) {
     const observer = new ResizeObserver(() => fitEmailFrame(frame));
     observer.observe(doc.documentElement);
   }
+}
+
+/** Bring one blocked image back. The URL travelled through the srcdoc inside
+ *  a data-attribute, so restoring it is purely local — no re-render needed. */
+function restoreImage(img) {
+  const src = img.getAttribute('data-blocked-src');
+  if (!src) return;
+  img.classList.remove('remote-img-blocked');
+  img.removeAttribute('data-blocked-src');
+  img.src = src;
+}
+
+/** Restore every blocked image across all open message frames (the banner's
+ *  「显示图片」 button). */
+function restoreAllBlockedImages() {
+  $$('#thread-messages iframe.email-frame').forEach((frame) => {
+    const doc = frame.contentDocument;
+    if (!doc) return;
+    doc.querySelectorAll('img.remote-img-blocked').forEach(restoreImage);
+    // Parked background images and <source srcset> come back by re-rendering
+    // with blocking off — simplest correct path for those two shapes.
+    doc.querySelectorAll('[data-blocked-bg]').forEach((node) => {
+      node.style.backgroundImage = `url("${node.getAttribute('data-blocked-bg')}")`;
+      node.removeAttribute('data-blocked-bg');
+    });
+    doc.querySelectorAll('source[data-blocked-srcset]').forEach((source) => {
+      source.setAttribute('srcset', source.getAttribute('data-blocked-srcset'));
+      source.removeAttribute('data-blocked-srcset');
+    });
+    fitEmailFrame(frame);
+  });
 }
 
 function fitEmailFrames(root = document) {
@@ -340,6 +512,20 @@ const state = {
   capabilities: {},
   oauth: null,
   folder: 'inbox',
+  /** The account whose folders are listed and queried. `null` = unified view
+   *  across every account (the「所有收件箱」entry). This is the single source
+   *  of truth for list isolation: every /mail/threads and /mail/thread call
+   *  sends it verbatim, which is what stops account #2's mail from showing
+   *  under account #1. */
+  accountId: null,
+  /** The「未读」favorite: unified inbox filtered to unread. */
+  unreadOnly: false,
+  /** Unread badge per account id, maintained from sync events + light polls. */
+  unreadByAccount: {},
+  /** Folder names synced from each server (lazily fetched on first expand). */
+  serverFolders: {},
+  /** Which account subtrees are expanded (persisted to localStorage). */
+  expandedAccounts: [],
   query: '',
   aiAnswer: '',
   listMode: '',
@@ -367,7 +553,39 @@ const state = {
 };
 
 const accountFor = (id) => state.accounts.find((a) => a.id === id);
-const currentAccount = () => state.accounts[0] || null;
+/** The account currently selected in the tree (may be none — unified view). */
+const selectedAccount = () => (state.accountId ? accountFor(state.accountId) : null);
+/** Identity used by the composer / signatures / avatars: the selected account,
+ *  falling back to the first one when the unified view is active. */
+const currentAccount = () => selectedAccount() || state.accounts[0] || null;
+
+/* ------------------------------------------------------- sidebar expansion */
+
+const EXPANDED_KEY = 'mailmuse.expandedAccounts';
+
+function loadExpanded() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(EXPANDED_KEY) || '[]');
+    state.expandedAccounts = Array.isArray(raw) ? raw.filter((id) => typeof id === 'string') : [];
+  } catch {
+    state.expandedAccounts = [];
+  }
+}
+
+function saveExpanded() {
+  try {
+    localStorage.setItem(EXPANDED_KEY, JSON.stringify(state.expandedAccounts));
+  } catch { /* private mode / quota: expansion is cosmetic, ignore */ }
+}
+
+function toggleExpanded(accountId) {
+  if (state.expandedAccounts.includes(accountId)) {
+    state.expandedAccounts = state.expandedAccounts.filter((id) => id !== accountId);
+  } else {
+    state.expandedAccounts = [...state.expandedAccounts, accountId];
+  }
+  saveExpanded();
+}
 
 /* --------------------------------------------------------------------- boot */
 
@@ -396,12 +614,16 @@ async function init() {
   applyFontScale(state.settings?.appearance?.fontScale || 1);
   document.documentElement.dataset.demo = state.demo ? 'true' : 'false';
 
-  renderAccounts();
-  renderFolders();
+  loadExpanded();
+  renderAccountTree();
+  renderViews();
   renderEngineStatus();
   bindEvents();
   initVoice();
   await loadThreads({ silent: true });
+  refreshUnreadCounts();
+  // Default landing: the unified「所有收件箱」; nothing expanded yet (the tree
+  // expands when the user picks an account, Outlook-style).
 
   if (state.demo) {
     toast('当前是演示数据：启动 Rust 后端即可连接真实邮箱', 'ok', 5200);
@@ -445,8 +667,25 @@ function startEvents() {
           return;
         }
         if (payload?.type !== 'sync' || !payload.newMessages) return;
-        toast(`收到 ${payload.newMessages} 封新邮件`, 'ok', 4200);
-        loadThreads({ silent: true });
+        const who = payload.accountEmail || payload.accountId || '';
+        toast(`${who ? `${who} · ` : ''}收到 ${payload.newMessages} 封新邮件`, 'ok', 4200);
+
+        // Badge for exactly the account that received mail; a full census
+        // follows so the number converges on the truth (reads on other
+        // devices, moves…).
+        if (payload.accountId) {
+          state.unreadByAccount[payload.accountId] =
+            (state.unreadByAccount[payload.accountId] || 0) + payload.newMessages;
+        }
+        renderAccountTree();
+        renderViews();
+        refreshUnreadCounts();
+
+        // Only reload the list when the event actually belongs to what the
+        // user is looking at: the unified view, or that account's view.
+        if (state.accountId === null || state.accountId === payload.accountId) {
+          loadThreads({ silent: true });
+        }
         setLiveBadge(true);
       })
       .then((unlisten) => {
@@ -648,36 +887,152 @@ window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () 
 
 /* ------------------------------------------------------------------ renders */
 
-function renderAccounts() {
-  const wrap = $('#account-list');
+/** Folder entries shown under each expanded account. Fixed roles first (they
+ *  always exist), then whatever the server listed beyond them. */
+const TREE_FOLDERS = [
+  { role: 'inbox', label: '收件箱', icon: 'i-inbox' },
+  { role: 'sent', label: '已发送', icon: 'i-send' },
+  { role: 'drafts', label: '草稿', icon: 'i-draft' },
+  { role: 'spam', label: '垃圾邮件', icon: 'i-spam' },
+  { role: 'trash', label: '已删除', icon: 'i-trash' },
+  { role: 'archive', label: '归档', icon: 'i-archive' },
+];
+
+/** The Outlook-style account tree: one collapsed header row per account,
+ *  expanding to that account's own folders. Clicking a header selects the
+ *  account (accountId = id, folder = inbox) and expands it — the default state
+ *  keeps every non-active account collapsed to a single row. */
+function renderAccountTree() {
+  const wrap = $('#account-tree');
   if (!wrap) return;
   if (!state.accounts.length) {
-    wrap.innerHTML = `<div class="account-row" style="color:var(--muted)">还没有账号</div>`;
+    wrap.innerHTML = `<div class="acc-empty">还没有账号</div>`;
     return;
   }
   wrap.innerHTML = state.accounts
     .map((acc) => {
-      const warn = acc.status && acc.status !== 'ok' ? `<span class="warn">${icon('alert')}</span>` : '';
-      return `<button class="account-row" data-account="${esc(acc.id)}" title="${esc(acc.email)}">
-        <span class="account-dot" style="background:${colorFor(acc.email)}">${esc(initials(acc.displayName, acc.email))}</span>
-        <span class="addr">${esc(acc.displayName || acc.email)}</span>
-        ${warn}
-      </button>`;
+      const expanded = state.expandedAccounts.includes(acc.id);
+      const active = state.accountId === acc.id;
+      const unread = state.unreadByAccount[acc.id] || 0;
+      const warn = acc.status && acc.status !== 'ok' ? `<span class="acc-warn">${icon('alert')}</span>` : '';
+      const folders = expanded
+        ? `<div class="acc-folders" data-folders-for="${esc(acc.id)}">
+            ${TREE_FOLDERS.map(
+              (f) => `<button class="acc-folder ${active && state.folder === f.role && !state.unreadOnly ? 'active' : ''}"
+                  data-acc-folder="${esc(acc.id)}" data-folder="${f.role}">
+                  <svg><use href="#${f.icon}"/></svg><span>${f.label}</span>
+                </button>`,
+            ).join('')}
+            ${(state.serverFolders[acc.id] || [])
+              .filter((name) => !TREE_FOLDERS.some((f) => nameMatchesRole(name, f.role)))
+              .map(
+                (name) => `<button class="acc-folder ${active && state.folder === name ? 'active' : ''}"
+                  data-acc-folder="${esc(acc.id)}" data-folder-name="${esc(name)}">
+                  <svg><use href="#i-doc"/></svg><span>${esc(name)}</span>
+                </button>`,
+            ).join('')}
+          </div>`
+        : '';
+      return `<div class="acc-node ${active ? 'active' : ''}">
+        <button class="acc-head" data-acc="${esc(acc.id)}" title="${esc(acc.email)}">
+          <span class="acc-arrow ${expanded ? 'open' : ''}">▸</span>
+          <span class="account-dot" style="background:${colorFor(acc.email)}">${esc(initials(acc.displayName, acc.email))}</span>
+          <span class="addr">${esc(acc.displayName || acc.email)}</span>
+          ${warn}
+          <em class="acc-badge ${unread ? '' : 'zero'}">${unread || ''}</em>
+        </button>
+        ${folders}
+      </div>`;
     })
     .join('');
 }
 
-function renderFolders() {
-  $$('.folder').forEach((btn) => {
-    const folder = btn.dataset.folder;
-    btn.classList.toggle('active', folder === state.folder);
-    const counter = btn.querySelector('.count');
-    if (!counter) return;
-    if (folder === 'inbox' && state.unread) counter.textContent = state.unread;
-    else if (folder === 'inbox') counter.textContent = '';
-    else counter.textContent = '';
+function nameMatchesRole(name, role) {
+  const aliases = { inbox: ['inbox', '收件箱'], sent: ['sent'], trash: ['trash', 'deleted'], spam: ['spam', 'junk'] };
+  const pool = aliases[role] || [role];
+  return pool.some((a) => name.toLowerCase().includes(a));
+}
+
+function renderViews() {
+  // Favorites: highlight the composite view this list belongs to.
+  const isUnified = state.accountId === null;
+  $$('#folders .folder').forEach((btn) => {
+    const view = btn.dataset.view;
+    const active =
+      isUnified &&
+      ((view === 'all' && state.folder === 'inbox' && !state.unreadOnly) ||
+        (view === 'unread' && state.folder === 'inbox' && state.unreadOnly) ||
+        (view === 'flagged' && state.folder === 'starred'));
+    btn.classList.toggle('active', active);
   });
+  const allCount = Object.values(state.unreadByAccount).reduce((sum, n) => sum + n, 0);
+  const counter = $('#folders [data-count="all"]');
+  if (counter) counter.textContent = allCount || '';
+  const unreadCounter = $('#folders [data-count="unread"]');
+  if (unreadCounter) unreadCounter.textContent = allCount || '';
   $('#app').classList.toggle('rail-collapsed', localStorage.getItem('mailmuse.rail') === 'collapsed');
+}
+
+/** Point the whole UI at one account (or `null` for unified). Every list /
+ *  thread query derives its isolation from `state.accountId`, so this one
+ *  assignment is the switch. */
+function selectAccount(accountId, folder = 'inbox', { silent = false } = {}) {
+  state.accountId = accountId;
+  state.folder = folder || 'inbox';
+  state.unreadOnly = false;
+  state.query = '';
+  const search = $('#search');
+  if (search) search.value = '';
+  hideAiBanner();
+  state.activeId = null;
+  state.thread = null;
+  $('#reader').hidden = true;
+  $('#mail').classList.remove('reading');
+  if (accountId && !state.expandedAccounts.includes(accountId)) {
+    state.expandedAccounts = [...state.expandedAccounts, accountId];
+    saveExpanded();
+    fetchServerFolders(accountId);
+  }
+  renderViews();
+  renderAccountTree();
+  loadThreads({ silent });
+}
+
+/** Server-side folder names for one account (IMAP LIST), fetched once per
+ *  expansion so the tree mirrors what actually exists. Best-effort: a slow or
+ *  offline server simply leaves the six fixed roles in place. */
+async function fetchServerFolders(accountId) {
+  if (state.serverFolders[accountId] || state.demo) return;
+  try {
+    const names = (await api(`/accounts/${accountId}/folders`)) || [];
+    state.serverFolders[accountId] = names
+      .map((f) => (typeof f === 'string' ? f : f.name))
+      .filter(Boolean);
+    if (state.expandedAccounts.includes(accountId)) renderAccountTree();
+  } catch {
+    state.serverFolders[accountId] = [];
+  }
+}
+
+/** Light unread census per account: one tiny /mail/threads query each (the
+ *  response carries the unread total even at limit 1), run concurrently.
+ *  Refreshed at boot, after account changes, and after every sync event. */
+async function refreshUnreadCounts() {
+  if (!state.accounts.length) return;
+  const results = await Promise.allSettled(
+    state.accounts.map(async (acc) => {
+      const data = await api('/mail/threads', { query: { accountId: acc.id, folder: 'inbox', limit: 1 } });
+      return [acc.id, data.unread ?? 0];
+    }),
+  );
+  for (const result of results) {
+    if (result.status === 'fulfilled') {
+      const [id, count] = result.value;
+      state.unreadByAccount[id] = count;
+    }
+  }
+  renderAccountTree();
+  renderViews();
 }
 
 function renderEngineStatus() {
@@ -698,9 +1053,12 @@ async function loadThreads({ silent = false } = {}) {
   try {
     const data = await api('/mail/threads', {
       query: {
-        accountId: currentAccount()?.id,
+        // The selected account's id, or undefined for the unified view —
+        // the backend aggregates across every account when it is absent.
+        accountId: state.accountId || undefined,
         folder: state.folder === 'starred' || state.folder === 'snoozed' ? 'inbox' : state.folder,
         starred: state.folder === 'starred' ? 'true' : '',
+        unread: state.unreadOnly ? 'true' : '',
         q: state.query,
         limit: 60,
       },
@@ -716,7 +1074,8 @@ async function loadThreads({ silent = false } = {}) {
       hideAiBanner();
     }
     renderList();
-    renderFolders();
+    renderViews();
+    renderAccountTree();
   } catch (err) {
     toast(err.message, 'error');
     $('#thread-list').innerHTML = '';
@@ -817,7 +1176,7 @@ async function openThread(id, { silent = false } = {}) {
   if (!silent) $('#thread-messages').innerHTML = skeleton(3);
 
   try {
-    const thread = await api('/mail/thread', { query: { accountId: currentAccount()?.id, id } });
+    const thread = await api('/mail/thread', { query: { accountId: state.accountId || undefined, id } });
     state.thread = thread;
     state.translation = null;
     state.ai = { summary: null, tasks: null, draft: null, loading: false, threadId: id, tab: state.aiTab };
@@ -866,9 +1225,18 @@ function renderThread() {
   $('#thread-messages').innerHTML = t.messages
     .map((m, index) => {
       const expanded = index === t.messages.length - 1 || t.messages.length === 1;
-      return messageCard(m, expanded);
+      return messageCard(m, expanded, { blockRemote: shouldBlockRemoteImages(m.from?.email) });
     })
     .join('');
+
+  // Privacy banner: shown when the message bodies actually contained remote
+  // images that were blocked. Clicking「显示图片」restores them all;「始终信任
+  // 此发件人」allow-lists the sender for future messages too.
+  const blockedCount = t.messages.reduce(
+    (sum, m) => sum + (shouldBlockRemoteImages(m.from?.email) ? countRemoteImages(m.html) : 0),
+    0,
+  );
+  renderImageBanner(t, blockedCount);
 
   $('#quick-reply').hidden = false;
   $('#btn-speak').classList.remove('on');
@@ -877,12 +1245,33 @@ function renderThread() {
   requestAnimationFrame(() => fitEmailFrames($('#thread-messages')));
 }
 
-function messageCard(m, expanded) {
+/** The "remote images were blocked" banner under the thread header.
+ *  `blockedCount === 0` hides it (nothing was blocked, or the sender is
+ *  allow-listed and images already loaded). */
+function renderImageBanner(t, blockedCount) {
+  const host = $('#image-banner');
+  if (!host) return;
+  if (!blockedCount) {
+    host.hidden = true;
+    host.innerHTML = '';
+    return;
+  }
+  const sender = t.messages.find((m) => m.from?.email)?.from?.email || '';
+  host.hidden = false;
+  host.innerHTML = `
+    <span class="ib-text">${icon('alert')} 为保护您的隐私，已阻止 ${blockedCount} 处远程图片。</span>
+    <span class="ib-actions">
+      <button class="mini-btn" data-img-act="show">${icon('image')}显示图片</button>
+      <button class="mini-btn" data-img-act="trust" data-sender="${esc(sender)}">${icon('check')}始终信任此发件人</button>
+    </span>`;
+}
+
+function messageCard(m, expanded, { blockRemote = false } = {}) {
   const fromMe = m.from?.email === currentAccount()?.email;
   const toLine = (m.to || []).map((a) => a.name || a.email).join('、');
   const snippet = String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 160);
   const body = m.html
-    ? `<iframe class="email-frame" sandbox="allow-same-origin" title="邮件正文" data-msg-frame="${esc(m.id)}" srcdoc="${esc(emailDocument(m.html))}"></iframe>`
+    ? `<iframe class="email-frame" sandbox="allow-same-origin" title="邮件正文" data-msg-frame="${esc(m.id)}" srcdoc="${esc(emailDocument(m.html, { blockRemote }))}"></iframe>`
     : `<div class="email-text">${esc(m.text)}</div>`;
   return `<article class="message-card ${expanded ? 'expanded' : ''}" data-message="${esc(m.id)}">
     <header class="message-head">
@@ -965,6 +1354,8 @@ async function openAttachment(key, name, size, mime) {
   const download = $('#lightbox-download');
   download.onclick = () => saveAttachmentToDisk(messageId, index, name);
   download.removeAttribute('href');
+  // The image lightbox hides this button; attachments need it back.
+  download.style.display = '';
 
   try {
     const env = await api('/attachments', { query: { messageId, index } });
@@ -981,6 +1372,74 @@ async function openAttachment(key, name, size, mime) {
     const fallback = $('#lightbox-fallback-save');
     if (fallback) fallback.onclick = () => saveAttachmentToDisk(messageId, index, name);
   }
+}
+
+/* -------------------------------------------------------- image lightbox */
+
+/**
+ * Full-screen zoomable preview for any displayed mail image (remote images
+ * that were allowed, `data:` inline art…). Reuses the attachment lightbox
+ * shell — the bar shows the pixel size instead of a filename, the stage gets
+ * a zoomable copy of the image. Wheel zooms around nothing fancy (centre),
+ * pointer-drag pans, double-click resets, ESC / mask click close for free
+ * through the shell's own handlers.
+ */
+function openImageLightbox(src) {
+  if (!src) return;
+  const box = $('#lightbox');
+  const stage = $('#lightbox-stage');
+  const download = $('#lightbox-download');
+  $('#lightbox-name').textContent = '图片预览';
+  $('#lightbox-size').textContent = '';
+  download.style.display = 'none';
+  download.onclick = null;
+  stage.innerHTML = `<img class="lightbox-zoomable" src="${esc(src)}" alt="">`;
+  box.hidden = false;
+
+  const img = stage.querySelector('img');
+  let scale = 1;
+  let tx = 0;
+  let ty = 0;
+  const apply = () => {
+    img.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
+  };
+  img.onload = () => {
+    $('#lightbox-size').textContent = `${img.naturalWidth}×${img.naturalHeight}`;
+  };
+  stage.onwheel = (event) => {
+    event.preventDefault();
+    const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
+    scale = Math.min(8, Math.max(0.2, scale * factor));
+    apply();
+  };
+  let dragging = false;
+  let startX = 0;
+  let startY = 0;
+  let baseX = 0;
+  let baseY = 0;
+  img.onpointerdown = (event) => {
+    dragging = true;
+    startX = event.clientX;
+    startY = event.clientY;
+    baseX = tx;
+    baseY = ty;
+    img.setPointerCapture(event.pointerId);
+  };
+  img.onpointermove = (event) => {
+    if (!dragging) return;
+    tx = baseX + event.clientX - startX;
+    ty = baseY + event.clientY - startY;
+    apply();
+  };
+  img.onpointerup = () => {
+    dragging = false;
+  };
+  img.ondblclick = () => {
+    scale = 1;
+    tx = 0;
+    ty = 0;
+    apply();
+  };
 }
 
 /**
@@ -1108,7 +1567,7 @@ async function loadSummary({ refresh = false, quiet = false } = {}) {
   try {
     const data = await api('/ai/summary', {
       method: 'POST',
-      body: { accountId: currentAccount()?.id, threadId: state.thread.id, refresh },
+      body: { accountId: state.thread.accountId || currentAccount()?.id, threadId: state.thread.id, refresh },
     });
     state.ai.summary = data;
     if (state.aiTab === 'summary') renderSummary(data);
@@ -1157,7 +1616,7 @@ async function loadTasks({ refresh = false } = {}) {
   try {
     const data = await api('/ai/tasks', {
       method: 'POST',
-      body: { accountId: currentAccount()?.id, threadId: state.thread.id, refresh },
+      body: { accountId: state.thread.accountId || currentAccount()?.id, threadId: state.thread.id, refresh },
     });
     state.ai.tasks = data;
     renderTasks(data);
@@ -3012,6 +3471,14 @@ function renderAppearanceSettings(body) {
     <div class="field"><label>字号缩放 ${a.fontScale || 1}×</label>
       <input id="set-scale" type="range" min="0.85" max="1.3" step="0.05" value="${a.fontScale || 1}">
     </div>
+    <h4>隐私</h4>
+    <div class="field"><label>邮件中的远程图片</label>
+      <select id="set-remote-images">
+        <option value="block" ${remoteImagesMode() === 'block' ? 'selected' : ''}>默认阻止（推荐）— 防追踪像素，需要时点击加载</option>
+        <option value="allow" ${remoteImagesMode() === 'allow' ? 'selected' : ''}>自动加载 — 打开邮件即显示所有图片</option>
+      </select>
+      <p class="sub" style="margin:6px 0 0">阻止时，外链图片不会在打开邮件的瞬间向发件人服务器泄露 IP 和已读状态；阅读区顶部会出现「显示图片」横幅，已信任的发件人不受影响。发件人白名单保存在本机。</p>
+    </div>
     <button class="btn-primary" data-appearance-action="save">${icon('check')}保存</button>`;
 }
 
@@ -3140,12 +3607,43 @@ function bindEvents() {
   $('#folders').addEventListener('click', (event) => {
     const btn = event.target.closest('.folder');
     if (!btn) return;
-    state.folder = btn.dataset.folder;
+    const view = btn.dataset.view;
+    // Favorites always clear the account filter: they aggregate every account.
+    state.accountId = null;
+    state.unreadOnly = false;
+    state.folder = view === 'flagged' ? 'starred' : 'inbox';
+    if (view === 'unread') state.unreadOnly = true;
     state.query = '';
     $('#search').value = '';
     hideAiBanner();
-    renderFolders();
+    renderViews();
+    renderAccountTree();
     loadThreads();
+  });
+
+  // Account tree: a header click selects that account (accountId, folder =
+  // inbox) and expands its folder list; clicking again on the already-active,
+  // already-expanded header just collapses it. A folder row selects the exact
+  // account + folder pair — this is where account isolation is enforced.
+  $('#account-tree').addEventListener('click', async (event) => {
+    const folderBtn = event.target.closest('.acc-folder');
+    if (folderBtn) {
+      selectAccount(
+        folderBtn.dataset.accFolder,
+        folderBtn.dataset.folder || folderBtn.dataset.folderName,
+        { silent: true },
+      );
+      return;
+    }
+    const head = event.target.closest('.acc-head');
+    if (!head) return;
+    const id = head.dataset.acc;
+    const wasActiveExpanded = state.accountId === id && state.expandedAccounts.includes(id);
+    selectAccount(id, 'inbox', { silent: false });
+    if (wasActiveExpanded) {
+      toggleExpanded(id);
+      renderAccountTree();
+    }
   });
 
   let searchTimer;
@@ -3429,9 +3927,10 @@ async function refreshBootstrap() {
     state.settings = data.settings || state.settings;
     state.capabilities = data.capabilities || state.capabilities;
     state.oauth = data.oauth || state.oauth;
-    renderAccounts();
+    renderAccountTree();
     renderEngineStatus();
     renderSettings(state.settingsTab);
+    refreshUnreadCounts();
     await loadThreads();
   } catch (err) {
     toast(err.message, 'error');
@@ -3442,14 +3941,18 @@ async function syncAll() {
   const btn = $('#btn-refresh');
   btn.classList.add('on');
   try {
-    for (const account of state.accounts) {
-      try {
+    // Concurrent: one slow server must not delay the others (the backend
+    // serialises per account, and each success pushes a mail:event that
+    // refreshes the list and badges on its own).
+    const results = await Promise.allSettled(
+      state.accounts.map(async (account) => {
         const report = await api(`/accounts/${account.id}/sync`, { method: 'POST' });
         toast(`${account.email}：拉到 ${report.fetched} 封（新增 ${report.newMessages}）`);
-      } catch (err) {
-        toast(`${account.email}：${err.message}`, 'error', 6000);
-      }
-    }
+        return report;
+      }),
+    );
+    const failed = results.find((r) => r.status === 'rejected');
+    if (failed) toast(`${failed.reason?.message || '部分账号同步失败'}`, 'error', 6000);
     await loadThreads();
   } finally {
     btn.classList.remove('on');
@@ -3469,7 +3972,7 @@ async function runAiSearch() {
   }
   $('#thread-list').innerHTML = skeleton(3);
   try {
-    const data = await api('/ai/search', { method: 'POST', body: { accountId: currentAccount()?.id, query, limit: 60 } });
+    const data = await api('/ai/search', { method: 'POST', body: { accountId: state.accountId || currentAccount()?.id, query, limit: 60 } });
     state.threads = data.threads || [];
     state.total = state.threads.length;
     state.listMode = 'semantic';
@@ -3531,7 +4034,7 @@ async function onAiPanelClick(event) {
     try {
       const data = await api('/ai/draft', {
         method: 'POST',
-        body: { accountId: currentAccount()?.id, threadId: state.thread.id, intent, tone, language },
+        body: { accountId: state.thread.accountId || currentAccount()?.id, threadId: state.thread.id, intent, tone, language },
       });
       state.ai.draft = data;
       renderDraftTab();
@@ -4004,7 +4507,29 @@ document.addEventListener('click', async (event) => {
       fontScale: Number($('#set-scale').value),
     },
   });
+  // Local-only privacy preference (no server round-trip needed).
+  try {
+    localStorage.setItem(REMOTE_IMAGES_KEY, $('#set-remote-images')?.value || 'block');
+  } catch { /* ignore */ }
   toast('外观已保存');
+  if (state.thread) renderThread();
+});
+
+/* Remote-image privacy banner lives in the reading pane; delegated here so
+   it keeps working across re-renders. */
+document.addEventListener('click', (event) => {
+  const btn = event.target.closest('[data-img-act]');
+  if (!btn) return;
+  if (btn.dataset.imgAct === 'show') {
+    restoreAllBlockedImages();
+    const host = $('#image-banner');
+    if (host) host.hidden = true;
+  } else if (btn.dataset.imgAct === 'trust') {
+    setSenderAllowedRemoteImages(btn.dataset.sender);
+    toast('已信任此发件人：其邮件将自动显示远程图片', 'ok', 5200);
+    // Re-render with blocking off for this sender (banner disappears too).
+    if (state.thread) renderThread();
+  }
 });
 
 /* --------------------------------------------------------------------- go */

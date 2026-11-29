@@ -1,0 +1,114 @@
+//! Adaptive background polling for transports without a push channel.
+//!
+//! IMAP accounts get IDLE (see [`crate::mail::idle`]); POP3, EWS and MAPI have
+//! nothing equivalent, so a per-account task polls on a schedule that tracks
+//! how much attention the user is giving the app:
+//!
+//! * foreground (or within three minutes of sending a mail): **20 s**
+//! * background / tray-resident: **45 s**
+//!
+//! Both are well inside the one-minute delivery budget. Each account runs in
+//! its own task — one slow server can never delay another account's mail —
+//! and every sync is serialised per account through the same guard the manual
+//! refresh uses, so a poll and a user click can never interleave.
+//!
+//! Window focus is wired up in `lib.rs`: regaining focus flips
+//! [`AppState::foreground`] and triggers an immediate concurrent sync of all
+//! accounts, which is also the network-recovery trigger.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::mail::{accounts, sync};
+use crate::state::AppState;
+
+/// Foreground cadence (and the post-send burst window).
+const FAST_INTERVAL: Duration = Duration::from_secs(20);
+/// Tray-resident cadence. The requirement is "within a minute": the interval
+/// plus one sync round-trip must stay comfortably below that.
+const SLOW_INTERVAL: Duration = Duration::from_secs(45);
+
+/// Spawn one poller task per account that needs one.
+pub fn ensure(state: &Arc<AppState>) {
+    for account in state.store.accounts.all() {
+        if !needs_polling(&state, &account.id) {
+            continue;
+        }
+        let state = state.clone();
+        let account_id = account.id.clone();
+        tauri::async_runtime::spawn(async move {
+            run(state, account_id).await;
+        });
+    }
+}
+
+/// Transports without their own push channel. (MAPI polls on manual sync
+/// only: Outlook's profile drives its own notifications.)
+fn needs_polling(state: &Arc<AppState>, account_id: &str) -> bool {
+    let Some(account) = state.store.accounts.get(account_id) else {
+        return false;
+    };
+    match account.usable_transport() {
+        "pop3" => !account.pop3.host.is_empty(),
+        "ews" => !account.ews.url.is_empty(),
+        _ => false,
+    }
+}
+
+async fn run(state: Arc<AppState>, account_id: String) {
+    loop {
+        // The account may have been deleted mid-run; re-read each round.
+        if !needs_polling(&state, &account_id) {
+            return;
+        }
+        let interval = if state.fast_poll_window() {
+            FAST_INTERVAL
+        } else {
+            SLOW_INTERVAL
+        };
+        tokio::time::sleep(interval).await;
+
+        // Still alive? (The guard below also keeps this from racing a manual
+        // refresh.)
+        if !needs_polling(&state, &account_id) {
+            return;
+        }
+        match sync::sync_account(state.clone(), &account_id, Some(20)).await {
+            Ok(report) => sync::emit_new(&state, &report),
+            Err(err) => {
+                // Polling failures are routine (offline laptop, sleeping
+                // server); log quietly and let the next round retry.
+                crate::trace::log(&format!("poll | {account_id}: {}", err.message));
+            }
+        }
+    }
+}
+
+/// Sync every account concurrently and push events for whatever is new.
+///
+/// Called when the main window regains focus (and conceptually "on network
+/// recovery": the moment the user looks at the app after being offline is
+/// exactly when mail queued up on the server should appear). Each account is
+/// its own task, so a dead server cannot block the others.
+pub async fn sync_all(state: Arc<AppState>) {
+    let ids: Vec<String> = state
+        .store
+        .accounts
+        .all()
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    let mut tasks = Vec::with_capacity(ids.len());
+    for id in ids {
+        let state = state.clone();
+        tasks.push(tauri::async_runtime::spawn(async move {
+            match sync::sync_account(state.clone(), &id, Some(30)).await {
+                Ok(report) => sync::emit_new(&state, &report),
+                Err(err) => crate::trace::log(&format!("poll | sync_all {id}: {}", err.message)),
+            }
+        }));
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
+}

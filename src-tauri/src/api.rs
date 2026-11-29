@@ -11,10 +11,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::Emitter;
-use base64::Engine;
 
 use crate::ai::{assist, providers as ai_providers};
 use crate::auth;
@@ -49,7 +49,11 @@ pub async fn health(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Value> 
 
 #[tauri::command]
 pub async fn bootstrap(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Value> {
-    let settings = state.settings.read().unwrap_or_else(|e| e.into_inner()).public_view();
+    let settings = state
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .public_view();
     Ok(json!({
         "version": version(),
         "accounts": accounts::list(&state),
@@ -94,7 +98,11 @@ pub async fn bootstrap(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Valu
 pub async fn set_window_theme(window: tauri::Window, theme: String) -> ApiResult<Value> {
     let dark = theme.trim().eq_ignore_ascii_case("dark");
     window
-        .set_theme(Some(if dark { tauri::Theme::Dark } else { tauri::Theme::Light }))
+        .set_theme(Some(if dark {
+            tauri::Theme::Dark
+        } else {
+            tauri::Theme::Light
+        }))
         .map_err(|e| ApiError::internal(format!("设置窗口主题失败: {e}")))?;
     Ok(json!({ "ok": true, "theme": if dark { "dark" } else { "light" } }))
 }
@@ -178,7 +186,10 @@ pub async fn oauth_start(
     body: OauthStart,
 ) -> ApiResult<Value> {
     if auth::client_for(&body.provider).is_none() {
-        return Err(ApiError::bad(format!("不支持的 OAuth 提供方: {}", body.provider)));
+        return Err(ApiError::bad(format!(
+            "不支持的 OAuth 提供方: {}",
+            body.provider
+        )));
     }
 
     // Bind first so the real port can go into the redirect URI, which then has
@@ -301,7 +312,14 @@ pub async fn oauth_complete_manual(
         )));
     }
 
-    let Callback { code, state: got_state, error, error_description, recovered, .. } = callback;
+    let Callback {
+        code,
+        state: got_state,
+        error,
+        error_description,
+        recovered,
+        ..
+    } = callback;
 
     // Same rule as the listener: a recovered callback has no `state` to compare
     // (the mangler cut it off), but a *present* one must still match.
@@ -342,7 +360,15 @@ pub async fn oauth_complete_manual(
     }
     crate::trace::log("manual | paste box claimed the sign-in, exchanging the code");
 
-    match finish_sign_in(&state, &pending.provider, &code, &pending.verifier, &pending.redirect_uri).await {
+    match finish_sign_in(
+        &state,
+        &pending.provider,
+        &code,
+        &pending.verifier,
+        &pending.redirect_uri,
+    )
+    .await
+    {
         Ok(email) => {
             state.end_oauth(&pending);
             // Release the port now: the abandoned browser tab then gets
@@ -397,7 +423,11 @@ fn manual_request_target(url: &str) -> String {
         || authority.contains(':')
         || authority.contains('.');
     if !authority_is_host {
-        return if trimmed.starts_with('/') { trimmed.to_string() } else { format!("/{trimmed}") };
+        return if trimmed.starts_with('/') {
+            trimmed.to_string()
+        } else {
+            format!("/{trimmed}")
+        };
     }
 
     let tail = tail.split('#').next().unwrap_or("");
@@ -439,18 +469,40 @@ impl Loopback {
             let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let port = v4.local_addr()?.port();
             match tokio::net::TcpListener::bind(("::1", port)).await {
-                Ok(v6) => return Ok((Self { v4: Some(v4), v6: Some(v6) }, port)),
+                Ok(v6) => {
+                    return Ok((
+                        Self {
+                            v4: Some(v4),
+                            v6: Some(v6),
+                        },
+                        port,
+                    ))
+                }
                 // The kernel picked a port that is already in use on v6: pick
                 // another instead of silently serving one family only.
                 Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
                     last_v4 = Some((v4, port));
                 }
                 // No IPv6 loopback on this machine: IPv4 is all there is.
-                Err(_) => return Ok((Self { v4: Some(v4), v6: None }, port)),
+                Err(_) => {
+                    return Ok((
+                        Self {
+                            v4: Some(v4),
+                            v6: None,
+                        },
+                        port,
+                    ))
+                }
             }
         }
         match last_v4 {
-            Some((v4, port)) => Ok((Self { v4: Some(v4), v6: None }, port)),
+            Some((v4, port)) => Ok((
+                Self {
+                    v4: Some(v4),
+                    v6: None,
+                },
+                port,
+            )),
             None => Err(std::io::Error::new(
                 std::io::ErrorKind::AddrNotAvailable,
                 "no loopback listener could be bound",
@@ -626,6 +678,7 @@ async fn run_oauth_callback(
                             );
                             // New account: pick up IDLE immediately instead of next launch.
                             crate::mail::idle::ensure(&state);
+                            crate::mail::poll::ensure(&state);
                         }
                         Err(error) => {
                             let _ = app.emit(
@@ -889,7 +942,10 @@ fn parse_request_target(target: &str) -> Callback {
         None => (origin_form, ""),
     };
 
-    let mut out = Callback { path: percent_decode_path(raw_path), ..Default::default() };
+    let mut out = Callback {
+        path: percent_decode_path(raw_path),
+        ..Default::default()
+    };
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
         match key.as_ref() {
             "code" => out.code = Some(value.into_owned()),
@@ -961,7 +1017,10 @@ fn recover_mangled_callback(target: &str, code_prefix: &str) -> Option<Callback>
         return None;
     }
 
-    let mut out = Callback { recovered: true, ..Default::default() };
+    let mut out = Callback {
+        recovered: true,
+        ..Default::default()
+    };
     for (key, value) in url::form_urlencoded::parse(params.as_bytes()) {
         match key.as_ref() {
             "code" => out.code = Some(value.into_owned()),
@@ -1044,8 +1103,14 @@ where
         "conn | {} {} code={} state={}",
         method,
         callback.path,
-        callback.code.as_deref().map_or_else(|| "none".to_string(), crate::trace::peek),
-        callback.state.as_deref().map_or_else(|| "none".to_string(), crate::trace::peek),
+        callback
+            .code
+            .as_deref()
+            .map_or_else(|| "none".to_string(), crate::trace::peek),
+        callback
+            .state
+            .as_deref()
+            .map_or_else(|| "none".to_string(), crate::trace::peek),
     ));
 
     // `/favicon.ico`, the other provider's path, `GET / HTTP/1.1` on Google's
@@ -1086,16 +1151,22 @@ where
         return Outcome::KeepWaiting;
     }
 
-    let Callback { code, state: got_state, error, error_description, recovered, .. } = callback;
+    let Callback {
+        code,
+        state: got_state,
+        error,
+        error_description,
+        recovered,
+        ..
+    } = callback;
 
     // A recovered callback lost its `state` to the mangler, so there is nothing
     // to compare — the recovery signature itself is the identity check. A
     // *present* state must still match, recovered or not.
-    let state_ok =
-        match got_state.as_deref() {
-            Some(s) => s == expected.state,
-            None => recovered,
-        };
+    let state_ok = match got_state.as_deref() {
+        Some(s) => s == expected.state,
+        None => recovered,
+    };
     if !state_ok {
         // Keep listening: this belongs to another (probably older) sign-in, and
         // the redirect we are waiting for may still be on its way.
@@ -1257,21 +1328,25 @@ async fn finish_sign_in(
         provider,
         crate::trace::peek(code)
     ));
-    let (tokens, profile) = match auth::exchange_code(&state.http(), provider, code, verifier, redirect_uri).await
-    {
-        Ok(result) => {
-            crate::trace::log(&format!(
-                "exchange | ok scope={} refresh_token={}",
-                tokens_scope_hint(&result.0),
-                result.0.refresh_token.as_deref().map_or("none", |_| "present")
-            ));
-            result
-        }
-        Err(err) => {
-            crate::trace::log(&format!("exchange | FAILED: {err}"));
-            return Err(err);
-        }
-    };
+    let (tokens, profile) =
+        match auth::exchange_code(&state.http(), provider, code, verifier, redirect_uri).await {
+            Ok(result) => {
+                crate::trace::log(&format!(
+                    "exchange | ok scope={} refresh_token={}",
+                    tokens_scope_hint(&result.0),
+                    result
+                        .0
+                        .refresh_token
+                        .as_deref()
+                        .map_or("none", |_| "present")
+                ));
+                result
+            }
+            Err(err) => {
+                crate::trace::log(&format!("exchange | FAILED: {err}"));
+                return Err(err);
+            }
+        };
     ensure_mail_scope(provider, &tokens)?;
     let account =
         accounts::upsert_oauth_account(state, provider, tokens, profile, None).map_err(|e| {
@@ -1304,7 +1379,11 @@ fn ensure_mail_scope(provider: &str, tokens: &crate::model::OauthTokens) -> Resu
     if provider != "google" || tokens.scope.is_empty() {
         return Ok(());
     }
-    if tokens.scope.split(' ').any(|s| s == "https://mail.google.com/") {
+    if tokens
+        .scope
+        .split(' ')
+        .any(|s| s == "https://mail.google.com/")
+    {
         return Ok(());
     }
     let msg = format!(
@@ -1314,7 +1393,10 @@ fn ensure_mail_scope(provider: &str, tokens: &crate::model::OauthTokens) -> Resu
          ③ 如果同意页里根本没有这一项，说明该 Google 账号的组织策略或应用验证状态阻止了授权，只能换用应用专用密码或其他客户端。",
         tokens.scope
     );
-    crate::trace::log(&format!("exchange | scope LACKS mail.google.com, refusing account: {}", tokens.scope));
+    crate::trace::log(&format!(
+        "exchange | scope LACKS mail.google.com, refusing account: {}",
+        tokens.scope
+    ));
     Err(msg)
 }
 
@@ -1334,8 +1416,9 @@ pub async fn create_account(
     body: accounts::NewAccount,
 ) -> ApiResult<Value> {
     let account = accounts::create(&state, body)?;
-    // New account: pick up IDLE immediately instead of on the next restart.
+    // New account: pick up IDLE / polling immediately instead of on the next restart.
     crate::mail::idle::ensure(state.inner());
+    crate::mail::poll::ensure(state.inner());
     Ok(account.to_public())
 }
 
@@ -1359,10 +1442,7 @@ pub async fn delete_account(
 }
 
 #[tauri::command]
-pub async fn test_account(
-    state: tauri::State<'_, Arc<AppState>>,
-    id: String,
-) -> ApiResult<Value> {
+pub async fn test_account(state: tauri::State<'_, Arc<AppState>>, id: String) -> ApiResult<Value> {
     let account = accounts::get(&state, &id)?;
     let transport = account.usable_transport().to_string();
     let cred = if transport == "mapi" {
@@ -1376,7 +1456,9 @@ pub async fn test_account(
             .await
             .map_err(|e| ApiError::upstream(e.to_string()))?
             .map(|line| vec![line]),
-        "ews" => ews::test(&state.http(), &account, &cred).await.map(|_| vec!["EWS: Inbox".to_string()]),
+        "ews" => ews::test(&state.http(), &account, &cred)
+            .await
+            .map(|_| vec!["EWS: Inbox".to_string()]),
         "pop3" => {
             let acc = account.clone();
             tokio::task::spawn_blocking(move || crate::mail::pop3::test(&acc, &cred))
@@ -1387,12 +1469,20 @@ pub async fn test_account(
         _ => {
             let acc = account.clone();
             let cred_clone = match &cred {
-                crate::mail::imap::Credential::Password(p) => crate::mail::imap::Credential::Password(p.clone()),
-                crate::mail::imap::Credential::OAuth(t) => crate::mail::imap::Credential::OAuth(t.clone()),
+                crate::mail::imap::Credential::Password(p) => {
+                    crate::mail::imap::Credential::Password(p.clone())
+                }
+                crate::mail::imap::Credential::OAuth(t) => {
+                    crate::mail::imap::Credential::OAuth(t.clone())
+                }
             };
             let cred_idle = match &cred {
-                crate::mail::imap::Credential::Password(p) => crate::mail::imap::Credential::Password(p.clone()),
-                crate::mail::imap::Credential::OAuth(t) => crate::mail::imap::Credential::OAuth(t.clone()),
+                crate::mail::imap::Credential::Password(p) => {
+                    crate::mail::imap::Credential::Password(p.clone())
+                }
+                crate::mail::imap::Credential::OAuth(t) => {
+                    crate::mail::imap::Credential::OAuth(t.clone())
+                }
             };
             let acc_idle = account.clone();
             tokio::task::spawn_blocking(move || {
@@ -1431,14 +1521,14 @@ pub async fn sync_account_cmd(
     id: String,
 ) -> ApiResult<Value> {
     let report = sync::sync_account(state.inner().clone(), &id, None).await?;
+    // Manual syncs share the notification/badge path: mail that arrived since
+    // the last poll pops the same toast and updates the tray tooltip.
+    sync::emit_new(state.inner(), &report);
     Ok(serde_json::to_value(report).unwrap_or(Value::Null))
 }
 
 #[tauri::command]
-pub async fn folders(
-    state: tauri::State<'_, Arc<AppState>>,
-    id: String,
-) -> ApiResult<Value> {
+pub async fn folders(state: tauri::State<'_, Arc<AppState>>, id: String) -> ApiResult<Value> {
     let list = sync::folders(&state, &id).await?;
     Ok(Value::Array(list))
 }
@@ -1470,7 +1560,9 @@ fn collect_threads(state: &AppState, account_id: Option<&str>) -> Vec<Thread> {
         None => {
             let mut all: Vec<Thread> = Vec::new();
             for account in state.store.accounts.all() {
-                all.extend(threads::group(state.store.messages_for_account(&account.id)));
+                all.extend(threads::group(
+                    state.store.messages_for_account(&account.id),
+                ));
             }
             all.sort_by(|a, b| b.last_date.cmp(&a.last_date));
             all
@@ -1502,7 +1594,11 @@ pub async fn list_threads(
     let mut list = collect_threads(&state, params.account_id.as_deref());
     let snapshot: Vec<Thread> = list.clone();
 
-    if let Some(folder) = params.folder.as_deref().filter(|f| !f.is_empty() && *f != "all") {
+    if let Some(folder) = params
+        .folder
+        .as_deref()
+        .filter(|f| !f.is_empty() && *f != "all")
+    {
         list.retain(|t| in_folder(t, folder));
     }
     if let Some(true) = params.unread {
@@ -1528,7 +1624,10 @@ pub async fn list_threads(
         if list.is_empty() {
             let (semantic_enabled, redact) = {
                 let guard = state.settings.read().unwrap_or_else(|e| e.into_inner());
-                (guard.get().ai.features.semantic_search, guard.get().ai.features.redact_pii)
+                (
+                    guard.get().ai.features.semantic_search,
+                    guard.get().ai.features.redact_pii,
+                )
             };
             if semantic_enabled && !redact {
                 let candidates: Vec<Message> = snapshot
@@ -1540,9 +1639,17 @@ pub async fn list_threads(
                     let ids: Vec<String> = result
                         .get("ids")
                         .and_then(|v| v.as_array())
-                        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
                         .unwrap_or_default();
-                    answer = result.get("answer").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    answer = result
+                        .get("answer")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     if !ids.is_empty() {
                         list = snapshot
                             .iter()
@@ -1559,7 +1666,12 @@ pub async fn list_threads(
     let total = list.len();
     let offset = params.offset.unwrap_or(0);
     let limit = params.limit.unwrap_or(50).clamp(1, 200);
-    let page: Vec<Value> = list.iter().skip(offset).take(limit).map(|t| t.summary()).collect();
+    let page: Vec<Value> = list
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|t| t.summary())
+        .collect();
 
     let unread_total = snapshot
         .iter()
@@ -1602,7 +1714,11 @@ pub async fn get_thread(
 }
 
 fn find_message(state: &AppState, id: &str) -> ApiResult<Message> {
-    state.store.messages.get(id).ok_or_else(|| ApiError::not_found("找不到该邮件"))
+    state
+        .store
+        .messages
+        .get(id)
+        .ok_or_else(|| ApiError::not_found("找不到该邮件"))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1650,7 +1766,14 @@ pub async fn set_flags(
         let add_owned: Vec<String> = add.iter().map(|s| s.to_string()).collect();
         let remove_owned: Vec<String> = remove.iter().map(|s| s.to_string()).collect();
         let result = tokio::task::spawn_blocking(move || {
-            imap::store_flags(&acc, &cred, &mailbox, uid, &add_owned.iter().map(|s| s.as_str()).collect::<Vec<_>>(), &remove_owned.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+            imap::store_flags(
+                &acc,
+                &cred,
+                &mailbox,
+                uid,
+                &add_owned.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                &remove_owned.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            )
         })
         .await
         .map_err(|e| ApiError::upstream(e.to_string()))?;
@@ -1659,7 +1782,11 @@ pub async fn set_flags(
         }
     }
 
-    state.store.messages.put(message.clone()).map_err(ApiError::from)?;
+    state
+        .store
+        .messages
+        .put(message.clone())
+        .map_err(ApiError::from)?;
     Ok(message.to_value())
 }
 
@@ -1707,7 +1834,11 @@ pub async fn move_message(
         .map_err(|e| ApiError::upstream(e.to_string()))?
         .map_err(ApiError::upstream)?;
 
-    state.store.messages.delete(&message.id).map_err(ApiError::from)?;
+    state
+        .store
+        .messages
+        .delete(&message.id)
+        .map_err(ApiError::from)?;
     Ok(json!({ "ok": true, "movedTo": body.folder }))
 }
 
@@ -1748,7 +1879,10 @@ pub struct UploadedAttachment {
 const MAX_ATTACHMENT_TOTAL: usize = 20 * 1024 * 1024;
 
 #[tauri::command]
-pub async fn send_mail(state: tauri::State<'_, Arc<AppState>>, body: SendRequest) -> ApiResult<Value> {
+pub async fn send_mail(
+    state: tauri::State<'_, Arc<AppState>>,
+    body: SendRequest,
+) -> ApiResult<Value> {
     deliver(state.inner(), body).await
 }
 
@@ -1769,19 +1903,46 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
             return Err(ApiError::bad("附件总大小超过 20 MB，请改用网盘链接"));
         }
         attachments.push(mime::OutAttachment {
-            filename: if file.filename.trim().is_empty() { "attachment".into() } else { file.filename.clone() },
-            mime: if file.mime.trim().is_empty() { "application/octet-stream".into() } else { file.mime.clone() },
+            filename: if file.filename.trim().is_empty() {
+                "attachment".into()
+            } else {
+                file.filename.clone()
+            },
+            mime: if file.mime.trim().is_empty() {
+                "application/octet-stream".into()
+            } else {
+                file.mime.clone()
+            },
             data,
         });
     }
 
-    let to = body.to.iter().map(|a| crate::util::parse_address(a)).filter(|a| !a.email.is_empty()).collect::<Vec<_>>();
-    let cc = body.cc.iter().map(|a| crate::util::parse_address(a)).filter(|a| !a.email.is_empty()).collect::<Vec<_>>();
-    let bcc = body.bcc.iter().map(|a| crate::util::parse_address(a)).filter(|a| !a.email.is_empty()).collect::<Vec<_>>();
+    let to = body
+        .to
+        .iter()
+        .map(|a| crate::util::parse_address(a))
+        .filter(|a| !a.email.is_empty())
+        .collect::<Vec<_>>();
+    let cc = body
+        .cc
+        .iter()
+        .map(|a| crate::util::parse_address(a))
+        .filter(|a| !a.email.is_empty())
+        .collect::<Vec<_>>();
+    let bcc = body
+        .bcc
+        .iter()
+        .map(|a| crate::util::parse_address(a))
+        .filter(|a| !a.email.is_empty())
+        .collect::<Vec<_>>();
 
     let outgoing = mime::Outgoing {
         from: Address {
-            name: if account.display_name.is_empty() { account.email.clone() } else { account.display_name.clone() },
+            name: if account.display_name.is_empty() {
+                account.email.clone()
+            } else {
+                account.display_name.clone()
+            },
             email: account.email.clone(),
         },
         to: to.clone(),
@@ -1821,6 +1982,10 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
     };
     let response = outcome.map_err(ApiError::upstream)?;
 
+    // Replies tend to come in a burst right after a send: put the poller on
+    // its fast cadence for the next three minutes.
+    *state.last_send_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+
     let sent_id = format!("{}::Sent::{}", account.id, new_id("s"));
     let sent = Message {
         id: sent_id,
@@ -1840,7 +2005,11 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
         snippet: String::new(),
         text: body.body.clone(),
         html: body.html.clone(),
-        flags: crate::model::Flags { seen: true, answered: true, ..Default::default() },
+        flags: crate::model::Flags {
+            seen: true,
+            answered: true,
+            ..Default::default()
+        },
         size: body.body.len() as u64 + total_bytes as u64,
         attachments: attachments
             .iter()
@@ -1908,7 +2077,11 @@ pub async fn schedule_mail(
         status: "pending".into(),
         last_error: String::new(),
     };
-    state.store.scheduled.put(job.clone()).map_err(ApiError::from)?;
+    state
+        .store
+        .scheduled
+        .put(job.clone())
+        .map_err(ApiError::from)?;
 
     Ok(json!({ "scheduled": true, "id": job.id, "sendAt": job.send_at }))
 }
@@ -1919,7 +2092,10 @@ pub async fn schedule_mail(
 /// that the shared 120 s client cannot express, and reusing one client across
 /// clicks keeps the DoH TLS sessions warm.
 #[tauri::command]
-pub async fn discover_mail_config(_state: tauri::State<'_, Arc<AppState>>, email: String) -> ApiResult<Value> {
+pub async fn discover_mail_config(
+    _state: tauri::State<'_, Arc<AppState>>,
+    email: String,
+) -> ApiResult<Value> {
     crate::mail::autodiscover::discover(&email)
         .await
         .map_err(ApiError::bad)
@@ -1951,7 +2127,8 @@ pub async fn get_attachment(
     state: tauri::State<'_, Arc<AppState>>,
     query: AttachmentQuery,
 ) -> ApiResult<Value> {
-    let (filename, mime_type, part_bytes) = attachment_bytes(&state, &query.message_id, query.index)?;
+    let (filename, mime_type, part_bytes) =
+        attachment_bytes(&state, &query.message_id, query.index)?;
     let data = base64::engine::general_purpose::STANDARD.encode(&part_bytes);
     Ok(json!({
         "filename": filename,
@@ -1974,23 +2151,33 @@ fn attachment_bytes(
         .cloned()
         .ok_or_else(|| ApiError::not_found("这封邮件没有这个附件"))?;
 
-    let (part_filename, part_mime, part_bytes) = match crate::blob::load(&state.data_dir, message_id) {
-        Some(raw) => {
-            let part = mime::attachment_at(&raw, index)
-                .ok_or_else(|| ApiError::not_found("原始报文里找不到这个附件（可能已被服务器改写）"))?;
-            (part.filename, part.mime, part.bytes)
-        }
-        None => {
-            let bytes = crate::blob::load_attachment(&state.data_dir, message_id, index)
-                .ok_or_else(|| {
-                    ApiError::not_found("本地还没有缓存这封邮件的附件；请重新同步该账号")
+    let (part_filename, part_mime, part_bytes) =
+        match crate::blob::load(&state.data_dir, message_id) {
+            Some(raw) => {
+                let part = mime::attachment_at(&raw, index).ok_or_else(|| {
+                    ApiError::not_found("原始报文里找不到这个附件（可能已被服务器改写）")
                 })?;
-            (meta.filename.clone(), meta.mime.clone(), bytes)
-        }
-    };
+                (part.filename, part.mime, part.bytes)
+            }
+            None => {
+                let bytes = crate::blob::load_attachment(&state.data_dir, message_id, index)
+                    .ok_or_else(|| {
+                        ApiError::not_found("本地还没有缓存这封邮件的附件；请重新同步该账号")
+                    })?;
+                (meta.filename.clone(), meta.mime.clone(), bytes)
+            }
+        };
 
-    let filename = if part_filename.trim().is_empty() { meta.filename.clone() } else { part_filename.clone() };
-    let mime_type = if part_mime.trim().is_empty() { "application/octet-stream".to_string() } else { part_mime };
+    let filename = if part_filename.trim().is_empty() {
+        meta.filename.clone()
+    } else {
+        part_filename.clone()
+    };
+    let mime_type = if part_mime.trim().is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        part_mime
+    };
     Ok((filename, mime_type, part_bytes))
 }
 
@@ -2000,7 +2187,11 @@ fn temp_path_for(filename: &str) -> Result<std::path::PathBuf, String> {
     dir.push("mailmuse");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
     let name = crate::util::slug(filename);
-    let safe = if name.is_empty() { "attachment".to_string() } else { name };
+    let safe = if name.is_empty() {
+        "attachment".to_string()
+    } else {
+        name
+    };
     dir.push(safe);
     Ok(dir)
 }
@@ -2016,7 +2207,11 @@ pub async fn save_attachment(
     index: usize,
 ) -> ApiResult<Value> {
     let (filename, _mime, bytes) = attachment_bytes(&state, &message_id, index)?;
-    let suggested = if filename.trim().is_empty() { "attachment".to_string() } else { filename.clone() };
+    let suggested = if filename.trim().is_empty() {
+        "attachment".to_string()
+    } else {
+        filename.clone()
+    };
     let written = tokio::task::spawn_blocking(move || {
         use tauri_plugin_dialog::DialogExt;
         let Some(path) = app
@@ -2030,7 +2225,8 @@ pub async fn save_attachment(
         let path = path
             .into_path()
             .map_err(|e| ApiError::internal(format!("无法解析保存路径: {e}")))?;
-        std::fs::write(&path, &bytes).map_err(|e| ApiError::internal(format!("写入文件失败: {e}")))?;
+        std::fs::write(&path, &bytes)
+            .map_err(|e| ApiError::internal(format!("写入文件失败: {e}")))?;
         Ok::<_, ApiError>(Some(path.display().to_string()))
     })
     .await
@@ -2052,7 +2248,8 @@ pub async fn open_attachment(
     let opened = tokio::task::spawn_blocking(move || {
         use tauri_plugin_opener::OpenerExt;
         let path = temp_path_for(&filename).map_err(ApiError::internal)?;
-        std::fs::write(&path, &bytes).map_err(|e| ApiError::internal(format!("写入临时文件失败: {e}")))?;
+        std::fs::write(&path, &bytes)
+            .map_err(|e| ApiError::internal(format!("写入临时文件失败: {e}")))?;
         let path_str = path.display().to_string();
         app.opener()
             .open_path(&path_str, None::<&str>)
@@ -2093,13 +2290,19 @@ pub async fn save_raw(
     let name = format!("{}.eml", crate::util::slug(&message.subject));
     let written = tokio::task::spawn_blocking(move || {
         use tauri_plugin_dialog::DialogExt;
-        let Some(path) = app.dialog().file().set_file_name(&name).blocking_save_file() else {
+        let Some(path) = app
+            .dialog()
+            .file()
+            .set_file_name(&name)
+            .blocking_save_file()
+        else {
             return Ok::<_, ApiError>(None);
         };
         let path = path
             .into_path()
             .map_err(|e| ApiError::internal(format!("无法解析保存路径: {e}")))?;
-        std::fs::write(&path, &raw).map_err(|e| ApiError::internal(format!("写入文件失败: {e}")))?;
+        std::fs::write(&path, &raw)
+            .map_err(|e| ApiError::internal(format!("写入文件失败: {e}")))?;
         Ok::<_, ApiError>(Some(path.display().to_string()))
     })
     .await
@@ -2126,7 +2329,11 @@ pub async fn save_draft(
         body.id = new_id("draft_");
     }
     body.updated_at = now_iso();
-    state.store.drafts.put(body.clone()).map_err(ApiError::from)?;
+    state
+        .store
+        .drafts
+        .put(body.clone())
+        .map_err(ApiError::from)?;
     Ok(json!(body))
 }
 
@@ -2134,7 +2341,11 @@ pub async fn save_draft(
 
 #[tauri::command]
 pub async fn get_settings(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Value> {
-    Ok(state.settings.read().unwrap_or_else(|e| e.into_inner()).public_view())
+    Ok(state
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .public_view())
 }
 
 #[tauri::command]
@@ -2229,7 +2440,15 @@ pub async fn ai_draft(
     } else {
         body.language
     };
-    let draft = assist::draft(state.inner(), &thread, &body.intent, &body.tone, &language, &user_name).await?;
+    let draft = assist::draft(
+        state.inner(),
+        &thread,
+        &body.intent,
+        &body.tone,
+        &language,
+        &user_name,
+    )
+    .await?;
     Ok(draft)
 }
 
@@ -2272,11 +2491,17 @@ pub async fn ai_search(
     let ids: Vec<String> = result
         .get("ids")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
 
     for thread in all_threads.iter() {
-        if thread.messages.iter().any(|m| ids.contains(&m.id)) && !local_hits.iter().any(|t| t.id == thread.id) {
+        if thread.messages.iter().any(|m| ids.contains(&m.id))
+            && !local_hits.iter().any(|t| t.id == thread.id)
+        {
             local_hits.push(thread.clone());
         }
     }
@@ -2306,7 +2531,8 @@ pub async fn ai_compose(
     state: tauri::State<'_, Arc<AppState>>,
     body: ComposeAssistRequest,
 ) -> ApiResult<Value> {
-    let out = assist::compose_assist(state.inner(), &body.instruction, &body.subject, &body.body).await?;
+    let out =
+        assist::compose_assist(state.inner(), &body.instruction, &body.subject, &body.body).await?;
     Ok(out)
 }
 
@@ -2331,7 +2557,16 @@ pub async fn ai_models(
     let (provider, cfg) = {
         let guard = state.settings.read().unwrap_or_else(|e| e.into_inner());
         match query.provider.clone() {
-            Some(name) => (name.clone(), guard.get().ai.providers.get(&name).cloned().unwrap_or_default()),
+            Some(name) => (
+                name.clone(),
+                guard
+                    .get()
+                    .ai
+                    .providers
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
             None => guard.active_model(),
         }
     };
@@ -2359,7 +2594,13 @@ pub async fn translate_text(
     if body.text.trim().is_empty() {
         return Err(ApiError::bad("没有可翻译的内容"));
     }
-    let out = translate::translate(state.inner(), &body.text, body.target.as_deref(), body.provider.as_deref()).await?;
+    let out = translate::translate(
+        state.inner(),
+        &body.text,
+        body.target.as_deref(),
+        body.provider.as_deref(),
+    )
+    .await?;
     Ok(out)
 }
 
@@ -2419,9 +2660,15 @@ mod callback_tests {
             manual_request_target("localhost:52341/callback?code=x"),
             "/callback?code=x"
         );
-        assert_eq!(manual_request_target("http://[::1]:52341/callback?code=x"), "/callback?code=x");
+        assert_eq!(
+            manual_request_target("http://[::1]:52341/callback?code=x"),
+            "/callback?code=x"
+        );
         // Already origin-form (someone pasted the path from DevTools).
-        assert_eq!(manual_request_target("/callback?code=x"), "/callback?code=x");
+        assert_eq!(
+            manual_request_target("/callback?code=x"),
+            "/callback?code=x"
+        );
         assert_eq!(manual_request_target("callback?code=x"), "/callback?code=x");
         // Copied with the browser's own quoting, plus a fragment that a server
         // would never see.
@@ -2441,8 +2688,12 @@ mod callback_tests {
         assert!(headers_are_complete(b"\n"));
         assert!(!headers_are_complete(b"Host: localhost\r\n"));
         assert!(headers_are_complete(b"Host: localhost\r\n\r\n"));
-        assert!(!headers_are_complete(b"Host: localhost\r\nAccept: text/html\r\n"));
-        assert!(headers_are_complete(b"Host: localhost\r\nAccept: text/html\r\n\r\n"));
+        assert!(!headers_are_complete(
+            b"Host: localhost\r\nAccept: text/html\r\n"
+        ));
+        assert!(headers_are_complete(
+            b"Host: localhost\r\nAccept: text/html\r\n\r\n"
+        ));
         assert!(headers_are_complete(b"Host: localhost\n\n"));
     }
 
@@ -2451,7 +2702,8 @@ mod callback_tests {
     #[test]
     fn only_one_path_may_exchange_a_code() {
         use crate::state::{PendingOauth, SignInPath};
-        let pending = PendingOauth::new("google", "state", "verifier", "http://localhost:1/callback");
+        let pending =
+            PendingOauth::new("google", "state", "verifier", "http://localhost:1/callback");
 
         assert_eq!(pending.owner(), None);
         assert!(pending.claim(SignInPath::Manual));
@@ -2472,7 +2724,8 @@ mod callback_tests {
     #[test]
     fn an_old_sign_in_is_reported_as_expired() {
         use crate::state::PendingOauth;
-        let pending = PendingOauth::new("google", "state", "verifier", "http://localhost:1/callback");
+        let pending =
+            PendingOauth::new("google", "state", "verifier", "http://localhost:1/callback");
         assert!(!pending.expired(CALLBACK_TIMEOUT));
         assert!(pending.expired(Duration::ZERO));
     }
@@ -2485,16 +2738,29 @@ mod callback_tests {
     fn noise_off_the_route_is_never_the_callback() {
         for target in ["/favicon.ico", "/favicon.ico?v=2", "/robots.txt", "/other"] {
             let parsed = parse_request_target(target);
-            assert!(!parsed.route_matches("/callback"), "{target} must not end a Google handshake");
-            assert!(!parsed.route_matches("/"), "{target} must not end a Microsoft handshake");
+            assert!(
+                !parsed.route_matches("/callback"),
+                "{target} must not end a Google handshake"
+            );
+            assert!(
+                !parsed.route_matches("/"),
+                "{target} must not end a Microsoft handshake"
+            );
         }
 
         // On-route without a payload is still on-route: it gets a page and the
         // loop keeps waiting, but it is not mistaken for the redirect either.
         for target in ["/callback", "/callback?state=abc", "/", "/?state=abc"] {
             let parsed = parse_request_target(target);
-            assert!(!parsed.carries_result(), "{target} carries nothing to exchange");
-            assert!(parsed.route_matches(if target.starts_with("/callback") { "/callback" } else { "/" }));
+            assert!(
+                !parsed.carries_result(),
+                "{target} carries nothing to exchange"
+            );
+            assert!(parsed.route_matches(if target.starts_with("/callback") {
+                "/callback"
+            } else {
+                "/"
+            }));
         }
     }
 
@@ -2529,7 +2795,11 @@ mod callback_tests {
         let parsed = parse_request_target(target);
         assert!(parsed.route_matches("/callback"));
         assert!(parsed.carries_result());
-        assert_eq!(parsed.code.as_deref(), Some("4/0Ab_c-1/xyz"), "the code's own slash must survive");
+        assert_eq!(
+            parsed.code.as_deref(),
+            Some("4/0Ab_c-1/xyz"),
+            "the code's own slash must survive"
+        );
         assert_eq!(parsed.state.as_deref(), Some("AbC123"));
 
         // An absolute request line (proxy-style) parses too.
@@ -2551,15 +2821,23 @@ mod callback_tests {
         let target = format!("/?code={code}&state=StAtE123&session_state=abc");
         let parsed = parse_request_target(&target);
         assert!(parsed.route_matches("/"));
-        assert_eq!(parsed.code.as_deref(), Some(code.as_str()), "a 700+ byte code must arrive whole");
+        assert_eq!(
+            parsed.code.as_deref(),
+            Some(code.as_str()),
+            "a 700+ byte code must arrive whole"
+        );
         assert_eq!(parsed.state.as_deref(), Some("StAtE123"));
-        assert!(target.len() > 800, "the regression is about URLs over 800 bytes");
+        assert!(
+            target.len() > 800,
+            "the regression is about URLs over 800 bytes"
+        );
     }
 
     #[test]
     fn a_refusal_is_the_callback_and_carries_its_reason() {
-        let parsed =
-            parse_request_target("/callback?error=access_denied&error_description=User%20denied&state=abc");
+        let parsed = parse_request_target(
+            "/callback?error=access_denied&error_description=User%20denied&state=abc",
+        );
         assert!(parsed.route_matches("/callback"));
         assert_eq!(parsed.error.as_deref(), Some("access_denied"));
         assert_eq!(parsed.error_description.as_deref(), Some("User denied"));
@@ -2575,24 +2853,37 @@ mod callback_tests {
         assert_eq!(google_redirect, "http://localhost:51234/callback");
         let request = crate::auth::build_auth_request("google", &google_redirect, None).unwrap();
         assert!(
-            request.url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A51234%2Fcallback"),
+            request
+                .url
+                .contains("redirect_uri=http%3A%2F%2Flocalhost%3A51234%2Fcallback"),
             "unexpected redirect in {}",
             request.url
         );
-        assert!(!request.url.contains("127.0.0.1"), "127.0.0.1 is not a registered loopback host");
-        assert!(parse_request_target("/callback?code=x&state=y").route_matches(redirect_path("google")));
+        assert!(
+            !request.url.contains("127.0.0.1"),
+            "127.0.0.1 is not a registered loopback host"
+        );
+        assert!(
+            parse_request_target("/callback?code=x&state=y").route_matches(redirect_path("google"))
+        );
 
         // Microsoft's registration is the bare origin: appending `/callback`
         // is what Entra answers with `invalid_request`.
         let microsoft_redirect = redirect_url("microsoft", 51234);
         assert_eq!(microsoft_redirect, "http://localhost:51234");
-        let request = crate::auth::build_auth_request("microsoft", &microsoft_redirect, None).unwrap();
+        let request =
+            crate::auth::build_auth_request("microsoft", &microsoft_redirect, None).unwrap();
         assert!(
-            request.url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A51234&"),
+            request
+                .url
+                .contains("redirect_uri=http%3A%2F%2Flocalhost%3A51234&"),
             "unexpected redirect in {}",
             request.url
         );
-        assert!(!request.url.contains("callback"), "Microsoft must not be sent a /callback path");
+        assert!(
+            !request.url.contains("callback"),
+            "Microsoft must not be sent a /callback path"
+        );
         assert!(parse_request_target("/?code=x&state=y").route_matches(redirect_path("microsoft")));
     }
 
@@ -2602,15 +2893,25 @@ mod callback_tests {
     #[tokio::test]
     async fn the_callback_listens_on_ipv4_and_ipv6() {
         let (loopback, port) = Loopback::bind().await.expect("bind");
-        assert_eq!(loopback.v4.as_ref().map(|l| l.local_addr().unwrap().port()), Some(port));
+        assert_eq!(
+            loopback.v4.as_ref().map(|l| l.local_addr().unwrap().port()),
+            Some(port)
+        );
         if let Some(v6) = &loopback.v6 {
-            assert_eq!(v6.local_addr().unwrap().port(), port, "both families must share the port");
+            assert_eq!(
+                v6.local_addr().unwrap().port(),
+                port,
+                "both families must share the port"
+            );
             assert!(v6.local_addr().unwrap().is_ipv6());
         }
 
         let mut families = vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))];
         if loopback.v6.is_some() {
-            families.push(std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)));
+            families.push(std::net::SocketAddr::from((
+                std::net::Ipv6Addr::LOCALHOST,
+                port,
+            )));
         }
         let expected = families.len();
         let client = tokio::spawn(async move {
@@ -2625,7 +2926,10 @@ mod callback_tests {
                 .await
                 .expect("every bound family must answer");
             let (stream, addr) = accepted.expect("accept");
-            assert!(addr.ip().is_loopback(), "only loopback addresses may connect: {addr}");
+            assert!(
+                addr.ip().is_loopback(),
+                "only loopback addresses may connect: {addr}"
+            );
             drop(stream);
         }
         client.await.expect("client");
@@ -2648,14 +2952,19 @@ mod callback_tests {
     async fn a_favicon_request_does_not_consume_the_callback() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let server = tokio::spawn(async move {
             let mut outcomes = Vec::new();
             for _ in 0..2 {
                 let (stream, _) = listener.accept().await.expect("accept");
-                let expected =
-                    ExpectedCallback { path: "/callback", code_prefix: "4/", state: "StateAbC123" };
+                let expected = ExpectedCallback {
+                    path: "/callback",
+                    code_prefix: "4/",
+                    state: "StateAbC123",
+                };
                 outcomes.push(
                     handle_callback_connection(stream, &expected, None, |code| async move {
                         Ok(format!("signed-in:{code}"))
@@ -2679,13 +2988,23 @@ mod callback_tests {
             seen.push(String::from_utf8_lossy(&buf[..n]).to_string());
         }
 
-        assert!(seen[0].starts_with("HTTP/1.1 204"), "favicon must not be a page: {}", &seen[0][..40]);
+        assert!(
+            seen[0].starts_with("HTTP/1.1 204"),
+            "favicon must not be a page: {}",
+            &seen[0][..40]
+        );
         assert!(seen[1].starts_with("HTTP/1.1 200"));
-        assert!(seen[1].contains("授权成功"), "the browser must be given a document to navigate to");
+        assert!(
+            seen[1].contains("授权成功"),
+            "the browser must be given a document to navigate to"
+        );
         assert!(seen[1].contains("Connection: close"));
 
         let outcomes = server.await.expect("server");
-        assert!(matches!(outcomes[0], Outcome::KeepWaiting), "favicon kept the handshake open");
+        assert!(
+            matches!(outcomes[0], Outcome::KeepWaiting),
+            "favicon kept the handshake open"
+        );
         match &outcomes[1] {
             // The stub above echoes `signed-in:{code}`, so the prefix proves the
             // exchange received the decoded code rather than the raw `4%2F0Ab`.
@@ -2729,13 +3048,19 @@ mod callback_tests {
     /// leaves Chrome sitting on the consent page.
     #[tokio::test]
     async fn a_long_google_callback_split_across_reads_is_read_whole() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
-            let expected =
-                ExpectedCallback { path: "/callback", code_prefix: "4/", state: "St4tE4f2" };
-            handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }).await
+            let expected = ExpectedCallback {
+                path: "/callback",
+                code_prefix: "4/",
+                state: "St4tE4f2",
+            };
+            handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) })
+                .await
         });
 
         let code = format!("4/0AVG7{}", "zQ9".repeat(300));
@@ -2745,7 +3070,11 @@ mod callback_tests {
              &authuser=0&prompt=consent HTTP/1.1\r\n\
              Host: localhost\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\n\r\n"
         );
-        assert!(request.len() > 800, "this test is about URLs over 800 bytes: {}", request.len());
+        assert!(
+            request.len() > 800,
+            "this test is about URLs over 800 bytes: {}",
+            request.len()
+        );
 
         let response = send_in_pieces(addr, &request, 6).await;
         assert!(
@@ -2769,13 +3098,19 @@ mod callback_tests {
     /// the slash *inside* Google's `4/…` code, so Microsoft never trips it).
     #[tokio::test]
     async fn a_proxy_mangled_absolute_form_callback_is_recovered() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
-            let expected =
-                ExpectedCallback { path: "/callback", code_prefix: "4/", state: "St4tE4f2" };
-            handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }).await
+            let expected = ExpectedCallback {
+                path: "/callback",
+                code_prefix: "4/",
+                state: "St4tE4f2",
+            };
+            handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) })
+                .await
         });
 
         let body = format!("0AUn6Hd8{}", "Jnl93tGu".repeat(9));
@@ -2820,7 +3155,10 @@ mod callback_tests {
         let got = recover_mangled_callback(target, prefix).expect("the observed shape recovers");
         assert_eq!(got.code.as_deref(), Some("4/0AUn6abcdefghij123456"));
         assert!(got.recovered);
-        assert!(got.state.is_none(), "the mangler cut the state off with the head");
+        assert!(
+            got.state.is_none(),
+            "the mangler cut the state off with the head"
+        );
 
         // A milder mangle that kept `code=` keeps the parsed value.
         let kept = "/straypath&code=4/RealCode12345678&state=kept";
@@ -2834,21 +3172,33 @@ mod callback_tests {
         // intact — v0.2.17 rejected exactly this shape because the body slice
         // started at `http:` instead of after the host.
         let absolute = "http://localhost:51404/0AUn6abcdefghij123456&authuser=0&prompt=consent";
-        let got = recover_mangled_callback(absolute, prefix).expect("the absolute-form mangle recovers");
+        let got =
+            recover_mangled_callback(absolute, prefix).expect("the absolute-form mangle recovers");
         assert_eq!(got.code.as_deref(), Some("4/0AUn6abcdefghij123456"));
         assert!(got.recovered && got.state.is_none());
 
         // Intact absolute-form callbacks stay with the strict parse.
-        assert!(recover_mangled_callback("http://localhost:57279/callback?state=s&code=4/0AUn6", prefix).is_none());
+        assert!(recover_mangled_callback(
+            "http://localhost:57279/callback?state=s&code=4/0AUn6",
+            prefix
+        )
+        .is_none());
     }
     #[tokio::test]
     async fn a_long_microsoft_callback_is_read_whole_on_the_bare_origin() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
-            let expected = ExpectedCallback { path: "/", code_prefix: "", state: "MsState42" };
-            handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }).await
+            let expected = ExpectedCallback {
+                path: "/",
+                code_prefix: "",
+                state: "MsState42",
+            };
+            handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) })
+                .await
         });
 
         let code = format!("M.C516_BAY.{}", "9f8e7d6c".repeat(110));
@@ -2856,7 +3206,11 @@ mod callback_tests {
             "GET /?code={code}&state=MsState42&session_state=6f3a1c00-1111-2222-3333-444455556666 HTTP/1.1\r\n\
              Host: localhost\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\n\r\n"
         );
-        assert!(request.len() > 800, "a real Microsoft redirect is over 800 bytes: {}", request.len());
+        assert!(
+            request.len() > 800,
+            "a real Microsoft redirect is over 800 bytes: {}",
+            request.len()
+        );
 
         let response = send_in_pieces(addr, &request, 5).await;
         assert!(
@@ -2877,30 +3231,48 @@ mod callback_tests {
     async fn an_empty_request_on_the_route_gets_a_page_not_a_204() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
-            let expected = ExpectedCallback { path: "/", code_prefix: "", state: "fresh" };
-            handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }).await
+            let expected = ExpectedCallback {
+                path: "/",
+                code_prefix: "",
+                state: "fresh",
+            };
+            handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) })
+                .await
         });
 
         let mut sock = tokio::net::TcpStream::connect(addr).await.expect("connect");
-        sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.expect("write");
+        sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("write");
         let mut buf = vec![0u8; 4096];
         let n = sock.read(&mut buf).await.expect("read");
         let response = String::from_utf8_lossy(&buf[..n]).to_string();
 
-        assert!(response.starts_with("HTTP/1.1 200"), "expected a page, got {:?}", &response[..40]);
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "expected a page, got {:?}",
+            &response[..40]
+        );
         assert!(response.contains("text/html"));
-        assert!(matches!(server.await.expect("server"), Outcome::KeepWaiting), "the real redirect may still arrive");
+        assert!(
+            matches!(server.await.expect("server"), Outcome::KeepWaiting),
+            "the real redirect may still arrive"
+        );
     }
 
     /// A preconnect that never sends a byte must not park the listener for the
     /// whole sign-in budget: the redirect is already queued behind it.
     #[tokio::test]
     async fn a_silent_preconnect_returns_promptly() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let client = tokio::spawn(async move {
             let sock = tokio::net::TcpStream::connect(addr).await.expect("connect");
@@ -2909,8 +3281,11 @@ mod callback_tests {
         });
 
         let (stream, _) = listener.accept().await.expect("accept");
-        let expected =
-                ExpectedCallback { path: "/callback", code_prefix: "4/", state: "fresh" };
+        let expected = ExpectedCallback {
+            path: "/callback",
+            code_prefix: "4/",
+            state: "fresh",
+        };
         let outcome = tokio::time::timeout(
             Duration::from_secs(2),
             handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }),
@@ -2927,20 +3302,29 @@ mod callback_tests {
     async fn a_stale_state_is_answered_but_keeps_the_listener_open() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let server = tokio::spawn(async move {
-            let mut seen = Vec::new();
-            for _ in 0..2 {
-                let (stream, _) = listener.accept().await.expect("accept");
-                let expected =
-                ExpectedCallback { path: "/callback", code_prefix: "4/", state: "fresh" };
-                seen.push(
-                    handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }).await,
-                );
-            }
-            seen
-        });
+        let server =
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                for _ in 0..2 {
+                    let (stream, _) = listener.accept().await.expect("accept");
+                    let expected = ExpectedCallback {
+                        path: "/callback",
+                        code_prefix: "4/",
+                        state: "fresh",
+                    };
+                    seen.push(
+                        handle_callback_connection(stream, &expected, None, |code| async move {
+                            Ok(code)
+                        })
+                        .await,
+                    );
+                }
+                seen
+            });
 
         let mut stale = String::new();
         for request in [
@@ -3044,7 +3428,11 @@ mod wire_args {
                     if value.is_null() {
                         continue;
                     }
-                    let here = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+                    let here = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
                     match k.get(key) {
                         None => out.push(here),
                         Some(kept_value) => ignored_keys(value, kept_value, &here, out),
@@ -3062,14 +3450,18 @@ mod wire_args {
 
     /// Deserialise into the real request struct and reject ignored fields.
     fn strict<T: DeserializeOwned + Serialize>(value: Value, command: &str) -> Result<(), String> {
-        let parsed: T = serde_json::from_value(value.clone()).map_err(|e| format!("{command}: {e}"))?;
+        let parsed: T =
+            serde_json::from_value(value.clone()).map_err(|e| format!("{command}: {e}"))?;
         let round: Value = serde_json::to_value(parsed).map_err(|e| format!("{command}: {e}"))?;
         let mut ignored = Vec::new();
         ignored_keys(&value, &round, "", &mut ignored);
         if ignored.is_empty() {
             Ok(())
         } else {
-            Err(format!("{command}: field(s) the backend silently ignores: {}", ignored.join(", ")))
+            Err(format!(
+                "{command}: field(s) the backend silently ignores: {}",
+                ignored.join(", ")
+            ))
         }
     }
 
@@ -3098,7 +3490,10 @@ mod wire_args {
                 .cloned()
                 .ok_or_else(|| format!("{command}: arguments have no `{key}` key"))
         };
-        fn parse<T: DeserializeOwned + Serialize>(value: Value, command: &str) -> Result<(), String> {
+        fn parse<T: DeserializeOwned + Serialize>(
+            value: Value,
+            command: &str,
+        ) -> Result<(), String> {
             strict::<T>(value, command)
         }
 
@@ -3153,9 +3548,12 @@ mod wire_args {
             // check does not flag the legitimate `body` as ignored.
             "patch_account" => {
                 parse::<WithIdBody>(args.clone(), command)?;
-                let body: PatchBody =
-                    serde_json::from_value(wrapped("body")?).map_err(|e| format!("{command}: {e}"))?;
-                assert_eq!(body.display_name, "Work", "{command}: displayName was not delivered");
+                let body: PatchBody = serde_json::from_value(wrapped("body")?)
+                    .map_err(|e| format!("{command}: {e}"))?;
+                assert_eq!(
+                    body.display_name, "Work",
+                    "{command}: displayName was not delivered"
+                );
                 Ok(())
             }
             "put_settings" => parse::<crate::settings::Settings>(wrapped("body")?, command),
@@ -3176,7 +3574,11 @@ mod wire_args {
     #[test]
     fn frontend_payloads_deserialise_into_the_request_structs() {
         let wire = wire();
-        assert!(wire.len() >= 30, "suspiciously few sample calls: {}", wire.len());
+        assert!(
+            wire.len() >= 30,
+            "suspiciously few sample calls: {}",
+            wire.len()
+        );
 
         let mut failures = Vec::new();
         for call in &wire {
