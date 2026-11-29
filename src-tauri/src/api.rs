@@ -878,8 +878,12 @@ where
 
     // "GET /callback?code=… HTTP/1.1"
     let mut parts = request_line.split_whitespace();
-    let _method = parts.next().unwrap_or_default();
+    let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
+    if method.eq_ignore_ascii_case("OPTIONS") {
+        respond(&mut stream, 204, "").await;
+        return Outcome::KeepWaiting;
+    }
     if target.is_empty() {
         let body = page(
             400,
@@ -1025,10 +1029,12 @@ async fn respond(stream: &mut tokio::net::TcpStream, status: u16, body: &str) {
         _ => "OK",
     };
     let response = if body.is_empty() {
-        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        format!(
+            "HTTP/1.1 {status} {reason}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
     } else {
         format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
     };
