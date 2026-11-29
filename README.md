@@ -180,9 +180,15 @@ OAuth 走 PKCE + **一次性本地回环端口**：点击登录时应用才临�
 >
 > 为什么两家的路径不一样：Microsoft（Entra ID）是**整串比对** `redirect_uri`，给它的值多加一段 `/callback` 会在授权页出现之前就被拒掉——`invalid_request: The provided value for the input parameter 'redirect_uri' is not valid`；Google 的桌面客户端登记的正好是 `/callback`。换自定义 Client ID 时也要按同样的路径登记（见下表）。
 
-监听器会**同时绑定 IPv4 `127.0.0.1` 与 IPv6 `[::1]` 的同一个端口**：`localhost` 由浏览器解析，Windows 上常常先解析成 `::1`，只监听 v4 时跳转就会 `ERR_CONNECTION_REFUSED`。
+浏览器也不会只发一个请求过来——它还会顺手要 `/favicon.ico`，有时还有一个不发数据的分片预连接。回调监听器因此**循环收连接**，并把「走哪条路」和「带了什么」分开判断：
 
-浏览器也不会只发一个请求过来——它还会顺手要 `/favicon.ico`，有时还有一个不发数据的分片预连接。回调监听器因此**循环收连接**：凡是不带 `code`/`error` 的请求一律回 `204` 并继续等，只有落在该提供方登记的那条路径（Google `/callback`、Microsoft `/`）、state 也对得上的那一个才算登录完成；旧实现只 accept 一次，第一个杂请求就把握手吃掉了，于是页面显示「授权未完成，请重试」或者「state 不匹配」。登录成功后应用窗口会自动从最小化恢复并切到前台。
+- **不在该提供方登记路径上的请求**（`/favicon.ico`、另一个提供方的路径、浏览器自己的探测）回 `204 No Content`，然后继续等。
+- **落在登记路径上、但没有 `code`/`error` 的请求**（手输的地址、探测）回一页 HTML 说明「正在等待授权」，同样继续等。
+- **落在登记路径上、`state` 也对得上的回调**：先立刻回一页 `200 OK` 的「授权成功，请返回 MailMuse」，`flush` 后关闭连接、结束监听，再去换令牌并把主窗口从最小化恢复、切到前台。浏览器必须先拿到这份文档才会离开授权页——给回调请求回 `204` 会让 Chrome 原地不动，看起来就是「点了登录一直不跳转」。
+
+请求行是按 `\n` **完整读取**的（`BufReader` 循环 + 每次 500ms 读超时，上限 16 KiB），不会用一个固定小缓冲区截断。这不是洁癖：Google 的回调 URL 里 `state` 在 `code` 之前，整串约 1 KB；Microsoft 的 `code` 本身就超过 700 字符，整条 URL 超过 800 字节。只 `read()` 一次拿到的很可能是半行，于是「有 code 的回调」被当成「没有 code 的杂请求」——这正是之前两个症状的共同原因。查询参数用 `url::form_urlencoded` 逐个解析，不依赖参数顺序（Google 是 `state` → `iss` → `code`，Microsoft 是 `code` → `state`）。
+
+监听器还会**同时绑定 IPv4 `127.0.0.1` 与 IPv6 `[::1]` 的同一个端口**，由同一个循环接收两边的连接：`localhost` 由浏览器解析，Windows 上常常先解析成 `::1`，只监听 v4 时跳转就会 `ERR_CONNECTION_REFUSED`。
 
 **想用自己的应用名义授权**（例如企业内部要求）：在 **设置 → 账号与协议 → OAuth 一键登录** 里填 Client ID 即可覆盖内置通道，留空就回到内置。自定义通道走纯 PKCE；只有你自己填了 Client Secret 才会随令牌请求发送，内置通道的 secret 不会串到自定义 ID 上。
 

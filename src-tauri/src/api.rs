@@ -231,19 +231,49 @@ struct Loopback {
 }
 
 impl Loopback {
-    /// Bind `127.0.0.1:0` first, then reuse that port on `[::1]`.
+    /// Bind `127.0.0.1:0` first, then claim the *same* port on `[::1]`.
     ///
-    /// The port comes from the kernel, so the second bind has to match it. A
-    /// unavailable IPv6 stack (disabled, or the port taken on v6) is not fatal:
-    /// the v4 listener alone still serves the redirect.
+    /// The port comes from the kernel, so the second bind has to match it — but
+    /// the kernel can hand out a port that IPv6 already holds, which used to
+    /// leave the sign-in with an IPv4-only listener and
+    /// `ERR_CONNECTION_REFUSED` for every browser that preferred `::1`. Such a
+    /// port is discarded and another one is tried, so "both families, one port"
+    /// is the normal outcome instead of a lucky one. Only a machine with no
+    /// IPv6 loopback at all falls back to a single listener.
     async fn bind() -> std::io::Result<(Self, u16)> {
-        let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let port = v4.local_addr()?.port();
-        let v6 = tokio::net::TcpListener::bind(("::1", port)).await.ok();
-        Ok((Self { v4: Some(v4), v6 }, port))
+        /// Enough to dodge a port that is taken on v6; far short of a stall.
+        const ATTEMPTS: usize = 8;
+
+        let mut last_v4 = None;
+        for _ in 0..ATTEMPTS {
+            let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let port = v4.local_addr()?.port();
+            match tokio::net::TcpListener::bind(("::1", port)).await {
+                Ok(v6) => return Ok((Self { v4: Some(v4), v6: Some(v6) }, port)),
+                // The kernel picked a port that is already in use on v6: pick
+                // another instead of silently serving one family only.
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                    last_v4 = Some((v4, port));
+                }
+                // No IPv6 loopback on this machine: IPv4 is all there is.
+                Err(_) => return Ok((Self { v4: Some(v4), v6: None }, port)),
+            }
+        }
+        match last_v4 {
+            Some((v4, port)) => Ok((Self { v4: Some(v4), v6: None }, port)),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "no loopback listener could be bound",
+            )),
+        }
     }
 
     /// Accept from whichever family the browser picked.
+    ///
+    /// One loop over both sockets is the whole point: the redirect may arrive
+    /// on `::1` while the favicon probe arrives on `127.0.0.1` (or the other
+    /// way round), and both have to be served by the same handshake. `accept`
+    /// is cancel-safe, so dropping the losing future each round loses nothing.
     async fn accept(&self) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
         loop {
             let accepted = match (&self.v4, &self.v6) {
@@ -281,13 +311,14 @@ impl Loopback {
 
 /// Serve the loopback callback until the real redirect arrives.
 ///
-/// The browser does not send exactly one request to a loopback URL: it fires
-/// `/favicon.ico` — and sometimes an empty preconnect — alongside the redirect.
-/// The old code accepted a single connection and treated whatever arrived first
-/// as the callback, so a favicon request (which carries neither `code` nor
-/// `state`) consumed the handshake. That is the whole cause of the two symptoms
-/// reported: an error page reading "授权未完成，请重试", and "state 不匹配".
-/// Stray requests now get `204 No Content` and the loop keeps waiting.
+/// A browser does not send exactly one request to a loopback URL: alongside the
+/// redirect it fires `/favicon.ico`, sometimes an empty preconnect, and — for
+/// Microsoft, whose registration is the bare origin — requests on `/` itself.
+/// The loop therefore distinguishes *route* from *payload*: a request on the
+/// other path is answered `204` and ignored, while anything that lands on the
+/// registered path is always answered with a readable HTML document, because a
+/// `204` on the redirect makes Chrome sit on the consent page forever (a 204
+/// means "keep the current document", not "go here").
 async fn run_oauth_callback(
     app: tauri::AppHandle,
     state: Arc<AppState>,
@@ -378,13 +409,19 @@ struct Callback {
 }
 
 impl Callback {
-    /// The requests worth acting on: on the *registered* redirect path and
-    /// carrying either a code or an error. Everything else — `/favicon.ico`, a
-    /// bare preconnect, the browser's own probes, the other provider's path —
-    /// is noise and must not end the handshake.
-    fn on_route(&self, expected_path: &str) -> bool {
+    /// Whether this request landed on the *registered* redirect path.
+    ///
+    /// This is the route test only — deliberately not "and carries a code".
+    /// Mixing the two is what produced the stuck tab: a request on the right
+    /// path whose payload had not been read in full used to be classed as noise
+    /// and got a `204`, which the browser treats as "keep the current page".
+    fn route_matches(&self, expected_path: &str) -> bool {
         normalize_path(&self.path) == normalize_path(expected_path)
-            && (self.code.is_some() || self.error.is_some())
+    }
+
+    /// Whether there is anything here to act on.
+    fn carries_result(&self) -> bool {
+        self.code.is_some() || self.error.is_some()
     }
 }
 
@@ -400,33 +437,127 @@ fn normalize_path(path: &str) -> String {
     bounded.to_ascii_lowercase()
 }
 
-/// Parse the request target exactly the way the provider encoded it. Kept pure
-/// so the favicon/route/decoding rules can be tested without a socket.
-fn parse_callback_target(target: &str) -> Option<Callback> {
-    let absolute = target.starts_with("http://") || target.starts_with("https://");
-    let candidate = if absolute { target.to_string() } else { format!("http://localhost{target}") };
-    let url = url::Url::parse(&candidate).ok()?;
+/// The longest request line the listener will buffer.
+///
+/// Microsoft's authorization `code` alone runs past 700 characters, so the whole
+/// redirect URL is comfortably over 800 bytes — larger than a small fixed buffer
+/// and larger than one TCP segment on a slow link. 16 KiB clears anything a real
+/// provider emits while still bounding what one connection can make us allocate.
+const MAX_REQUEST_LINE: usize = 16 * 1024;
 
-    let mut out = Callback { path: url.path().to_string(), ..Default::default() };
-    for (key, value) in url.query_pairs() {
+/// How long to wait for each read while collecting the request line.
+///
+/// A browser opens speculative preconnects to a loopback URL and may never send
+/// a byte on them; waiting the full sign-in budget on one of those would leave
+/// the real redirect, already queued in the accept backlog, unserved. 500 ms is
+/// below every browser's own connect timeout and far above the time a redirect
+/// needs on loopback.
+const REQUEST_LINE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Read the HTTP request line — all of it.
+///
+/// A single `read()` into a fixed buffer is not a request line reader: TCP is a
+/// byte stream, so one read can return half a line, and a 1 KiB array silently
+/// truncates a long `code`/`scope`. Either failure leaves a request that *is*
+/// the callback looking like a request with no `code`, which the old code then
+/// answered with `204` — and a 204 keeps Chrome on the consent page. This loops
+/// over the buffered reader until the terminating `\n`, with a per-read timeout
+/// so a preconnect cannot park the listener.
+async fn read_request_line(stream: &mut tokio::net::TcpStream) -> Option<String> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let mut reader = BufReader::new(&mut *stream);
+    let mut line: Vec<u8> = Vec::with_capacity(512);
+    loop {
+        // `take` bounds what one round can append, so a peer that never sends
+        // `\n` cannot grow the buffer without limit.
+        let room = MAX_REQUEST_LINE.saturating_sub(line.len()) as u64;
+        let read = tokio::time::timeout(
+            REQUEST_LINE_TIMEOUT,
+            (&mut reader).take(room).read_until(b'\n', &mut line),
+        )
+        .await;
+        match read {
+            // EOF (or the limit) before a newline: this is not a request line.
+            Ok(Ok(0)) => return None,
+            Ok(Ok(_)) => {
+                if line.last() == Some(&b'\n') {
+                    break;
+                }
+                if line.len() >= MAX_REQUEST_LINE {
+                    return None;
+                }
+                // A partial line: keep reading, the rest is on its way.
+            }
+            // Timed out mid-line (or a read error): nothing usable arrived.
+            _ => return None,
+        }
+    }
+
+    // `\r\n` is the norm; a bare `\n` still ends the line.
+    while matches!(line.last(), Some(&b'\r') | Some(&b'\n')) {
+        line.pop();
+    }
+    Some(String::from_utf8_lossy(&line).trim().to_string())
+}
+
+/// Parse a request target the way RFC 9112 §3.2 splits it: path, then query.
+///
+/// `split_once('?')` first, so an `&`-heavy or `=`-heavy `code` cannot be
+/// mistaken for structure, and every parameter is then read through a real
+/// form-urlencoded decoder — `%2B`, `+`, and repeated keys included. Parameter
+/// *order* is never assumed: Google returns `state` → `iss` → `code`, Microsoft
+/// `code` → `state`, and a client that depended on either would be broken by the
+/// next provider revision.
+///
+/// Kept pure so the route/decoding rules are testable without a socket.
+fn parse_request_target(target: &str) -> Callback {
+    // A fragment never reaches a server, but do not let one leak into the query.
+    let head = target.split('#').next().unwrap_or("");
+    // Absolute-form (`GET http://localhost:1234/callback?… HTTP/1.1`) is legal
+    // for a proxy front end; reduce it to origin-form before splitting.
+    let origin_form = match head.split_once("://") {
+        Some((_, rest)) => match rest.find('/') {
+            Some(idx) => &rest[idx..],
+            None => "/",
+        },
+        None => head,
+    };
+    let (raw_path, query) = match origin_form.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (origin_form, ""),
+    };
+
+    let mut out = Callback { path: percent_decode_path(raw_path), ..Default::default() };
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
         match key.as_ref() {
-            "code" => out.code = Some(value.to_string()),
-            "state" => out.state = Some(value.to_string()),
-            "error" => out.error = Some(value.to_string()),
-            "error_description" => out.error_description = Some(value.to_string()),
+            "code" => out.code = Some(value.into_owned()),
+            "state" => out.state = Some(value.into_owned()),
+            "error" => out.error = Some(value.into_owned()),
+            "error_description" => out.error_description = Some(value.into_owned()),
             _ => {}
         }
     }
-    Some(out)
+    out
+}
+
+/// Percent-decode a path segment without treating `+` as a space (that rule is
+/// query-only), and normalise an empty target to `/`.
+fn percent_decode_path(path: &str) -> String {
+    let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
+    if decoded.is_empty() {
+        "/".to_string()
+    } else {
+        decoded.into_owned()
+    }
 }
 
 /// Serve one connection on the loopback port.
 ///
-/// `finish` performs the code exchange, so the browser gets a page that names
-/// the real reason a sign-in failed instead of a generic "授权未完成". It is a
-/// parameter rather than a direct call so the socket-level behaviour (what ends
-/// the handshake, what does not) can be tested without `AppState`; `wake` is
-/// `None` in those tests for the same reason.
+/// `finish` performs the code exchange. It is a parameter rather than a direct
+/// call so the socket-level behaviour (what ends the handshake, what does not)
+/// can be tested without `AppState`; `wake` is `None` in those tests for the same
+/// reason.
 async fn handle_callback_connection<F, Fut>(
     mut stream: tokio::net::TcpStream,
     expected: &ExpectedCallback<'_>,
@@ -437,42 +568,47 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
-    use tokio::io::AsyncReadExt;
-
-    // A preconnect can connect and never send a byte; do not let it park the loop.
-    let mut buf = [0u8; 8192];
-    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await;
-    let n = match read {
-        Ok(Ok(n)) if n > 0 => n,
-        _ => return Outcome::KeepWaiting,
+    let Some(request_line) = read_request_line(&mut stream).await else {
+        return Outcome::KeepWaiting; // preconnect, or a socket that died early
     };
-    let head = String::from_utf8_lossy(&buf[..n]).to_string();
-    let target = head
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or_default()
-        .to_string();
 
-    // A real URL parser, not `split('&')`: this is where `%2B`, `+`, repeated
-    // keys and an unexpected fragment either decode correctly or silently
-    // produce a state that can never match.
-    let Some(callback) = parse_callback_target(&target) else {
+    // "GET /callback?code=… HTTP/1.1"
+    let mut parts = request_line.split_whitespace();
+    let _method = parts.next().unwrap_or_default();
+    let target = parts.next().unwrap_or_default();
+    if target.is_empty() {
         let body = page(
             400,
             "无法解析的回调",
-            "浏览器发来的地址不是合法的回调 URL，请回到 MailMuse 重新点一次登录。",
+            "浏览器发来的请求行不是合法的 HTTP 报文，请回到 MailMuse 重新点一次登录。",
         );
         respond(&mut stream, 400, &body).await;
         return Outcome::KeepWaiting;
-    };
+    }
 
-    // `/favicon.ico`, a speculative preconnect, the other provider's path: any
-    // request the browser makes on its own. Acknowledge it and keep waiting.
-    if !callback.on_route(expected.path) {
+    let callback = parse_request_target(target);
+
+    // `/favicon.ico`, the other provider's path, `GET / HTTP/1.1` on Google's
+    // listener: a request the browser makes on its own. Acknowledge it (nothing
+    // to render) and keep the handshake open. This is the *only* branch allowed
+    // to answer 204.
+    if !callback.route_matches(expected.path) {
         respond(&mut stream, 204, "").await;
+        return Outcome::KeepWaiting;
+    }
+
+    // On the registered path but with nothing to act on — a typed URL, a probe.
+    // It still gets a document: a 204 here would leave the tab blank or stuck,
+    // and ending the handshake would kill the sign-in before the real redirect
+    // (which is already in flight) arrives.
+    if !callback.carries_result() {
+        let body = page(
+            200,
+            "正在等待授权",
+            "MailMuse 正在等待浏览器的授权结果。\n\
+             如果这页是你手动打开的，请回到应用重新点一次登录。",
+        );
+        respond(&mut stream, 200, &body).await;
         return Outcome::KeepWaiting;
     }
 
@@ -506,35 +642,33 @@ where
         return Outcome::Done(Err(detail));
     }
 
+    // The route matched, the state is ours and there is a code: this is the
+    // redirect. Answer the browser *first* — the document is what makes it leave
+    // the consent page — then exchange. The page cannot report the exchange
+    // result any more, so it promises exactly what it knows: the browser part is
+    // done and the app owns the rest (a failed exchange still surfaces there as
+    // an `oauth:complete` error).
     let Some(code) = code else {
-        // `error` was set but empty: fall through with a readable message.
         let message = "授权服务器既没有返回 code，也没有说明原因。请重新登录。".to_string();
         respond(&mut stream, 400, &page(400, "连接失败", &message)).await;
         return Outcome::Done(Err(message));
     };
 
-    // Exchange *before* answering, so the page can state the real reason.
-    match finish(code).await {
-        Ok(email) => {
-            let body = page(200, "授权成功", &format!("{email} 已连接，可以关闭此页面回到 MailMuse。"));
-            respond(&mut stream, 200, &body).await;
-            // The browser is in front at this exact moment: pull the app back
-            // so the user lands on the new account instead of an orphan tab.
-            if let Some(app) = wake {
-                focus_main_window(app);
-            }
-            Outcome::Done(Ok(email))
-        }
-        Err(err) => {
-            let body = page(
-                400,
-                "连接失败",
-                &format!("{err}\n\n可以回到 MailMuse 重试，或改用 IMAP / POP3 授权码登录。"),
-            );
-            respond(&mut stream, 400, &body).await;
-            Outcome::Done(Err(err))
-        }
+    let body = page(
+        200,
+        "授权成功",
+        "授权成功，请返回 MailMuse。\n正在连接邮箱，结果会显示在应用窗口里。",
+    );
+    respond(&mut stream, 200, &body).await; // writes, flushes, then closes
+
+    // The browser is in front at this exact moment: pull the app back so the
+    // user lands on the new account instead of an orphan tab. Both outcomes
+    // surface in the app, so both deserve the window.
+    if let Some(app) = wake {
+        focus_main_window(app);
     }
+
+    Outcome::Done(finish(code).await)
 }
 
 /// The page the browser shows. `status` only picks the accent colour and the
@@ -566,6 +700,12 @@ fn escape_html(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Write one complete response and close the connection.
+///
+/// `flush` before `shutdown` matters: the success page is the only thing that
+/// makes the browser leave the consent page, so the bytes must be on the wire
+/// before the socket goes away — and `Connection: close` tells the browser not
+/// to wait for a keep-alive request it will never send.
 async fn respond(stream: &mut tokio::net::TcpStream, status: u16, body: &str) {
     use tokio::io::AsyncWriteExt;
     let reason = match status {
@@ -583,6 +723,9 @@ async fn respond(stream: &mut tokio::net::TcpStream, status: u16, body: &str) {
         )
     };
     let _ = stream.write_all(response.as_bytes()).await;
+    // Best-effort: the response is already complete, so a failing peer must not
+    // change the outcome of the handshake.
+    let _ = stream.flush().await;
     let _ = stream.shutdown().await;
 }
 
@@ -1686,57 +1829,90 @@ pub async fn stats(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Value> {
 mod callback_tests {
     use super::*;
 
-    /// The regression this whole rewrite is about: the browser asks for
-    /// `/favicon.ico` (and sometimes only a bare `/callback`) on its own, and the
-    /// old single-accept listener treated the first of those as the callback.
+    /// Route and payload are separate questions. What must never happen is a
+    /// request on the *registered* path being classed as noise and answered
+    /// `204` — Chrome keeps the consent page on a 204, which is exactly the
+    /// "login never redirects" report.
     #[test]
-    fn browser_noise_is_not_the_callback() {
-        for target in ["/favicon.ico", "/callback", "/", "/callback?state=abc", "/?state=abc"] {
-            let parsed = parse_callback_target(target).expect("parseable target");
-            assert!(!parsed.on_route("/callback"), "{target} must not end a Google handshake");
-            assert!(!parsed.on_route("/"), "{target} must not end a Microsoft handshake");
+    fn noise_off_the_route_is_never_the_callback() {
+        for target in ["/favicon.ico", "/favicon.ico?v=2", "/robots.txt", "/other"] {
+            let parsed = parse_request_target(target);
+            assert!(!parsed.route_matches("/callback"), "{target} must not end a Google handshake");
+            assert!(!parsed.route_matches("/"), "{target} must not end a Microsoft handshake");
+        }
+
+        // On-route without a payload is still on-route: it gets a page and the
+        // loop keeps waiting, but it is not mistaken for the redirect either.
+        for target in ["/callback", "/callback?state=abc", "/", "/?state=abc"] {
+            let parsed = parse_request_target(target);
+            assert!(!parsed.carries_result(), "{target} carries nothing to exchange");
+            assert!(parsed.route_matches(if target.starts_with("/callback") { "/callback" } else { "/" }));
         }
     }
 
     /// Each provider only owns its own path: a code on the wrong route is the
     /// other provider's redirect (or a stray probe), not this sign-in.
     #[test]
-    fn only_the_registered_path_completes_the_handshake() {
+    fn only_the_registered_path_carries_the_handshake() {
         let query = "code=4%2F0Ab&state=AbC123";
 
-        let google = parse_callback_target(&format!("/callback?{query}")).unwrap();
-        assert!(google.on_route("/callback"));
-        assert!(!google.on_route("/"));
+        let google = parse_request_target(&format!("/callback?{query}"));
+        assert!(google.route_matches("/callback"));
+        assert!(!google.route_matches("/"));
 
-        let microsoft = parse_callback_target(&format!("/?{query}")).unwrap();
-        assert!(microsoft.on_route("/"));
-        assert!(!microsoft.on_route("/callback"));
+        let microsoft = parse_request_target(&format!("/?{query}"));
+        assert!(microsoft.route_matches("/"));
+        assert!(!microsoft.route_matches("/callback"));
 
         // Microsoft's registration has no trailing slash, but a browser may
         // normalise one in; that must still be the callback.
-        assert!(parse_callback_target(&format!("/?{query}")).unwrap().on_route("/"));
-        assert!(parse_callback_target(&format!("/callback/?{query}")).unwrap().on_route("/callback"));
-        assert!(parse_callback_target(&format!("/CALLBACK?{query}")).unwrap().on_route("/callback"));
+        assert!(parse_request_target(&format!("/?{query}")).route_matches("/"));
+        assert!(parse_request_target(&format!("/callback/?{query}")).route_matches("/callback"));
+        assert!(parse_request_target(&format!("/CALLBACK?{query}")).route_matches("/callback"));
     }
 
+    /// The real Google redirect, parameter order and all: `state` first, `iss`
+    /// and `scope` in between, and a `code` containing `/`. The parser must not
+    /// care about order, and `path` must be split at exactly the first `?`.
     #[test]
     fn a_real_redirect_is_decoded_and_kept() {
-        let parsed = parse_callback_target("/callback?code=4%2F0Ab_c-1&state=AbC123&scope=mail").unwrap();
-        assert!(parsed.on_route("/callback"));
-        assert_eq!(parsed.code.as_deref(), Some("4/0Ab_c-1"));
+        let target = "/callback?state=AbC123&iss=https%3A%2F%2Faccounts.google.com\
+                      &code=4%2F0Ab_c-1%2Fxyz&scope=email%20profile&authuser=0&prompt=consent";
+        let parsed = parse_request_target(target);
+        assert!(parsed.route_matches("/callback"));
+        assert!(parsed.carries_result());
+        assert_eq!(parsed.code.as_deref(), Some("4/0Ab_c-1/xyz"), "the code's own slash must survive");
         assert_eq!(parsed.state.as_deref(), Some("AbC123"));
 
         // An absolute request line (proxy-style) parses too.
-        let absolute = parse_callback_target("http://localhost:9/callback?code=x&state=y").unwrap();
-        assert!(absolute.on_route("/callback"));
+        let absolute = parse_request_target("http://localhost:9/callback?code=x&state=y");
+        assert!(absolute.route_matches("/callback"));
         assert_eq!(absolute.code.as_deref(), Some("x"));
+
+        // `+` is a space in a query, but not in a path.
+        let spaced = parse_request_target("/callback?code=a%2Bb&state=c+d");
+        assert_eq!(spaced.code.as_deref(), Some("a+b"));
+        assert_eq!(spaced.state.as_deref(), Some("c d"));
+    }
+
+    /// A Microsoft redirect: `code` first, 700+ characters, `state` after it.
+    /// Nothing may be dropped or re-ordered along the way.
+    #[test]
+    fn a_long_microsoft_redirect_keeps_every_byte() {
+        let code = format!("M.C516_BAY.{}", "a1B2c3D4".repeat(110)); // 892 chars
+        let target = format!("/?code={code}&state=StAtE123&session_state=abc");
+        let parsed = parse_request_target(&target);
+        assert!(parsed.route_matches("/"));
+        assert_eq!(parsed.code.as_deref(), Some(code.as_str()), "a 700+ byte code must arrive whole");
+        assert_eq!(parsed.state.as_deref(), Some("StAtE123"));
+        assert!(target.len() > 800, "the regression is about URLs over 800 bytes");
     }
 
     #[test]
     fn a_refusal_is_the_callback_and_carries_its_reason() {
         let parsed =
-            parse_callback_target("/callback?error=access_denied&error_description=User%20denied&state=abc").unwrap();
-        assert!(parsed.on_route("/callback"));
+            parse_request_target("/callback?error=access_denied&error_description=User%20denied&state=abc");
+        assert!(parsed.route_matches("/callback"));
         assert_eq!(parsed.error.as_deref(), Some("access_denied"));
         assert_eq!(parsed.error_description.as_deref(), Some("User denied"));
         assert_eq!(parsed.state.as_deref(), Some("abc"));
@@ -1756,7 +1932,7 @@ mod callback_tests {
             request.url
         );
         assert!(!request.url.contains("127.0.0.1"), "127.0.0.1 is not a registered loopback host");
-        assert!(parse_callback_target("/callback?code=x&state=y").unwrap().on_route(redirect_path("google")));
+        assert!(parse_request_target("/callback?code=x&state=y").route_matches(redirect_path("google")));
 
         // Microsoft's registration is the bare origin: appending `/callback`
         // is what Entra answers with `invalid_request`.
@@ -1769,7 +1945,7 @@ mod callback_tests {
             request.url
         );
         assert!(!request.url.contains("callback"), "Microsoft must not be sent a /callback path");
-        assert!(parse_callback_target("/?code=x&state=y").unwrap().on_route(redirect_path("microsoft")));
+        assert!(parse_request_target("/?code=x&state=y").route_matches(redirect_path("microsoft")));
     }
 
     /// Both loopback families have to be listening on the same port, because
@@ -1856,14 +2032,160 @@ mod callback_tests {
 
         assert!(seen[0].starts_with("HTTP/1.1 204"), "favicon must not be a page: {}", &seen[0][..40]);
         assert!(seen[1].starts_with("HTTP/1.1 200"));
-        assert!(seen[1].contains("signed-in:4/0Ab"), "the code must survive decoding");
+        assert!(seen[1].contains("授权成功"), "the browser must be given a document to navigate to");
+        assert!(seen[1].contains("Connection: close"));
 
         let outcomes = server.await.expect("server");
         assert!(matches!(outcomes[0], Outcome::KeepWaiting), "favicon kept the handshake open");
         match &outcomes[1] {
-            Outcome::Done(Ok(email)) => assert_eq!(email, "signed-in:4/0Ab"),
+            Outcome::Done(Ok(code)) => assert_eq!(code, "4/0Ab", "the code must survive decoding"),
             other => panic!("expected a completed sign-in, got {other:?}"),
         }
+    }
+
+    /// Send one request in several writes, pausing in between, and return the
+    /// raw response.
+    ///
+    /// This is the shape a long redirect actually takes on the wire: the request
+    /// line straddles more than one TCP segment, so a listener that reads once
+    /// into a fixed buffer sees a truncated line — and, for Google, a
+    /// `/callback` request with no `code`, which used to be answered `204`.
+    async fn send_in_pieces(addr: std::net::SocketAddr, request: &str, pieces: usize) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut sock = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let bytes = request.as_bytes();
+        let chunk = bytes.len().div_ceil(pieces.max(1));
+        let mut start = 0;
+        while start < bytes.len() {
+            let end = (start + chunk).min(bytes.len());
+            sock.write_all(&bytes[start..end]).await.expect("write");
+            sock.flush().await.expect("flush");
+            start = end;
+            // Give the listener a chance to observe a partial line.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await.expect("read");
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    /// Google's redirect: `state` comes *first*, `code` in the middle, the whole
+    /// URL well past 800 bytes, arriving across several reads. Nothing may be
+    /// truncated, and the response must be a document — never a 204, which
+    /// leaves Chrome sitting on the consent page.
+    #[tokio::test]
+    async fn a_long_google_callback_split_across_reads_is_read_whole() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let expected = ExpectedCallback { path: "/callback", state: "St4tE4f2" };
+            handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }).await
+        });
+
+        let code = format!("4/0AVG7{}", "zQ9".repeat(300));
+        let request = format!(
+            "GET /callback?state=St4tE4f2&iss=https%3A%2F%2Faccounts.google.com\
+             &code={code}&scope=openid%20email%20profile%20https%3A%2F%2Fmail.google.com%2F\
+             &authuser=0&prompt=consent HTTP/1.1\r\n\
+             Host: localhost\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\n\r\n"
+        );
+        assert!(request.len() > 800, "this test is about URLs over 800 bytes: {}", request.len());
+
+        let response = send_in_pieces(addr, &request, 6).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "a request on the registered path must never get a 204: {:?}",
+            &response[..response.len().min(40)]
+        );
+        assert!(response.contains("授权成功"));
+
+        match server.await.expect("server") {
+            Outcome::Done(Ok(got)) => assert_eq!(got, code, "every byte of the code must survive"),
+            other => panic!("expected a completed sign-in, got {other:?}"),
+        }
+    }
+
+    /// Microsoft's redirect: an ~890-character `code` on the bare origin, `state`
+    /// after it, again split across reads.
+    #[tokio::test]
+    async fn a_long_microsoft_callback_is_read_whole_on_the_bare_origin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let expected = ExpectedCallback { path: "/", state: "MsState42" };
+            handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }).await
+        });
+
+        let code = format!("M.C516_BAY.{}", "9f8e7d6c".repeat(110));
+        let request = format!(
+            "GET /?code={code}&state=MsState42&session_state=6f3a1c00-1111-2222-3333-444455556666 HTTP/1.1\r\n\
+             Host: localhost\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\n\r\n"
+        );
+        assert!(request.len() > 800, "a real Microsoft redirect is over 800 bytes: {}", request.len());
+
+        let response = send_in_pieces(addr, &request, 5).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "the bare-origin redirect must get a document: {:?}",
+            &response[..response.len().min(40)]
+        );
+        match server.await.expect("server") {
+            Outcome::Done(Ok(got)) => assert_eq!(got, code, "a 700+ byte code must arrive whole"),
+            other => panic!("expected a completed sign-in, got {other:?}"),
+        }
+    }
+
+    /// A request on the registered path with no payload still gets a document.
+    /// For Microsoft this is easy to hit — the route is `/` — and answering 204
+    /// would leave a visible tab stuck while the handshake quietly timed out.
+    #[tokio::test]
+    async fn an_empty_request_on_the_route_gets_a_page_not_a_204() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let expected = ExpectedCallback { path: "/", state: "fresh" };
+            handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }).await
+        });
+
+        let mut sock = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.expect("write");
+        let mut buf = vec![0u8; 4096];
+        let n = sock.read(&mut buf).await.expect("read");
+        let response = String::from_utf8_lossy(&buf[..n]).to_string();
+
+        assert!(response.starts_with("HTTP/1.1 200"), "expected a page, got {:?}", &response[..40]);
+        assert!(response.contains("text/html"));
+        assert!(matches!(server.await.expect("server"), Outcome::KeepWaiting), "the real redirect may still arrive");
+    }
+
+    /// A preconnect that never sends a byte must not park the listener for the
+    /// whole sign-in budget: the redirect is already queued behind it.
+    #[tokio::test]
+    async fn a_silent_preconnect_returns_promptly() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = tokio::spawn(async move {
+            let sock = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(sock);
+        });
+
+        let (stream, _) = listener.accept().await.expect("accept");
+        let expected = ExpectedCallback { path: "/callback", state: "fresh" };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }),
+        )
+        .await
+        .expect("a silent socket must not hold the handshake");
+        assert!(matches!(outcome, Outcome::KeepWaiting));
+        client.abort();
     }
 
     /// A stale window (wrong state) is reported to the browser but must not end
