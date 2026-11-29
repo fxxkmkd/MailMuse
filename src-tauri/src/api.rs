@@ -109,9 +109,43 @@ pub struct OauthStart {
     pub login_hint: Option<String>,
 }
 
+/// The path each provider's registration pins, which is *not* the same for the
+/// two built-in clients.
+///
+/// Microsoft's Thunderbird client is registered with a bare `http://localhost`.
+/// Entra ID compares the whole URI and rejects anything that merely shares the
+/// prefix — a `/callback` suffix comes back as
+/// `invalid_request: The provided value for the input parameter 'redirect_uri'
+/// is not valid`, before the user ever sees a consent screen. Google's desktop
+/// client is registered with `/callback`, so it keeps the suffix.
+///
+/// One function decides this, because the authorize request, the token
+/// exchange and the listener's route check must agree byte for byte; three
+/// copies of the rule is exactly how the two sides drift apart.
+fn redirect_path(provider: &str) -> &'static str {
+    if provider == "microsoft" {
+        "/"
+    } else {
+        "/callback"
+    }
+}
+
+/// The loopback redirect to advertise and to exchange for `provider` on `port`.
+///
+/// `localhost`, not `127.0.0.1`: both registrations use that host, and RFC 8252
+/// §7.3 lets the port vary while the host has to match exactly. A root-path
+/// redirect carries no trailing slash on purpose — it is what Microsoft has on
+/// file, and `http://localhost:1234/` would be a different string there.
+fn redirect_url(provider: &str, port: u16) -> String {
+    match redirect_path(provider) {
+        "/" => format!("http://localhost:{port}"),
+        path => format!("http://localhost:{port}{path}"),
+    }
+}
+
 /// Begin an OAuth sign-in. A one-shot loopback listener is bound on a random
-/// 127.0.0.1 port only for the duration of this handshake; the moment the
-/// provider redirects back with a code, the listener is dropped and the port is
+/// port only for the duration of this handshake; the moment the provider
+/// redirects back with a code, the listener is dropped and the port is
 /// released. No port is held while the user is not signing in.
 ///
 /// No client id has to exist beforehand: `auth::credentials` falls back to the
@@ -133,21 +167,13 @@ pub async fn oauth_start(
     // Bind first so the real port can go into the redirect URI, which then has
     // to be byte-identical in three places: the authorize request, the token
     // exchange and the listener's own route check. Any drift is
-    // `redirect_uri_mismatch` at the exchange step.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    // `redirect_uri_mismatch` at the exchange step — or, for Microsoft, an
+    // `invalid_request` that kills the sign-in before it starts.
+    let (loopback, port) = Loopback::bind()
         .await
         .map_err(|e| ApiError::internal(format!("无法绑定本地回调端口: {e}")))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| ApiError::internal(format!("读取本地端口失败: {e}")))?
-        .port();
 
-    // `localhost`, not `127.0.0.1`: the Thunderbird client ids are registered
-    // with a loopback redirect of `http://localhost`, and both Google and
-    // Microsoft accept *any* port on that host (RFC 8252 §7.3) but reject a
-    // different host. The listener still binds `127.0.0.1`, so nothing is
-    // exposed beyond the loopback interface.
-    let redirect = format!("http://localhost:{port}/callback");
+    let redirect = redirect_url(&body.provider, port);
 
     let request = auth::build_auth_request(&body.provider, &redirect, body.login_hint.as_deref())
         .map_err(ApiError::bad)?;
@@ -166,7 +192,7 @@ pub async fn oauth_start(
         run_oauth_callback(
             app_for_callback,
             state_arc,
-            listener,
+            loopback,
             provider,
             callback_redirect,
             callback_state,
@@ -192,6 +218,67 @@ pub async fn oauth_start(
 /// How long a sign-in may wait for the browser before the port is released.
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// The loopback listeners one sign-in waits on.
+///
+/// `localhost` is resolved by the *browser*, not by us, and Windows hands back
+/// `::1` before `127.0.0.1` for it. Binding only IPv4 therefore failed the
+/// redirect with `ERR_CONNECTION_REFUSED` on any machine whose v6 lookup won,
+/// while the authorize request itself looked perfectly valid. Both families are
+/// bound to the same port so either answer lands on a listener.
+struct Loopback {
+    v4: Option<tokio::net::TcpListener>,
+    v6: Option<tokio::net::TcpListener>,
+}
+
+impl Loopback {
+    /// Bind `127.0.0.1:0` first, then reuse that port on `[::1]`.
+    ///
+    /// The port comes from the kernel, so the second bind has to match it. A
+    /// unavailable IPv6 stack (disabled, or the port taken on v6) is not fatal:
+    /// the v4 listener alone still serves the redirect.
+    async fn bind() -> std::io::Result<(Self, u16)> {
+        let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = v4.local_addr()?.port();
+        let v6 = tokio::net::TcpListener::bind(("::1", port)).await.ok();
+        Ok((Self { v4: Some(v4), v6 }, port))
+    }
+
+    /// Accept from whichever family the browser picked.
+    async fn accept(&self) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+        loop {
+            let accepted = match (&self.v4, &self.v6) {
+                (Some(v4), Some(v6)) => {
+                    tokio::select! {
+                        result = v4.accept() => result,
+                        result = v6.accept() => result,
+                    }
+                }
+                (Some(v4), None) => v4.accept().await,
+                (None, Some(v6)) => v6.accept().await,
+                (None, None) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        "no loopback listener",
+                    ))
+                }
+            };
+            match accepted {
+                Ok(conn) => return Ok(conn),
+                // A browser that opens a socket and drops it before sending the
+                // request is normal on loopback and must not end the sign-in.
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
 /// Serve the loopback callback until the real redirect arrives.
 ///
 /// The browser does not send exactly one request to a loopback URL: it fires
@@ -204,7 +291,7 @@ const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 async fn run_oauth_callback(
     app: tauri::AppHandle,
     state: Arc<AppState>,
-    listener: tokio::net::TcpListener,
+    listener: Loopback,
     provider: String,
     redirect_uri: String,
     expected_state: String,
@@ -217,6 +304,9 @@ async fn run_oauth_callback(
     let provider_ref = &provider;
     let verifier_ref = &verifier;
     let redirect_ref = &redirect_uri;
+    // Microsoft answers on `/`, Google on `/callback`: the route check is part
+    // of the handshake, not a generic "any path with a code" rule.
+    let expected = ExpectedCallback { path: redirect_path(&provider), state: &expected_state };
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
@@ -225,7 +315,7 @@ async fn run_oauth_callback(
         let Ok(Ok((stream, _))) = tokio::time::timeout(left, listener.accept()).await else {
             break;
         };
-        let outcome = handle_callback_connection(stream, &expected_state, |code| async move {
+        let outcome = handle_callback_connection(stream, &expected, Some(&app), |code| async move {
             finish_sign_in(app_state, provider_ref, &code, verifier_ref, redirect_ref).await
         })
         .await;
@@ -268,11 +358,19 @@ enum Outcome {
     Done(Result<String, String>),
 }
 
+/// What this one sign-in expects to see come back.
+struct ExpectedCallback<'a> {
+    /// The registered redirect path: `/callback` for Google, `/` for Microsoft.
+    path: &'static str,
+    /// The `state` minted for this authorize request — and only this one.
+    state: &'a str,
+}
+
 /// One parsed request line from the loopback listener.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Callback {
-    /// Whether the path is the redirect path (`/callback`).
-    route: bool,
+    /// The decoded request path, query string removed.
+    path: String,
     code: Option<String>,
     state: Option<String>,
     error: Option<String>,
@@ -280,13 +378,26 @@ struct Callback {
 }
 
 impl Callback {
-    /// The requests worth acting on: on the redirect path and carrying either a
-    /// code or an error. Everything else — `/favicon.ico`, a bare preconnect to
-    /// `/callback`, the browser's own probes — is noise and must not end the
-    /// handshake.
-    fn on_route(&self) -> bool {
-        self.route && (self.code.is_some() || self.error.is_some())
+    /// The requests worth acting on: on the *registered* redirect path and
+    /// carrying either a code or an error. Everything else — `/favicon.ico`, a
+    /// bare preconnect, the browser's own probes, the other provider's path —
+    /// is noise and must not end the handshake.
+    fn on_route(&self, expected_path: &str) -> bool {
+        normalize_path(&self.path) == normalize_path(expected_path)
+            && (self.code.is_some() || self.error.is_some())
     }
+}
+
+/// Compare paths the way a browser hands them back.
+///
+/// `localhost:1234` and `localhost:1234/` are the same resource (Microsoft's
+/// registration is the former), and a provider that re-cases or re-slashes the
+/// redirect must not silently drop the callback — the failure mode is a tab
+/// that spins and a handshake that times out with no explanation.
+fn normalize_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    let bounded = if trimmed.is_empty() { "/" } else { trimmed };
+    bounded.to_ascii_lowercase()
 }
 
 /// Parse the request target exactly the way the provider encoded it. Kept pure
@@ -296,7 +407,7 @@ fn parse_callback_target(target: &str) -> Option<Callback> {
     let candidate = if absolute { target.to_string() } else { format!("http://localhost{target}") };
     let url = url::Url::parse(&candidate).ok()?;
 
-    let mut out = Callback { route: url.path().starts_with("/callback"), ..Default::default() };
+    let mut out = Callback { path: url.path().to_string(), ..Default::default() };
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
             "code" => out.code = Some(value.to_string()),
@@ -314,10 +425,12 @@ fn parse_callback_target(target: &str) -> Option<Callback> {
 /// `finish` performs the code exchange, so the browser gets a page that names
 /// the real reason a sign-in failed instead of a generic "授权未完成". It is a
 /// parameter rather than a direct call so the socket-level behaviour (what ends
-/// the handshake, what does not) can be tested without `AppState`.
+/// the handshake, what does not) can be tested without `AppState`; `wake` is
+/// `None` in those tests for the same reason.
 async fn handle_callback_connection<F, Fut>(
     mut stream: tokio::net::TcpStream,
-    expected_state: &str,
+    expected: &ExpectedCallback<'_>,
+    wake: Option<&tauri::AppHandle>,
     finish: F,
 ) -> Outcome
 where
@@ -356,16 +469,16 @@ where
         return Outcome::KeepWaiting;
     };
 
-    // `/favicon.ico`, a speculative preconnect, or any other request the browser
-    // makes on its own. Acknowledge it and keep waiting for the redirect.
-    if !callback.on_route() {
+    // `/favicon.ico`, a speculative preconnect, the other provider's path: any
+    // request the browser makes on its own. Acknowledge it and keep waiting.
+    if !callback.on_route(expected.path) {
         respond(&mut stream, 204, "").await;
         return Outcome::KeepWaiting;
     }
 
     let Callback { code, state: got_state, error, error_description, .. } = callback;
 
-    if got_state.as_deref() != Some(expected_state) {
+    if got_state.as_deref() != Some(expected.state) {
         // Keep listening: this belongs to another (probably older) sign-in, and
         // the redirect we are waiting for may still be on its way.
         let body = page(
@@ -405,6 +518,11 @@ where
         Ok(email) => {
             let body = page(200, "授权成功", &format!("{email} 已连接，可以关闭此页面回到 MailMuse。"));
             respond(&mut stream, 200, &body).await;
+            // The browser is in front at this exact moment: pull the app back
+            // so the user lands on the new account instead of an orphan tab.
+            if let Some(app) = wake {
+                focus_main_window(app);
+            }
             Outcome::Done(Ok(email))
         }
         Err(err) => {
@@ -466,6 +584,21 @@ async fn respond(stream: &mut tokio::net::TcpStream, status: u16, body: &str) {
     };
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.shutdown().await;
+}
+
+/// Bring the main window back to the foreground after the browser hands the
+/// code back.
+///
+/// Every step is best-effort: a sign-in that succeeded must never be reported
+/// as a failure because Windows refused a focus change (it does, for a process
+/// that is not in the foreground — the taskbar entry then just flashes).
+fn focus_main_window(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = window.unminimize();
+    let _ = window.set_focus();
 }
 
 /// Exchange the code and store the account. Same code path for the first
@@ -1558,22 +1691,44 @@ mod callback_tests {
     /// old single-accept listener treated the first of those as the callback.
     #[test]
     fn browser_noise_is_not_the_callback() {
-        for target in ["/favicon.ico", "/callback", "/", "/callback?state=abc"] {
+        for target in ["/favicon.ico", "/callback", "/", "/callback?state=abc", "/?state=abc"] {
             let parsed = parse_callback_target(target).expect("parseable target");
-            assert!(!parsed.on_route(), "{target} must not end the handshake");
+            assert!(!parsed.on_route("/callback"), "{target} must not end a Google handshake");
+            assert!(!parsed.on_route("/"), "{target} must not end a Microsoft handshake");
         }
+    }
+
+    /// Each provider only owns its own path: a code on the wrong route is the
+    /// other provider's redirect (or a stray probe), not this sign-in.
+    #[test]
+    fn only_the_registered_path_completes_the_handshake() {
+        let query = "code=4%2F0Ab&state=AbC123";
+
+        let google = parse_callback_target(&format!("/callback?{query}")).unwrap();
+        assert!(google.on_route("/callback"));
+        assert!(!google.on_route("/"));
+
+        let microsoft = parse_callback_target(&format!("/?{query}")).unwrap();
+        assert!(microsoft.on_route("/"));
+        assert!(!microsoft.on_route("/callback"));
+
+        // Microsoft's registration has no trailing slash, but a browser may
+        // normalise one in; that must still be the callback.
+        assert!(parse_callback_target(&format!("/?{query}")).unwrap().on_route("/"));
+        assert!(parse_callback_target(&format!("/callback/?{query}")).unwrap().on_route("/callback"));
+        assert!(parse_callback_target(&format!("/CALLBACK?{query}")).unwrap().on_route("/callback"));
     }
 
     #[test]
     fn a_real_redirect_is_decoded_and_kept() {
         let parsed = parse_callback_target("/callback?code=4%2F0Ab_c-1&state=AbC123&scope=mail").unwrap();
-        assert!(parsed.on_route());
+        assert!(parsed.on_route("/callback"));
         assert_eq!(parsed.code.as_deref(), Some("4/0Ab_c-1"));
         assert_eq!(parsed.state.as_deref(), Some("AbC123"));
 
         // An absolute request line (proxy-style) parses too.
         let absolute = parse_callback_target("http://localhost:9/callback?code=x&state=y").unwrap();
-        assert!(absolute.on_route());
+        assert!(absolute.on_route("/callback"));
         assert_eq!(absolute.code.as_deref(), Some("x"));
     }
 
@@ -1581,7 +1736,7 @@ mod callback_tests {
     fn a_refusal_is_the_callback_and_carries_its_reason() {
         let parsed =
             parse_callback_target("/callback?error=access_denied&error_description=User%20denied&state=abc").unwrap();
-        assert!(parsed.on_route());
+        assert!(parsed.on_route("/callback"));
         assert_eq!(parsed.error.as_deref(), Some("access_denied"));
         assert_eq!(parsed.error_description.as_deref(), Some("User denied"));
         assert_eq!(parsed.state.as_deref(), Some("abc"));
@@ -1592,14 +1747,64 @@ mod callback_tests {
     /// listener serves — same host, same path, only the port varies.
     #[test]
     fn the_advertised_redirect_matches_the_listener_route() {
-        let request = crate::auth::build_auth_request("google", "http://localhost:51234/callback", None).unwrap();
+        let google_redirect = redirect_url("google", 51234);
+        assert_eq!(google_redirect, "http://localhost:51234/callback");
+        let request = crate::auth::build_auth_request("google", &google_redirect, None).unwrap();
         assert!(
             request.url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A51234%2Fcallback"),
             "unexpected redirect in {}",
             request.url
         );
         assert!(!request.url.contains("127.0.0.1"), "127.0.0.1 is not a registered loopback host");
-        assert!(parse_callback_target("/callback?code=x&state=y").unwrap().on_route());
+        assert!(parse_callback_target("/callback?code=x&state=y").unwrap().on_route(redirect_path("google")));
+
+        // Microsoft's registration is the bare origin: appending `/callback`
+        // is what Entra answers with `invalid_request`.
+        let microsoft_redirect = redirect_url("microsoft", 51234);
+        assert_eq!(microsoft_redirect, "http://localhost:51234");
+        let request = crate::auth::build_auth_request("microsoft", &microsoft_redirect, None).unwrap();
+        assert!(
+            request.url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A51234&"),
+            "unexpected redirect in {}",
+            request.url
+        );
+        assert!(!request.url.contains("callback"), "Microsoft must not be sent a /callback path");
+        assert!(parse_callback_target("/?code=x&state=y").unwrap().on_route(redirect_path("microsoft")));
+    }
+
+    /// Both loopback families have to be listening on the same port, because
+    /// the browser — not us — decides whether `localhost` means `127.0.0.1` or
+    /// `::1`. This is the `ERR_CONNECTION_REFUSED` regression.
+    #[tokio::test]
+    async fn the_callback_listens_on_ipv4_and_ipv6() {
+        let (loopback, port) = Loopback::bind().await.expect("bind");
+        assert_eq!(loopback.v4.as_ref().map(|l| l.local_addr().unwrap().port()), Some(port));
+        if let Some(v6) = &loopback.v6 {
+            assert_eq!(v6.local_addr().unwrap().port(), port, "both families must share the port");
+            assert!(v6.local_addr().unwrap().is_ipv6());
+        }
+
+        let mut families = vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))];
+        if loopback.v6.is_some() {
+            families.push(std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)));
+        }
+        let expected = families.len();
+        let client = tokio::spawn(async move {
+            for addr in families {
+                let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+                drop(stream);
+            }
+        });
+
+        for _ in 0..expected {
+            let accepted = tokio::time::timeout(Duration::from_secs(5), loopback.accept())
+                .await
+                .expect("every bound family must answer");
+            let (stream, addr) = accepted.expect("accept");
+            assert!(addr.ip().is_loopback(), "only loopback addresses may connect: {addr}");
+            drop(stream);
+        }
+        client.await.expect("client");
     }
 
     /// Error text lands in the browser page, so it must never be markup.
@@ -1625,8 +1830,9 @@ mod callback_tests {
             let mut outcomes = Vec::new();
             for _ in 0..2 {
                 let (stream, _) = listener.accept().await.expect("accept");
+                let expected = ExpectedCallback { path: "/callback", state: "StateAbC123" };
                 outcomes.push(
-                    handle_callback_connection(stream, "StateAbC123", |code| async move {
+                    handle_callback_connection(stream, &expected, None, |code| async move {
                         Ok(format!("signed-in:{code}"))
                     })
                     .await,
@@ -1672,7 +1878,10 @@ mod callback_tests {
             let mut seen = Vec::new();
             for _ in 0..2 {
                 let (stream, _) = listener.accept().await.expect("accept");
-                seen.push(handle_callback_connection(stream, "fresh", |code| async move { Ok(code) }).await);
+                let expected = ExpectedCallback { path: "/callback", state: "fresh" };
+                seen.push(
+                    handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) }).await,
+                );
             }
             seen
         });

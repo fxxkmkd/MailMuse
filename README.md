@@ -171,23 +171,30 @@ cargo tauri build
 
 **装好就能点。** 应用内置了 Thunderbird 的公开桌面端 Client ID（Google 与 Microsoft 各一个），所以**不需要自己申请任何 Key**：点「使用 Google / Microsoft 登录」，在系统浏览器里登完授权页就会自动回到应用。这两个 ID 是公开信息（随 Thunderbird 一起分发），不是本项目的私有凭证。
 
-OAuth 走 PKCE + **一次性本地回环端口**：点击登录时应用才临时绑定 `127.0.0.1:<随机端口>`，并对外声明回调 `http://localhost:<同一端口>/callback`，收到回调或 3 分钟超时后立即释放，平时不监听任何端口。
+OAuth 走 PKCE + **一次性本地回环端口**：点击登录时应用才临时绑定一个随机端口，收到回调或 3 分钟超时后立即释放，平时不监听任何端口。声明给提供方的回调地址两家不同：
+
+- **Google**：`http://localhost:<同一端口>/callback`
+- **Microsoft**：`http://localhost:<同一端口>`（根路径，**不带** `/callback`）
 
 > 为什么是 `localhost` 而不是 `127.0.0.1`：内置的客户端在 Google / Microsoft 那边登记的回环主机是 `http://localhost`。回环地址**端口可以变、主机不能变**（RFC 8252 §7.3），所以声明里的端口每次都不同，主机和路径必须固定。
+>
+> 为什么两家的路径不一样：Microsoft（Entra ID）是**整串比对** `redirect_uri`，给它的值多加一段 `/callback` 会在授权页出现之前就被拒掉——`invalid_request: The provided value for the input parameter 'redirect_uri' is not valid`；Google 的桌面客户端登记的正好是 `/callback`。换自定义 Client ID 时也要按同样的路径登记（见下表）。
 
-浏览器并不会只发一个请求过来——它还会顺手要 `/favicon.ico`，有时还有一个不发数据的分片预连接。回调监听器因此**循环收连接**：凡是不带 `code`/`error` 的请求一律回 `204` 并继续等，只有落在 `/callback`、state 也对得上的那一个才算登录完成；旧实现只 accept 一次，第一个杂请求就把握手吃掉了，于是页面显示「授权未完成，请重试」或者「state 不匹配」。
+监听器会**同时绑定 IPv4 `127.0.0.1` 与 IPv6 `[::1]` 的同一个端口**：`localhost` 由浏览器解析，Windows 上常常先解析成 `::1`，只监听 v4 时跳转就会 `ERR_CONNECTION_REFUSED`。
+
+浏览器也不会只发一个请求过来——它还会顺手要 `/favicon.ico`，有时还有一个不发数据的分片预连接。回调监听器因此**循环收连接**：凡是不带 `code`/`error` 的请求一律回 `204` 并继续等，只有落在该提供方登记的那条路径（Google `/callback`、Microsoft `/`）、state 也对得上的那一个才算登录完成；旧实现只 accept 一次，第一个杂请求就把握手吃掉了，于是页面显示「授权未完成，请重试」或者「state 不匹配」。登录成功后应用窗口会自动从最小化恢复并切到前台。
 
 **想用自己的应用名义授权**（例如企业内部要求）：在 **设置 → 账号与协议 → OAuth 一键登录** 里填 Client ID 即可覆盖内置通道，留空就回到内置。自定义通道走纯 PKCE；只有你自己填了 Client Secret 才会随令牌请求发送，内置通道的 secret 不会串到自定义 ID 上。
 
 自己注册时的登记方式：
 
-| 提供方 | OAuth 客户端类型 | 重定向 URI |
+| 提供方 | OAuth 客户端类型 | 重定向 URI（不要带端口） |
 | --- | --- | --- |
-| Google | 「桌面应用」 | `http://localhost`（回环端口允许变化） |
-| Microsoft | 「移动和桌面应用」→「公共客户端」 | `http://localhost`（不要带端口） |
+| Google | 「桌面应用」 | `http://localhost/callback` |
+| Microsoft | 「移动和桌面应用」→「公共客户端」 | `http://localhost`（根路径，不要加 `/callback`） |
 
-1. Google Cloud Console → APIs & Services → Credentials → OAuth client ID → 类型选「桌面应用」，重定向 URI 填 `http://localhost`；启用 Gmail API，作用域用 `https://mail.google.com/`。
-2. Azure AD → App registrations →「移动和桌面应用」平台，重定向 URI 填 `http://localhost`；API 权限授予 `IMAP.AccessAsUser.All`、`SMTP.Send`、`Mail.ReadWrite`。
+1. Google Cloud Console → APIs & Services → Credentials → OAuth client ID → 类型选「桌面应用」，重定向 URI 填 `http://localhost/callback`；启用 Gmail API，作用域用 `https://mail.google.com/`。
+2. Azure AD → App registrations →「移动和桌面应用」平台，重定向 URI 填 `http://localhost`（**根路径**，加了 `/callback` 会报 `invalid_request`）；API 权限授予 `IMAP.AccessAsUser.All`、`SMTP.Send`、`Mail.ReadWrite`。
 3. 填进设置页对应输入框，点「保存 OAuth 凭据」——立即生效，不需要重启。
 4. 点击「使用 Google / Microsoft 登录」，应用会**由 Rust 端直接调系统默认浏览器**打开授权页；授权完成后账号列表自动刷新。
 
@@ -330,7 +337,7 @@ setx MICROSOFT_CLIENT_SECRET "yyy"                        # 可选
 
 ## 安全模型
 
-- 应用不监听任何常驻端口；唯一的监听是 OAuth 握手期间、绑定在 `127.0.0.1` 随机端口上的一次性回环监听，握手结束即释放。
+- 应用不监听任何常驻端口；唯一的监听是 OAuth 握手期间、绑定在 `127.0.0.1` 与 `[::1]` 同一随机端口上的一次性回环监听，握手结束即释放。
 - 前端能力受 `src-tauri/capabilities/default.json` 约束（窗口控制、通知、对话框、外链打开），内容安全策略在 `tauri.conf.json` 的 `app.security.csp`。
 - 密码与令牌只写在 `data/settings.json`；前端只能看到 `keyConfigured` 与末四位提示。
 - 邮件 HTML 渲染在 `<iframe sandbox="allow-same-origin">` 沙箱里：保留邮件自带的 `<style>` 与表格排版属性（`width` / `align` / `bgcolor`…），但去掉 `script`、`iframe`、`on*`、`javascript:` 与 `@import`，并把链接点击交给系统浏览器。

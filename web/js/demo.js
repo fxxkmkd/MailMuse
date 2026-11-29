@@ -610,14 +610,14 @@ export const DEMO = {
         aiProviders: AI_PROVIDERS,
         translators: TRANSLATORS,
         oauth: {
-          redirectUri: 'http://localhost:<随机空闲端口>/callback',
+          redirectUri: 'Google: http://localhost:<随机空闲端口>/callback ｜ Microsoft: http://localhost:<随机空闲端口>',
           providers: {
             google: { configured: true, builtin: true, source: 'builtin', envVar: 'GOOGLE_CLIENT_ID' },
             microsoft: { configured: true, builtin: true, source: 'builtin', envVar: 'MICROSOFT_CLIENT_ID' },
           },
         },
         capabilities: { imap: true, pop3: true, smtp: true, ews: true, mapi: false, oauthGoogle: true, oauthMicrosoft: true, ai: true, translation: true, voice: true, mapiNote: 'MAPI/HTTP 未实现：二进制 RPC 协议；Exchange 走 EWS。' },
-        redirectUri: 'http://localhost:<随机空闲端口>/callback',
+        redirectUri: 'Google: http://localhost:<随机空闲端口>/callback ｜ Microsoft: http://localhost:<随机空闲端口>',
         demo: true,
       }),
 
@@ -814,7 +814,10 @@ export const DEMO = {
       'oauth/start': ({ body }) => ({
         url: `https://accounts.${body?.provider === 'microsoft' ? 'microsoftonline.com' : 'google.com'}/o/oauth2/v2/auth?demo=1&client_id=builtin`,
         opened: true,
-        redirectUri: 'http://localhost:<随机空闲端口>/callback',
+        redirectUri:
+          body?.provider === 'microsoft'
+            ? 'http://localhost:<随机空闲端口>'
+            : 'http://localhost:<随机空闲端口>/callback',
       }),
       'accounts/:id': ({ method, body }) => {
         if (method === 'PATCH') return { ...ACCOUNT, displayName: body?.displayName || ACCOUNT.displayName };

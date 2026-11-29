@@ -3,8 +3,17 @@
 //! **Built-in (the default).** Thunderbird's public desktop client ids are
 //! compiled in, so a fresh install signs in by clicking the button — no Cloud
 //! console, no Azure app registration. Those ids are registered with a loopback
-//! redirect of `http://localhost` (port free to vary), which is why
-//! `api::oauth_start` binds `127.0.0.1:0` and advertises `http://localhost:{port}`.
+//! redirect on `http://localhost` (port free to vary), which is why
+//! `api::oauth_start` binds a random loopback port and advertises
+//! `http://localhost:{port}`.
+//!
+//! The two registrations differ in the *path*, and both vendors compare it
+//! exactly: Google's desktop client is registered with `/callback`, Microsoft's
+//! public client with the bare origin. `api::redirect_path` is the single place
+//! that knows this — sending Microsoft a `/callback` suffix fails with
+//! `invalid_request: The provided value for the input parameter 'redirect_uri'
+//! is not valid`. A custom client id must therefore be registered the same way
+//! (see the table in README).
 //!
 //! Thunderbird's Google id is a *desktop* client that still expects its public
 //! client secret on the token endpoint; Google rejects the exchange with
