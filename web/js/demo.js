@@ -559,6 +559,7 @@ const settings = {
   },
   voice: { language: 'zh-CN', rate: 1, pitch: 1, autoSpeak: false, dictationLanguage: 'zh-CN' },
   sync: { initialLimit: 120, markReadOnOpen: true, fetchHtml: true },
+  compose: { signature: '', formatBar: true },
   // Same shape as the Rust `public_view`: the client id is returned verbatim so
   // the settings form can show it, the secret is only reported as configured.
   oauth: {
@@ -749,6 +750,7 @@ export const DEMO = {
           }
           if (body.voice) Object.assign(settings.voice, body.voice);
           if (body.sync) Object.assign(settings.sync, body.sync);
+          if (body.compose) Object.assign(settings.compose, body.compose);
           if (body.oauth) {
             settings.oauth = {
               ...settings.oauth,
@@ -771,6 +773,35 @@ export const DEMO = {
         method === 'POST'
           ? { ...ACCOUNT, id: `acc_${Date.now()}`, email: body?.email || ACCOUNT.email, providerId: body?.providerId || 'custom', status: 'ok' }
           : [{ ...ACCOUNT }],
+
+      // Shaped like `mail::autodiscover::discover`: two receipt protocols plus
+      // SMTP, so the protocol tabs and the auto-fill can be exercised without a
+      // network round-trip.
+      discover: ({ query }) => {
+        const email = query?.email || 'you@example.com';
+        const domain = String(email).split('@')[1] || 'example.com';
+        return {
+          email,
+          domain,
+          source: 'autoconfig',
+          protocols: ['imap', 'pop3'],
+          imap: { protocol: 'imap', host: `imap.${domain}`, port: 993, socket: 'ssl', secure: true, starttls: false, plain: false, username: email, source: 'autoconfig' },
+          pop3: { protocol: 'pop3', host: `pop.${domain}`, port: 995, socket: 'ssl', secure: true, starttls: false, plain: false, username: email, source: 'srv' },
+          smtp: { protocol: 'smtp', host: `smtp.${domain}`, port: 587, socket: 'starttls', secure: false, starttls: true, plain: false, username: email, source: 'autoconfig' },
+          ews: null,
+          username: email,
+          levels: [
+            { level: 1, title: 'Mozilla Autoconfig / ISPDB', ok: true, detail: `https://autoconfig.${domain}/mail/config-v1.1.xml（演示数据）` },
+            { level: 2, title: 'DNS SRV（_imaps / _pop3s / _submissions / _autodiscover）', ok: true, detail: `_pop3s._tcp.${domain} → 995（演示数据）` },
+            { level: 3, title: 'Exchange Autodiscover（EWS）', ok: false, detail: '演示模式不做真实网络探测' },
+            { level: 4, title: '常见主机名 + 端口 Banner 探测', ok: false, detail: '前几级已找到收信服务器，跳过' },
+          ],
+          elapsedMs: 640,
+          note: '演示数据：真实探测由 Rust 后端的自动发现模块完成',
+        };
+      },
+
+      'mail/schedule': ({ body }) => ({ scheduled: true, id: `sch_${Date.now()}`, sendAt: body?.sendAt || new Date().toISOString() }),
       'accounts/:id': ({ method, body }) => {
         if (method === 'PATCH') return { ...ACCOUNT, displayName: body?.displayName || ACCOUNT.displayName };
         if (method === 'DELETE') return { ok: true };

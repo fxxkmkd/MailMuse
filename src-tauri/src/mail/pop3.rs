@@ -1,11 +1,16 @@
 //! POP3 transport, hand-rolled on top of `native-tls`.
 //!
-//! Only ~120 lines of protocol, and the alternative (a short-lived crate with
+//! Only ~200 lines of protocol, and the alternative (a short-lived crate with
 //! its own TLS stack) would drag in a second TLS implementation for no gain.
 //! POP3 cannot report flags or folders, so results are mapped onto a single
 //! synthetic inbox.
+//!
+//! Three encryption modes are supported, because auto-discovery finds all of
+//! them in the wild: implicit TLS (995), STARTTLS (110, or any port when the
+//! server advertises `STLS`), and no TLS at all (a relay on localhost or a
+//! trusted LAN, where the account explicitly opts in).
 
-use std::io::{BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 
 use native_tls::TlsStream;
@@ -14,12 +19,46 @@ use crate::mail::imap::{Credential, RemoteMessage};
 use crate::mail::mime;
 use crate::model::{Account, Flags};
 
-type Conn = BufReader<TlsStream<TcpStream>>;
+/// Both `TcpStream` and `TlsStream<TcpStream>` are `Read + Write`; POP3 doesn't
+/// care which one it is talking to.
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
 
-fn connect(acc: &Account) -> Result<Conn, String> {
-    if acc.pop3.host.is_empty() {
-        return Err("该账号没有配置 POP3 服务器地址".into());
+type Conn = Box<dyn Stream>;
+
+enum Mode {
+    Tls,
+    StartTls,
+    Plain,
+}
+
+/// Implicit TLS on the standard port, STARTTLS everywhere else — unless the
+/// account pins either behaviour explicitly (`secure` / `plain`).
+fn mode_for(acc: &Account) -> Mode {
+    if acc.pop3.plain {
+        return Mode::Plain;
     }
+    if acc.pop3.secure || acc.pop3.port == 995 {
+        return Mode::Tls;
+    }
+    Mode::StartTls
+}
+
+fn tls_stream(acc: &Account, stream: TcpStream) -> Result<TlsStream<TcpStream>, String> {
+    let mut builder = native_tls::TlsConnector::builder();
+    if acc.pop3.insecure {
+        // Private CA / self-signed certificate: only when the user opted in.
+        builder.danger_accept_invalid_certs(true);
+        builder.danger_accept_invalid_hostnames(true);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("TLS 初始化失败: {e}"))?
+        .connect(acc.pop3.host.as_str(), stream)
+        .map_err(|e| format!("POP3 TLS 握手失败: {e}"))
+}
+
+fn tcp(acc: &Account) -> Result<TcpStream, String> {
     let stream = TcpStream::connect((acc.pop3.host.as_str(), acc.pop3.port))
         .map_err(|e| format!("连接 {}:{} 失败: {e}", acc.pop3.host, acc.pop3.port))?;
     // Without a read timeout a server that hangs mid-response (or a network
@@ -27,33 +66,59 @@ fn connect(acc: &Account) -> Result<Conn, String> {
     // never returns to the user. 30s is generous for a single POP3 round-trip.
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
-    let tls = native_tls::TlsConnector::new()
-        .map_err(|e| format!("TLS 初始化失败: {e}"))?
-        .connect(acc.pop3.host.as_str(), stream)
-        .map_err(|e| format!("POP3 TLS 握手失败: {e}"))?;
-    Ok(BufReader::new(tls))
+    Ok(stream)
 }
 
-fn send(conn: &mut Conn, line: &str) -> Result<(), String> {
-    let writer = conn.get_mut();
-    writer
-        .write_all(format!("{line}\r\n").as_bytes())
+/// Connect, negotiate encryption, and consume the `+OK` greeting. Callers get
+/// a session ready for `USER` / `PASS`.
+fn connect(acc: &Account) -> Result<Conn, String> {
+    if acc.pop3.host.is_empty() {
+        return Err("该账号没有配置 POP3 服务器地址".into());
+    }
+    let stream = tcp(acc)?;
+
+    match mode_for(acc) {
+        Mode::Tls => {
+            let mut conn: Conn = Box::new(tls_stream(acc, stream)?);
+            expect_ok(&mut *conn, "POP3 欢迎语")?;
+            Ok(conn)
+        }
+        Mode::Plain => {
+            let mut conn: Conn = Box::new(stream);
+            expect_ok(&mut *conn, "POP3 欢迎语")?;
+            Ok(conn)
+        }
+        Mode::StartTls => {
+            let mut plain = stream;
+            expect_ok(&mut plain, "POP3 欢迎语")?;
+            send(&mut plain, "STLS")?;
+            match expect_ok(&mut plain, "POP3 STLS") {
+                Ok(_) => Ok(Box::new(tls_stream(acc, plain)?)),
+                Err(err) => Err(format!(
+                    "{err}。该服务器没有提供 STLS，若它是内网/本机中继，请在账号里把 POP3 设为「不加密」；否则改用 IMAP。"
+                )),
+            }
+        }
+    }
+}
+
+fn send(conn: &mut dyn Stream, line: &str) -> Result<(), String> {
+    conn.write_all(format!("{line}\r\n").as_bytes())
         .map_err(|e| format!("POP3 写入失败: {e}"))?;
-    writer.flush().map_err(|e| format!("POP3 写入失败: {e}"))
+    conn.flush().map_err(|e| format!("POP3 写入失败: {e}"))
 }
 
 /// Read one line as raw bytes. POP3 control lines are ASCII, but a RETR
 /// response carries the full RFC 822 message which may contain non-UTF-8
-/// bytes (legacy charsets, binary attachment boundaries). Using
-/// `BufReader::read_line` (which decodes to `String`) would return
-/// `InvalidData` on the first non-UTF-8 byte and lose the whole message;
+/// bytes (legacy charsets, binary attachment boundaries). Decoding to
+/// `String` would fail on the first non-UTF-8 byte and lose the whole message;
 /// reading bytes sidesteps that entirely.
-fn read_line_bytes(conn: &mut Conn) -> Result<Vec<u8>, String> {
+fn read_line_bytes(conn: &mut dyn Stream) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     loop {
         let mut one = [0u8; 1];
-        let n = conn.get_mut().read(&mut one).map_err(|e| format!("POP3 读取失败: {e}"))?;
-        if n == 0 {
+        let read = conn.read(&mut one).map_err(|e| format!("POP3 读取失败: {e}"))?;
+        if read == 0 {
             return Err("POP3 连接被服务器关闭".into());
         }
         if one[0] == b'\n' {
@@ -68,15 +133,9 @@ fn read_line_bytes(conn: &mut Conn) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// Read one control line as a `String` (always ASCII: `+OK`, `-ERR`, UIDL).
-fn read_line(conn: &mut Conn) -> Result<String, String> {
-    let bytes = read_line_bytes(conn)?;
-    String::from_utf8(bytes).map_err(|e| format!("POP3 控制行不是 UTF-8: {e}"))
-}
-
 /// Read a multi-line response (RETR / UIDL / LIST) until the lone `.`
 /// terminator, as raw bytes per line so message bodies survive intact.
-fn read_multiline_bytes(conn: &mut Conn) -> Result<Vec<Vec<u8>>, String> {
+fn read_multiline_bytes(conn: &mut dyn Stream) -> Result<Vec<Vec<u8>>, String> {
     let mut lines = Vec::new();
     loop {
         let line = read_line_bytes(conn)?;
@@ -85,18 +144,28 @@ fn read_multiline_bytes(conn: &mut Conn) -> Result<Vec<Vec<u8>>, String> {
         }
         // RFC 1939 dot-stuffing: a leading `..` in a line represents a single
         // `.` in the original. Strip exactly one leading dot.
-        let unescaped = if line.starts_with(b"..") {
-            &line[1..]
-        } else {
-            &line[..]
-        };
+        let unescaped = if line.starts_with(b"..") { &line[1..] } else { &line[..] };
         lines.push(unescaped.to_vec());
     }
     Ok(lines)
 }
 
-fn expect_ok(conn: &mut Conn, what: &str) -> Result<String, String> {
-    let line = read_line(conn)?;
+fn expect_ok<S: Read + ?Sized>(conn: &mut S, what: &str) -> Result<String, String> {
+    let mut buf = Vec::new();
+    loop {
+        let mut one = [0u8; 1];
+        let read = conn.read(&mut one).map_err(|e| format!("POP3 读取失败: {e}"))?;
+        if read == 0 {
+            return Err(format!("{what} 失败: 连接被服务器关闭"));
+        }
+        if one[0] == b'\n' {
+            break;
+        }
+        if one[0] != b'\r' {
+            buf.push(one[0]);
+        }
+    }
+    let line = String::from_utf8_lossy(&buf).to_string();
     if line.starts_with("+OK") {
         Ok(line)
     } else {
@@ -121,17 +190,16 @@ pub fn fetch_recent(acc: &Account, cred: &Credential, limit: u32) -> Result<Vec<
     };
 
     let mut conn = connect(acc)?;
-    expect_ok(&mut conn, "POP3 欢迎语")?;
 
     let user = if acc.username.is_empty() { acc.email.clone() } else { acc.username.clone() };
-    send(&mut conn, &format!("USER {user}"))?;
-    expect_ok(&mut conn, "POP3 USER")?;
-    send(&mut conn, &format!("PASS {password}"))?;
-    expect_ok(&mut conn, "POP3 登录")?;
+    send(&mut *conn, &format!("USER {user}"))?;
+    expect_ok(&mut *conn, "POP3 USER")?;
+    send(&mut *conn, &format!("PASS {password}"))?;
+    expect_ok(&mut *conn, "POP3 登录")?;
 
-    send(&mut conn, "UIDL")?;
-    expect_ok(&mut conn, "POP3 UIDL")?;
-    let uidl_lines = read_multiline_bytes(&mut conn)?;
+    send(&mut *conn, "UIDL")?;
+    expect_ok(&mut *conn, "POP3 UIDL")?;
+    let uidl_lines = read_multiline_bytes(&mut *conn)?;
 
     let mut entries: Vec<(u32, u32, String)> = Vec::new(); // (seq, uid, uidl)
     for line in uidl_lines {
@@ -148,8 +216,8 @@ pub fn fetch_recent(acc: &Account, cred: &Credential, limit: u32) -> Result<Vec<
 
     let mut out = Vec::new();
     for (seq, uid, _uidl) in entries.iter().rev().take(limit as usize) {
-        send(&mut conn, &format!("RETR {seq}"))?;
-        match expect_ok(&mut conn, "POP3 RETR") {
+        send(&mut *conn, &format!("RETR {seq}"))?;
+        match expect_ok(&mut *conn, "POP3 RETR") {
             Ok(_) => {}
             Err(_) => continue,
         }
@@ -157,14 +225,14 @@ pub fn fetch_recent(acc: &Account, cred: &Credential, limit: u32) -> Result<Vec<
         // charset or contain binary attachment boundaries that are not valid
         // UTF-8. `mime::parse` takes `&[u8]` and handles decoding itself.
         let mut bytes: Vec<u8> = Vec::new();
-        for line in read_multiline_bytes(&mut conn)? {
+        for line in read_multiline_bytes(&mut *conn)? {
             bytes.extend_from_slice(&line);
             bytes.extend_from_slice(b"\r\n");
         }
         out.push(RemoteMessage { uid: *uid, flags: Flags::default(), parsed: mime::parse(&bytes) });
     }
 
-    let _ = send(&mut conn, "QUIT");
+    let _ = send(&mut *conn, "QUIT");
     Ok(out)
 }
 
@@ -174,12 +242,62 @@ pub fn test(acc: &Account, cred: &Credential) -> Result<(), String> {
         Credential::OAuth(_) => return Err("POP3 仅支持密码登录".into()),
     };
     let mut conn = connect(acc)?;
-    expect_ok(&mut conn, "POP3 欢迎语")?;
     let user = if acc.username.is_empty() { acc.email.clone() } else { acc.username.clone() };
-    send(&mut conn, &format!("USER {user}"))?;
-    expect_ok(&mut conn, "POP3 USER")?;
-    send(&mut conn, &format!("PASS {password}"))?;
-    expect_ok(&mut conn, "POP3 登录")?;
-    let _ = send(&mut conn, "QUIT");
+    send(&mut *conn, &format!("USER {user}"))?;
+    expect_ok(&mut *conn, "POP3 USER")?;
+    send(&mut *conn, &format!("PASS {password}"))?;
+    expect_ok(&mut *conn, "POP3 登录")?;
+    let _ = send(&mut *conn, "QUIT");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(port: u16, secure: bool, plain: bool) -> Account {
+        let mut acc: Account = serde_json::from_value(serde_json::json!({
+            "id": "acc_1",
+            "providerId": "custom",
+            "email": "ada@example.com"
+        }))
+        .expect("account fixture");
+        acc.pop3.host = "pop.example.com".into();
+        acc.pop3.port = port;
+        acc.pop3.secure = secure;
+        acc.pop3.plain = plain;
+        acc
+    }
+
+    fn mode_name(mode: Mode) -> &'static str {
+        match mode {
+            Mode::Tls => "tls",
+            Mode::StartTls => "starttls",
+            Mode::Plain => "plain",
+        }
+    }
+
+    #[test]
+    fn implicit_tls_on_995() {
+        assert_eq!(mode_name(mode_for(&account(995, false, false))), "tls");
+    }
+
+    #[test]
+    fn port_110_starts_in_clear_text() {
+        assert_eq!(mode_name(mode_for(&account(110, false, false))), "starttls");
+    }
+
+    #[test]
+    fn explicit_flags_win_over_the_port_convention() {
+        assert_eq!(mode_name(mode_for(&account(110, true, false))), "tls");
+        assert_eq!(mode_name(mode_for(&account(995, true, true))), "plain");
+    }
+
+    #[test]
+    fn expect_ok_accepts_and_rejects() {
+        let mut ok: &[u8] = b"+OK ready\r\n";
+        assert!(expect_ok(&mut ok, "greeting").is_ok());
+        let mut err: &[u8] = b"-ERR nope\r\n";
+        assert!(expect_ok(&mut err, "greeting").is_err());
+    }
 }

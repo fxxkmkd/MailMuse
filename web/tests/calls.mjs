@@ -28,6 +28,12 @@ export const calls = [
         imapPort: 993,
         smtpHost: 'smtp.gmail.com',
         smtpPort: 465,
+        smtpSecure: true,
+        smtpPlain: false,
+        pop3Host: 'pop.gmail.com',
+        pop3Port: 995,
+        pop3Secure: true,
+        pop3Plain: false,
       },
     },
   ],
@@ -36,6 +42,9 @@ export const calls = [
   ['/accounts/acc_1/sync', { method: 'POST' }],
   ['/accounts/acc_1/test', { method: 'POST' }],
   ['/accounts/acc_1/folders'],
+
+  // Auto-discovery for a self-hosted domain.
+  ['/discover?email=ada%40example.com'],
 
   // `app.js` passes `provider` in the URL for these two, not in `query`.
   ['/oauth/start?provider=google'],
@@ -62,6 +71,26 @@ export const calls = [
     {
       method: 'POST',
       body: { accountId: ACCOUNT, to: ['ada@example.com'], cc: [], bcc: [], subject: 'Hi', body: 'Hello' },
+    },
+  ],
+
+  [
+    '/mail/schedule',
+    {
+      method: 'POST',
+      body: {
+        accountId: ACCOUNT,
+        to: ['ada@example.com'],
+        cc: [],
+        bcc: [],
+        subject: 'Later',
+        body: 'Hello later',
+        html: '<div>Hello later</div>',
+        inReplyTo: null,
+        references: [],
+        attachments: [],
+        sendAt: '2026-12-01T09:00:00.000Z',
+      },
     },
   ],
 
@@ -112,6 +141,8 @@ export const calls = [
           microsoftClientId: '00000000-0000-0000-0000-000000000000',
           microsoftClientSecret: 'msecret',
         },
+        // Default signature + format-bar preference edited on the 写信 page.
+        compose: { signature: '— Ada', formatBar: true },
       },
     },
   ],

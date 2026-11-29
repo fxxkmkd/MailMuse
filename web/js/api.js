@@ -63,6 +63,8 @@ export function toCommand(path, { method = 'GET', body, query } = {}) {
       method === 'POST' ? 'create_account' : 'list_accounts',
       method === 'POST' ? { body: body || {} } : {},
     ],
+    // Auto-discovery for self-hosted domains (autoconfig → SRV → EWS → guesses)
+    discover: ['discover_mail_config', { email: q.email }],
 
     // mail
     'mail/threads': [
@@ -83,6 +85,7 @@ export function toCommand(path, { method = 'GET', body, query } = {}) {
     'mail/flags': ['set_flags', { body: body || {} }],
     'mail/move': ['move_message', { body: body || {} }],
     'mail/send': ['send_mail', { body: body || {} }],
+    'mail/schedule': ['schedule_mail', { body: body || {} }],
 
     // attachments
     attachments: [

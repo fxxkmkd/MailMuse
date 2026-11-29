@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod autodiscover;
 pub mod ews;
 pub mod idle;
 pub mod imap;
@@ -6,5 +7,6 @@ pub mod mapi;
 pub mod mime;
 pub mod pop3;
 pub mod providers;
+pub mod scheduler;
 pub mod smtp;
 pub mod sync;

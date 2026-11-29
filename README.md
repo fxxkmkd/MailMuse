@@ -25,6 +25,8 @@ cargo tauri dev                 # 从源码跑
 | 回信费脑子 | 结合线程上下文生成回复草稿，可指定语气与语言；未覆盖的问题会留 `[TODO]` 而不是瞎编 |
 | 找邮件靠记忆 | Gmail 语法本地检索（`from:` `subject:` `has:attachment` `is:unread` `after:` `larger:`）+ 无结果时模型语义兜底 |
 | 收附件 / 发附件 | 收：图片与 PDF 直接在窗口内预览，其余用系统默认程序打开或另存；原始报文可导出 `.eml`；发：拖拽或选文件，`multipart/mixed` + RFC 2231 中文文件名 |
+| 写信得像 Gmail | 居中模态大窗（可缩成右下侧边窗、可最小化成标题条），正文是带浮动格式条的富文本编辑器，底部一排附件/链接/图片/表情/签名/AI 工具，发送按钮带「定时发送 / 存为草稿」 |
+| 自建域名邮箱要手填一堆服务器 | 填完邮箱地址自动按 Mozilla Autoconfig → DNS SRV → Exchange Autodiscover → 常见主机名 Banner 探测四级顺序找出 IMAP/POP3/SMTP/EWS，回填主机、端口与加密方式，用户只填密码 |
 | 控制成本 / 防泄露 | 只填自己的 Key，或接本地 Ollama；AI 只读当前线程，检索只发主题与摘要 |
 | 看外语邮件 | Google（免密钥 / 官方 Key）、Microsoft Azure、DeepL、LibreTranslate、当前 AI 模型，五选一 |
 | 听/说邮件 | 系统语音朗读（13 种语言）+ 听写输入 |
@@ -64,12 +66,14 @@ mailmuse/
         accounts.rs      账号 CRUD、令牌刷新、凭证解析
         imap.rs          IMAP 同步 / 标记 / 移动 / 追加（含协议探测）
         idle.rs          IMAP IDLE 推送（每账号一条长连接 + 退避重连）
+        autodiscover.rs  自建域名服务器探测（Autoconfig / SRV / EWS / Banner）
         mapi.rs          本机 Outlook（Simple MAPI，运行时加载 mapi32.dll）
         smtp.rs          SMTP 发送（自建 RFC 5322 报文）
-        pop3.rs          手写 POP3 客户端（TLS）
+        pop3.rs          手写 POP3 客户端（隐式 TLS / STLS / 明文）
         ews.rs           Exchange Web Services（SOAP，拉 MIME 原文）
         mime.rs          MIME 解析、附件抽取与 multipart 生成
         sync.rs          统一同步编排（IMAP / POP3 / EWS / MAPI）
+        scheduler.rs     定时发送队列（15 秒轮询，失败标 failed 并推事件）
       ai/
         providers.rs     OpenAI / Claude / Gemini / Ollama / 兼容端点
         assist.rs        摘要、待办、草稿、语义检索的提示词与解析
@@ -191,6 +195,19 @@ setx MICROSOFT_CLIENT_SECRET "yyy"                        # 可选
 
 设置 → 账号与协议 → 选择服务商（会自动填好服务器与端口）→ 填邮箱 + **客户端授权码**（不是登录密码）→ 添加账号。163/126 会在登录后先发送 `ID` 命令，避免 `Unsafe Login` 报错。
 
+**自建域名邮箱（自动发现）**
+
+选「自定义」，**只填邮箱地址**，失焦或点「自动检测」后按四级顺序在 3–5 秒内探测，命中即回填：
+
+| 级别 | 手段 | 说明 |
+| --- | --- | --- |
+| 1 | Mozilla Autoconfig / ISPDB | `autoconfig.<domain>` → `<domain>/.well-known/autoconfig` → `autoconfig.thunderbird.net`，解析 `clientConfig` 取主机、端口与 `socketType` |
+| 2 | DNS SRV（DoH 查询） | `_imaps._tcp` / `_imap._tcp` / `_pop3s._tcp` / `_pop3._tcp` / `_submissions._tcp` / `_submission._tcp`，跳过 target 为 `.` 的禁用记录 |
+| 3 | Exchange Autodiscover | `autodiscover.<domain>/autodiscover/autodiscover.xml` 与 `_autodiscover._tcp`，只取 EWS 地址（不做 NTLM 认证探测） |
+| 4 | 常见主机名 + Banner 探测 | `mail.` / `imap.` / `pop.` / `smtp.<domain>` 的 993·143·995·465·587，先 TLS 再 STARTTLS，用协议 Banner（`* OK` / `+OK` / `220`）确认协议 |
+
+探测结果里若有多个协议，输入框上方会出现 IMAP / POP3 / EWS 切换标签（默认 IMAP，其次 EWS），点一下即换一套服务器配置。加密方式按端口权重推断（993/995/465 → SSL，143/110/587 → STARTTLS），探测到的 `plain` 也会保留——这三档 POP3 都支持，账号里还能手动勾「明文 / 忽略证书错误」。
+
 **Exchange（EWS）**
 
 服务商选 `Exchange Server (EWS)`，填 `https://mail.corp.com/EWS/Exchange.asmx` + 域账号密码。走 SOAP + Basic 认证，同步时请求 `IncludeMimeContent`，所以 HTML 正文、附件与线程关系都来自原始报文，不是拼装出来的。
@@ -240,6 +257,17 @@ setx MICROSOFT_CLIENT_SECRET "yyy"                        # 可选
 - 听写：写信窗口的麦克风，或设置里的「测试听写」。需要 WebView2 / Chromium 内核（Web Speech API）。
 - 两者都用系统引擎，不经过网络服务商。
 
+### 5. 写信
+
+点「写邮件 / 回复 / 转发」打开的是**居中模态窗**（约 80% 宽、85% 高，半透明遮罩 + 圆角卡片），标题栏左侧是「新邮件」或邮件主题，右上角三个按钮：**最小化**（收成一条标题条）、**退出全屏**（变成右下角侧边窗，不挡后面的列表）、**关闭**（内容暂存，重开还在）。
+
+- **顶部**：收件人一行，右侧「抄送/密送」按需展开；主题一行；正文是纯白 `contenteditable` 区域。
+- **浮动格式条**（正文底部上方，Aa 按钮开合）：撤销/重做、字体（无衬线/衬线/等宽/微软雅黑）与字号（小/正常/大/特大）、B/I/U、文字色与高亮色、左中右对齐、有序/无序列表、增减缩进、引用块、删除线、清除格式。
+- **底部主操作栏**：左侧蓝色「发送」+ 右侧下拉（定时发送 / 存为草稿）、中间 Aa / 附件 / 链接 / 表情 / 图片 / 签名 / AI 写信（润色、翻译、续写、改语气）/ 麦克风、最右「放弃草稿」（二次确认）。
+- 发送时同时生成 **HTML 富文本**与**纯文本兜底**两份正文，`multipart/alternative`；图片走 `cid:` 内嵌，超 20 MB 合计拒发。
+- 默认签名在 设置 → 写信 里配置（支持富文本），可一键插入当前邮件，也能关掉格式条默认展开。
+- 定时发送写进 `data/scheduled.jsonl`，后台每 15 秒查一次到期项；成功即删除，失败标 `failed` 并在界面提示原因，重启后仍会继续投递。
+
 ---
 
 ## AI 的边界（重要）
@@ -256,6 +284,8 @@ setx MICROSOFT_CLIENT_SECRET "yyy"                        # 可选
 - **MAPI/HTTP 仍未实现**。它是 Outlook Anywhere 用的二进制 RPC（`MS-OXCMAPIHTTP`），没有经过审计的 Rust 实现。已有的 MAPI 支持是 **Simple MAPI**（`mapi32.dll`），靠本机 Outlook 配置文件工作，只覆盖收件箱；要文件夹级访问请走 EWS。
 - **MAPI 的身份是「当前登录的 Windows 用户」**，程序里无法切换配置文件，多账号需要装多个 Outlook 配置文件或在 EWS 里单独配。
 - **IDLE 只在 IMAP 上生效**。POP3 天生没有推送，EWS 也没做 `StreamingSubscription`，这两类账号仍然是打开时同步 + 手动刷新。
+- **自动发现靠公开信息**：域名没有 Autoconfig/SRV/Autodiscover，主机名也不落在 `mail.`/`imap.`/`pop.`/`smtp.` 上时，第四级探测会落空——此时手动填服务器即可，探测结果不影响手动输入。Exchange 探测只取 EWS 地址，不做 NTLM 认证协商。
+- **定时发送依赖应用在运行**：队列存在 `data/scheduled.jsonl`，程序关掉（收进托盘不算退出）也还在；重新启动后过期的任务会立刻补发，不会丢弃。发送失败不重试——SMTP 拒绝的邮件每 15 秒重投一次只会更糟，界面会提示一次并把失败项留在磁盘上。
 - **附件上限 20 MB / 封**（合计）。每封邮件的原始报文都按 48 MB 上限落盘到 `data/blobs/`，超过则只保留解析后的正文（此时无法下载原文与附件）。
 - **EWS 用 Basic 认证**；OAuth 访问 EWS 需要额外的 `EWS.AccessAsUser.All` 作用域，未包含在默认流程里。
 - 本地副本存在 `data/messages.jsonl`，原始报文与附件在 `data/blobs/`；删除账号会一并清理并按引用计数回收孤儿文件。
@@ -275,8 +305,9 @@ setx MICROSOFT_CLIENT_SECRET "yyy"                        # 可选
 ```bash
 cd src-tauri
 cargo check --all-targets            # 类型检查
-cargo clippy --all-targets           # lint（CI 里 -D warnings）
-cargo test                           # 19 个单元测试 + 2 个前后端接口奇偶性测试
+cargo clippy --all-targets -- -D warnings   # lint（CI 里 -D warnings）
+cargo test                           # 38 个单元测试 + 2 个前后端接口奇偶性测试
+node --test web/tests/to-command.test.mjs   # 前端 toCommand 映射与后端参数封装的契约测试
 ```
 
 改前端后需要重新 `cargo build`（资源在编译期嵌入）；只有 `cargo tauri dev` 会自动重建。

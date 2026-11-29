@@ -47,6 +47,13 @@ pub struct NewAccount {
     pub pop3_host: Option<String>,
     #[serde(default)]
     pub pop3_port: Option<u16>,
+    /// Implicit TLS (995). When omitted the port decides; auto-discovery
+    /// reports this explicitly for `_pop3s` vs `_pop3` SRV records.
+    #[serde(default)]
+    pub pop3_secure: Option<bool>,
+    /// No TLS at all, for a LAN relay.
+    #[serde(default)]
+    pub pop3_plain: Option<bool>,
     #[serde(default)]
     pub ews_url: Option<String>,
 }
@@ -109,6 +116,12 @@ pub fn create(state: &AppState, input: NewAccount) -> ApiResult<Account> {
     }
     if let Some(port) = input.pop3_port.filter(|p| *p > 0) {
         pop3.port = port;
+    }
+    if let Some(secure) = input.pop3_secure {
+        pop3.secure = secure;
+    }
+    if let Some(plain) = input.pop3_plain {
+        pop3.plain = plain;
     }
     let mut ews = preset.ews.clone();
     if let Some(url) = input.ews_url.filter(|u| !u.trim().is_empty()) {

@@ -320,6 +320,33 @@ pub struct Draft {
     pub updated_at: String,
 }
 
+/* ---------------------------------------------------------- scheduled mail */
+
+/// A message the user queued with "定时发送".
+///
+/// The full send payload is kept as JSON so the scheduler does not have to know
+/// about `api::SendRequest` internals — it deserialises the value back into that
+/// request at delivery time. Attachments therefore travel base64-encoded in the
+/// store, which is why scheduling is capped at the same 20 MB as a normal send.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledMail {
+    pub id: String,
+    pub account_id: String,
+    /// RFC 3339, UTC.
+    #[serde(default)]
+    pub send_at: String,
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default)]
+    pub created_at: String,
+    /// "pending" | "failed"
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub last_error: String,
+}
+
 /* ------------------------------------------------------------------- thread */
 
 #[derive(Debug, Clone)]

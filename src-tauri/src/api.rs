@@ -715,11 +715,14 @@ pub struct UploadedAttachment {
 const MAX_ATTACHMENT_TOTAL: usize = 20 * 1024 * 1024;
 
 #[tauri::command]
-pub async fn send_mail(
-    state: tauri::State<'_, Arc<AppState>>,
-    body: SendRequest,
-) -> ApiResult<Value> {
-    let account = accounts::get(&state, &body.account_id)?;
+pub async fn send_mail(state: tauri::State<'_, Arc<AppState>>, body: SendRequest) -> ApiResult<Value> {
+    deliver(state.inner(), body).await
+}
+
+/// Send one message. Shared by the `send_mail` command and the "send later"
+/// scheduler, which has no `tauri::State` of its own to hand over.
+pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Value> {
+    let account = accounts::get(state, &body.account_id)?;
     if body.to.is_empty() && body.cc.is_empty() && body.bcc.is_empty() {
         return Err(ApiError::bad("至少需要一个收件人"));
     }
@@ -763,7 +766,7 @@ pub async fn send_mail(
     let cred = if transport == "mapi" {
         crate::mail::imap::Credential::Password(String::new())
     } else {
-        accounts::credential(&state, &account).await?
+        accounts::credential(state, &account).await?
     };
 
     let outcome: Result<String, String> = if transport == "mapi" {
@@ -822,6 +825,70 @@ pub async fn send_mail(
     let _ = state.store.messages.put(sent);
 
     Ok(json!({ "ok": true, "server": response }))
+}
+
+/* -------------------------------------------------------- send later / discovery */
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleRequest {
+    /// RFC 3339 instant the user picked (`datetime-local` converted by the webview).
+    pub send_at: String,
+    /// The same payload `send_mail` takes, flattened so the frontend can send
+    /// one object instead of nesting it under `mail`.
+    #[serde(flatten)]
+    pub mail: SendRequest,
+}
+
+/// Queue a message for later. Delivery happens in `mail::scheduler`, which
+/// survives a restart because the queue is on disk.
+#[tauri::command]
+pub async fn schedule_mail(
+    state: tauri::State<'_, Arc<AppState>>,
+    body: ScheduleRequest,
+) -> ApiResult<Value> {
+    let when = chrono::DateTime::parse_from_rfc3339(&body.send_at)
+        .map_err(|_| ApiError::bad("定时发送的时间格式不正确"))?
+        .with_timezone(&chrono::Utc);
+    let now = chrono::Utc::now();
+    if when <= now + chrono::Duration::seconds(30) {
+        return Err(ApiError::bad("定时发送的时间要晚于当前时间 30 秒以上"));
+    }
+    if body.mail.to.is_empty() && body.mail.cc.is_empty() && body.mail.bcc.is_empty() {
+        return Err(ApiError::bad("至少需要一个收件人"));
+    }
+    // Verify the account exists now, not fifteen minutes from now on a timer
+    // nobody is watching.
+    accounts::get(&state, &body.mail.account_id)?;
+
+    let total: usize = body.mail.attachments.iter().map(|a| a.data.len()).sum();
+    if total > MAX_ATTACHMENT_TOTAL * 2 {
+        return Err(ApiError::bad("待发附件太大，请先发送或改用网盘链接"));
+    }
+
+    let job = crate::model::ScheduledMail {
+        id: new_id("sch_"),
+        account_id: body.mail.account_id.clone(),
+        send_at: when.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        payload: serde_json::to_value(&body.mail).map_err(ApiError::from)?,
+        created_at: now_iso(),
+        status: "pending".into(),
+        last_error: String::new(),
+    };
+    state.store.scheduled.put(job.clone()).map_err(ApiError::from)?;
+
+    Ok(json!({ "scheduled": true, "id": job.id, "sendAt": job.send_at }))
+}
+
+/// Probe a domain for its mail servers (autoconfig → SRV → Exchange → guesses).
+#[tauri::command]
+pub async fn discover_mail_config(
+    state: tauri::State<'_, Arc<AppState>>,
+    email: String,
+) -> ApiResult<Value> {
+    crate::mail::autodiscover::discover(&state.http, &email)
+        .await
+        .map_err(ApiError::bad)
 }
 
 /* ------------------------------------------------------------- attachments */
@@ -1331,6 +1398,12 @@ mod wire_args {
         index: usize,
     }
 
+    /// `discover_mail_config(email)` binds one scalar parameter by name.
+    #[derive(Deserialize, Serialize)]
+    struct WithEmail {
+        email: String,
+    }
+
     #[derive(Deserialize, Serialize)]
     #[serde(rename_all = "camelCase")]
     struct PatchBody {
@@ -1416,6 +1489,19 @@ mod wire_args {
             "set_flags" => parse::<FlagsPatch>(wrapped("body")?, command),
             "move_message" => parse::<MoveRequest>(wrapped("body")?, command),
             "send_mail" => parse::<SendRequest>(wrapped("body")?, command),
+            "schedule_mail" => {
+                let body = wrapped("body")?;
+                parse::<ScheduleRequest>(body.clone(), command)?;
+                let job: ScheduleRequest =
+                    serde_json::from_value(body).map_err(|e| format!("{command}: {e}"))?;
+                assert!(
+                    job.send_at.ends_with('Z') || job.send_at.contains('+'),
+                    "{command}: sendAt must be an RFC 3339 instant, got {}",
+                    job.send_at
+                );
+                Ok(())
+            }
+            "discover_mail_config" => parse::<WithEmail>(args.clone(), command),
             "get_attachment" => parse::<AttachmentQuery>(wrapped("query")?, command),
             "save_draft" => parse::<crate::model::Draft>(wrapped("body")?, command),
             "ai_summary" | "ai_tasks" => parse::<AiThreadRequest>(wrapped("body")?, command),

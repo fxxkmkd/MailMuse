@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::model::{Account, Draft, Message};
+use crate::model::{Account, Draft, Message, ScheduledMail};
 
 pub trait HasId {
     fn id(&self) -> &str;
@@ -33,6 +33,11 @@ impl HasId for Message {
     }
 }
 impl HasId for Draft {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+impl HasId for ScheduledMail {
     fn id(&self) -> &str {
         &self.id
     }
@@ -286,6 +291,9 @@ pub struct Store {
     pub accounts: Jsonl<Account>,
     pub messages: Jsonl<Message>,
     pub drafts: Jsonl<Draft>,
+    /// Queued "send later" messages. Only pending/failed rows live here; a
+    /// delivered message is deleted (tombstoned) so the file stays tiny.
+    pub scheduled: Jsonl<ScheduledMail>,
 }
 
 impl Store {
@@ -296,6 +304,7 @@ impl Store {
             accounts: Jsonl::open(dir.join("accounts.jsonl")),
             messages: Jsonl::open(dir.join("messages.jsonl")),
             drafts: Jsonl::open(dir.join("drafts.jsonl")),
+            scheduled: Jsonl::open(dir.join("scheduled.jsonl")),
             dir,
         }
     }

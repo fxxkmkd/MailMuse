@@ -228,6 +228,25 @@ pub struct OauthSettings {
     pub microsoft_client_secret: String,
 }
 
+/// Defaults for the compose window.
+///
+/// `signature` is plain text: it is turned into HTML at insert time so a pasted
+/// `<script>` can never become part of an outgoing message. `format_bar` only
+/// remembers whether the rich-text toolbar was open the last time it was used,
+/// so the composer looks the same on the next launch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ComposeSettings {
+    pub signature: String,
+    pub format_bar: bool,
+}
+
+impl Default for ComposeSettings {
+    fn default() -> Self {
+        Self { signature: String::new(), format_bar: true }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -237,6 +256,7 @@ pub struct Settings {
     pub voice: VoiceSettings,
     pub sync: SyncSettings,
     pub oauth: OauthSettings,
+    pub compose: ComposeSettings,
 }
 
 /* --------------------------------------------------------------- persistence */
@@ -395,6 +415,10 @@ impl SettingsStore {
                 "microsoftClientId": s.oauth.microsoft_client_id,
                 "googleClientSecret": secret(&s.oauth.google_client_secret),
                 "microsoftClientSecret": secret(&s.oauth.microsoft_client_secret),
+            },
+            "compose": {
+                "signature": s.compose.signature,
+                "formatBar": s.compose.format_bar,
             },
         })
     }

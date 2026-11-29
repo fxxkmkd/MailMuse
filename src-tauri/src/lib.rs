@@ -127,6 +127,10 @@ pub fn run() {
             // its own.
             crate::mail::idle::ensure(&state);
 
+            // Deliver anything queued with "定时发送", including messages that
+            // were scheduled before the last restart.
+            crate::mail::scheduler::spawn(state.clone());
+
             // Bridge the internal broadcast bus (IDLE/sync publishers) onto
             // Tauri events so the webview can listen for `mail:event`, and
             // fire a native desktop notification when new mail lands.
@@ -174,6 +178,8 @@ pub fn run() {
             api::set_flags,
             api::move_message,
             api::send_mail,
+            api::schedule_mail,
+            api::discover_mail_config,
             api::get_attachment,
             api::save_attachment,
             api::open_attachment,

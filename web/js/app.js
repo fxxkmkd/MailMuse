@@ -351,7 +351,9 @@ const state = {
   aiTab: 'summary',
   ai: { summary: null, tasks: null, draft: null, loading: false, threadId: null },
   translation: null,
-  compose: { mode: 'new', thread: null, minimized: false },
+  compose: { mode: 'new', thread: null, minimized: false, files: [] },
+  /** Content kept when the composer is closed without sending. */
+  composeStash: null,
   settingsTab: 'accounts',
   loadingThreads: false,
   demo: false,
@@ -428,6 +430,13 @@ function startEvents() {
     TAU.event
       .listen('mail:event', (event) => {
         const payload = event?.payload;
+        // A queued "定时发送" message went out (or failed) while the user was
+        // doing something else.
+        if (payload?.type === 'scheduled') {
+          if (payload.ok) toast(`定时邮件已发送${payload.subject ? `：${payload.subject}` : ''}`, 'ok', 5200);
+          else toast(`定时邮件发送失败：${payload.error || '未知错误'}`, 'error', 8000);
+          return;
+        }
         if (payload?.type !== 'sync' || !payload.newMessages) return;
         toast(`收到 ${payload.newMessages} 封新邮件`, 'ok', 4200);
         loadThreads({ silent: true });
@@ -1297,8 +1306,16 @@ function startDictation(target) {
       if (event.results[i].isFinal) finalText += event.results[i][0].transcript;
     }
     if (finalText) {
-      voice.target.value = `${voice.target.value}${voice.target.value ? ' ' : ''}${finalText.trim()}`;
-      text.textContent = `已输入：${finalText.trim().slice(0, 40)}`;
+      const clean = finalText.trim();
+      if (voice.target?.isContentEditable) {
+        // The compose body is contenteditable now: insert at the caret instead
+        // of appending to a `.value` that does not exist.
+        voice.target.focus();
+        document.execCommand('insertText', false, `${clean} `);
+      } else if (voice.target) {
+        voice.target.value = `${voice.target.value}${voice.target.value ? ' ' : ''}${clean}`;
+      }
+      text.textContent = `已输入：${clean.slice(0, 40)}`;
     }
   };
   recognition.onerror = (event) => {
@@ -1315,16 +1332,251 @@ function startDictation(target) {
 
 /* ------------------------------------------------------------------ compose */
 
+/*
+ * Gmail-shaped composer: one DOM tree, three layouts (centred modal, docked
+ * side window, minimised title bar). The body is a `contenteditable` region
+ * using `document.execCommand` — deprecated on paper, but it is the only rich
+ * text primitive that ships with every WebView2 and needs no bundler, and the
+ * command set it exposes (bold, lists, indent, blockquote, insertHTML) is
+ * exactly the toolbar the user asked for.
+ *
+ * Sending always produces *two* bodies: the HTML the editor holds, and its
+ * `innerText` as the plain-text alternative, so a client without HTML support
+ * still reads something sensible.
+ */
+
+const EMOJI_SET = [
+  '😀', '😄', '😊', '🙂', '😉', '😍', '🤝', '👍',
+  '🙏', '👏', '💪', '🎉', '✨', '🔥', '💡', '✅',
+  '❌', '⚠️', '📌', '📎', '📅', '⏰', '📈', '📉',
+  '💬', '📣', '🔔', '🚀', '🎯', '☕', '🌏', '❤️',
+];
+
+const AI_COMPOSE_ACTIONS = [
+  { id: 'polish', label: '润色这段文字', instruction: '润色这封邮件：保持原意与语言，让表达更清晰、得体，删掉冗余。' },
+  { id: 'shorten', label: '精简一些', instruction: '把邮件改得更简洁：去掉客套与重复，保留全部关键信息。' },
+  { id: 'formal', label: '换成正式语气', instruction: '把邮件改写成正式、专业的商务语气。' },
+  { id: 'friendly', label: '换成亲切语气', instruction: '把邮件改写得亲切、自然、有温度。' },
+  { id: 'en', label: '翻译成英文', instruction: 'Translate the email into natural business English, keeping the structure.' },
+  { id: 'zh', label: '翻译成中文', instruction: '把邮件翻译成简体中文，保持原有结构。' },
+  { id: 'continue', label: '续写下一段', instruction: '续写这封邮件：补出一段自然、具体的内容，不要重复已有文字。' },
+];
+
+const FONT_STACKS = {
+  sans: '-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif',
+  serif: 'Georgia,"Times New Roman","Songti SC","SimSun",serif',
+  mono: '"Cascadia Code",Consolas,"SF Mono",monospace',
+  yahei: '"Microsoft YaHei","PingFang SC","Noto Sans SC",sans-serif',
+};
+
+/** Last caret position inside the editor, so toolbar clicks keep it. */
+let composeRange = null;
+
+const composeEditor = () => $('#compose-body');
+
+function saveComposeRange() {
+  const editor = composeEditor();
+  const sel = window.getSelection();
+  if (!editor || !sel || sel.rangeCount === 0) return;
+  const range = sel.getRangeAt(0);
+  if (!editor.contains(range.commonAncestorContainer)) return;
+  composeRange = range.cloneRange();
+}
+
+function restoreComposeRange() {
+  const editor = composeEditor();
+  if (!editor) return;
+  if (composeRange && editor.contains(composeRange.commonAncestorContainer)) {
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(composeRange);
+  }
+}
+
+/** Run `fn` with the caret back in the editor, then remember where it landed. */
+function withComposeEditor(fn) {
+  const editor = composeEditor();
+  if (!editor) return;
+  editor.focus();
+  restoreComposeRange();
+  fn(editor);
+  saveComposeRange();
+  updateFormatState();
+}
+
+/* Rewrapping `<font>` into `<span>` moves text nodes, and any move collapses a
+ * live Range (the spec resets boundaries inside a removed node). So commands
+ * that touch the DOM remember the selection as *character offsets* from the
+ * start of the editor and rebuild it afterwards — text content is unchanged by
+ * rewrapping, which makes the offsets stable. */
+
+function selectionOffsets(editor) {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!editor.contains(range.commonAncestorContainer)) return null;
+  const measure = (node, offset) => {
+    const probe = document.createRange();
+    probe.selectNodeContents(editor);
+    probe.setEnd(node, offset);
+    return probe.toString().length;
+  };
+  return { start: measure(range.startContainer, range.startOffset), end: measure(range.endContainer, range.endOffset) };
+}
+
+function applyOffsets(editor, saved) {
+  if (!saved) return;
+  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+  let acc = 0;
+  let node;
+  let start = null;
+  let end = null;
+  while ((node = walker.nextNode())) {
+    const len = node.nodeValue.length;
+    if (!start && saved.start <= acc + len) start = { node, offset: saved.start - acc };
+    if (!end && saved.end <= acc + len) end = { node, offset: saved.end - acc };
+    acc += len;
+  }
+  if (!start || !end) return;
+  const range = document.createRange();
+  range.setStart(start.node, Math.min(start.offset, start.node.nodeValue.length));
+  range.setEnd(end.node, Math.min(end.offset, end.node.nodeValue.length));
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+  composeRange = range.cloneRange();
+}
+
+/** Rewrite a legacy `<font>` element as a `<span style>`, keeping the child
+ *  nodes (their identity is what the offset restore relies on). */
+function restyleFont(node, style) {
+  const span = document.createElement('span');
+  span.setAttribute('style', style);
+  while (node.firstChild) span.appendChild(node.firstChild);
+  node.replaceWith(span);
+}
+
+function applyFontFamily(key) {
+  const stack = FONT_STACKS[key];
+  if (!stack) return;
+  withComposeEditor((editor) => {
+    const saved = selectionOffsets(editor);
+    document.execCommand('fontName', false, stack);
+    // `fontName` emits `<font face>`, which many clients ignore; rewrite it to
+    // an inline style that every renderer honours.
+    editor.querySelectorAll('font[face]').forEach((node) => {
+      restyleFont(node, `font-family:${node.getAttribute('face')}`);
+    });
+    applyOffsets(editor, saved);
+  });
+}
+
+function applyFontSize(px) {
+  if (!px) return;
+  withComposeEditor((editor) => {
+    const saved = selectionOffsets(editor);
+    // `execCommand('fontSize')` only speaks the legacy 1–7 scale (it emits
+    // `<font size>`, which is also ignored by modern clients). Emit the largest
+    // size, then swap every resulting element for a span with real pixels.
+    document.execCommand('fontSize', false, '7');
+    editor.querySelectorAll('font[size="7"]').forEach((node) => {
+      restyleFont(node, `font-size:${px}px`);
+    });
+    applyOffsets(editor, saved);
+  });
+}
+
+function defaultSignature() {
+  const configured = state.settings?.compose?.signature || '';
+  if (configured.trim()) return configured;
+  return currentAccount()?.signature || '';
+}
+
+/** Plain-text signature → HTML. Escaped line by line, so a pasted `<script>`
+ *  can never become markup in an outgoing message. */
+function signatureHtml(text) {
+  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+  const body = lines.map((line) => (line.trim() ? `<div>${esc(line)}</div>` : '<div><br></div>')).join('');
+  return `<div class="mm-sign">${body}</div>`;
+}
+
+function buildQuote(last) {
+  if (!last) return '';
+  const from = last.from?.name ? `${last.from.name} <${last.from.email}>` : last.from?.email || '';
+  return `<div class="mm-quote"><div class="mm-quote-head">—— 原邮件 ——<br>发件人：${esc(from)}<br>时间：${esc(fmtFull(last.date))}<br>主题：${esc(last.subject || '')}</div><div class="mm-quote-body">${esc(last.text || '')}</div></div>`;
+}
+
+function composeTitleFor(mode) {
+  if (mode === 'forward') return '转发';
+  if (mode === 'reply-all') return '回复全部';
+  if (mode === 'reply') return '回复';
+  return '新邮件';
+}
+
+function placeCaretAtStart() {
+  const editor = composeEditor();
+  if (!editor) return;
+  editor.focus();
+  const first = editor.firstElementChild;
+  const range = document.createRange();
+  if (first) {
+    range.selectNodeContents(first);
+    range.collapse(true);
+  } else {
+    range.selectNodeContents(editor);
+    range.collapse(true);
+  }
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+  saveComposeRange();
+}
+
+/** Keep the chrome (expand icon, Aa state, minimised class) in sync. */
+function syncComposeChrome() {
+  const layer = $('#compose');
+  const side = layer.dataset.mode === 'side';
+  const use = $('#compose-expand-icon use');
+  if (use) use.setAttribute('href', side ? '#i-expand' : '#i-collapse');
+  const btn = $('#btn-compose-expand');
+  if (btn) btn.title = side ? '切换到全屏弹窗' : '还原为侧边小窗';
+  const toggle = $('#btn-format-toggle');
+  const bar = $('#compose-format');
+  if (toggle && bar) toggle.setAttribute('aria-pressed', bar.hidden ? 'false' : 'true');
+  const card = $('#compose-card');
+  if (card) card.classList.toggle('minimized', Boolean(state.compose?.minimized));
+}
+
 function openCompose({ mode = 'new', thread = null } = {}) {
-  const box = $('#compose');
-  box.hidden = false;
-  box.classList.remove('minimized');
-  state.compose = { mode, thread, minimized: false, files: [] };
-  renderComposeFiles();
+  const layer = $('#compose');
+  const card = $('#compose-card');
+  const editor = composeEditor();
+
+  layer.hidden = false;
+  card.classList.remove('minimized');
+  // Remember the layout the user last chose; default is the centred modal.
+  layer.dataset.mode = state.compose?.layout === 'side' ? 'side' : 'modal';
+  closeComposePops();
+  $('#compose-format').hidden = !formatBarPreferred();
+  $('#compose-ai-hint').hidden = true;
 
   const me = currentAccount();
   const last = thread?.messages?.[thread.messages.length - 1];
-  $('#compose-title').textContent = mode === 'new' ? '新邮件' : mode === 'forward' ? '转发' : '回复';
+  const quoteHtml = mode === 'new' ? '' : buildQuote(last);
+  const sig = defaultSignature();
+
+  state.compose = {
+    mode,
+    thread,
+    files: [],
+    layout: layer.dataset.mode,
+    minimized: false,
+    quoteHtml,
+    signatureHtml: sig.trim() ? signatureHtml(sig) : '',
+    aiCandidate: '',
+  };
+
+  $('#compose-title').textContent = composeTitleFor(mode);
   $('#compose-to').value =
     mode === 'new'
       ? ''
@@ -1337,25 +1589,126 @@ function openCompose({ mode = 'new', thread = null } = {}) {
   $('#compose-subject').value =
     mode === 'new' ? '' : mode === 'forward' ? (subject.startsWith('Fwd:') ? subject : `Fwd: ${subject}`) : subject.startsWith('Re:') ? subject : `Re: ${subject}`;
   $('#compose-cc').value = mode === 'reply-all' ? (last?.cc || []).map((a) => a.email).join(', ') : '';
+  $('#compose-bcc').value = '';
+  $('#compose-cc-row').hidden = !$('#compose-cc').value;
+  $('#compose-bcc-row').hidden = true;
+  $('#btn-compose-cc').textContent = $('#compose-cc-row').hidden ? '抄送 / 密送' : '收起抄送';
 
-  const quoted =
-    mode === 'new'
-      ? ''
-      : `\n\n—— 原邮件 ——\n发件人：${last?.from?.name || last?.from?.email}\n时间：${fmtFull(last?.date)}\n主题：${last?.subject}\n\n${last?.text || ''}\n`;
-  $('#compose-body').value = quoted;
-  $('#compose-body').dataset.quoted = quoted;
-  $('#compose-ai-hint').hidden = true;
+  // Restore a draft that was stashed by closing the window (only for a fresh
+  // message — a reply starts from the quoted thread).
+  const stash = mode === 'new' ? state.composeStash : null;
+  if (stash) {
+    $('#compose-to').value = stash.to || '';
+    $('#compose-cc').value = stash.cc || '';
+    $('#compose-bcc').value = stash.bcc || '';
+    $('#compose-subject').value = stash.subject || '';
+    editor.innerHTML = stash.html || '<div><br></div>';
+    state.compose.files = stash.files || [];
+    state.compose.quoteHtml = stash.quoteHtml || '';
+    state.compose.signatureHtml = stash.signatureHtml || '';
+    state.composeStash = null;
+    toast('已恢复上次未发送的内容', 'ok', 2600);
+  } else {
+    editor.innerHTML = `<div><br></div>${state.compose.signatureHtml}${quoteHtml}`;
+  }
+
+  editor.dataset.empty = composeIsEmpty(editor) ? 'true' : 'false';
   $('#compose-status').textContent = me ? `发件人：${me.email}` : '未选择账号';
-  setTimeout(() => $('#compose-body').focus(), 60);
+  $('#btn-compose-discard').disabled = !composeHasAnyContent(editor);
+  renderComposeFiles();
+  syncComposeChrome();
+  setTimeout(placeCaretAtStart, 60);
 }
 
+/** Closing keeps the text around: an accidental close should not lose a draft. */
 function closeCompose() {
-  $('#compose').hidden = true;
-  if (state.compose) {
-    state.compose.thread = null;
-    state.compose.files = [];
+  const editor = composeEditor();
+  const to = $('#compose-to')?.value || '';
+  const subject = $('#compose-subject')?.value || '';
+  if (editor && (to.trim() || subject.trim() || !composeIsEmpty(editor))) {
+    state.composeStash = {
+      to,
+      cc: $('#compose-cc').value,
+      bcc: $('#compose-bcc').value,
+      subject,
+      html: editor.innerHTML,
+      quoteHtml: state.compose?.quoteHtml || '',
+      signatureHtml: state.compose?.signatureHtml || '',
+      files: state.compose?.files || [],
+    };
   }
+  $('#compose').hidden = true;
+  closeComposePops();
+  state.compose = { mode: 'new', thread: null, minimized: false, files: [] };
   renderComposeFiles();
+}
+
+/** Close after a successful send/discard: nothing left to restore. */
+function resetCompose() {
+  state.composeStash = null;
+  $('#compose').hidden = true;
+  closeComposePops();
+  $('#btn-compose-discard').disabled = true;
+  state.compose = { mode: 'new', thread: null, minimized: false, files: [] };
+  renderComposeFiles();
+}
+
+/** True when the editor holds anything at all (a quote or signature counts). */
+function composeHasAnyContent(editor) {
+  return Boolean(editor.textContent.trim() || editor.querySelector('img'));
+}
+
+function composeIsEmpty(editor) {
+  const clone = editor.cloneNode(true);
+  clone.querySelectorAll('.mm-quote, .mm-sign').forEach((node) => node.remove());
+  return !clone.textContent.trim() && !clone.querySelector('img');
+}
+
+function composePlainText(editor = composeEditor()) {
+  return String(editor?.innerText || '').replace(/\u00a0/g, ' ').trim();
+}
+
+function composeHtml(editor = composeEditor()) {
+  const html = String(editor?.innerHTML || '').trim();
+  if (!html) return '';
+  // A wrapper with the editor's own typography: some clients (and Outlook in
+  // particular) otherwise fall back to Times New Roman 12pt.
+  return `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;font-size:15px;line-height:1.7;color:#202124">${html}</div>`;
+}
+
+function splitAddresses(value) {
+  return String(value || '')
+    .split(/[,;，；]/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function composePayload(account, { to, cc, bcc, attachments }) {
+  const editor = composeEditor();
+  const last = state.compose?.thread?.messages?.[state.compose.thread.messages.length - 1];
+  return {
+    accountId: account.id,
+    to,
+    cc,
+    bcc,
+    subject: $('#compose-subject').value,
+    body: composePlainText(editor),
+    html: composeHtml(editor),
+    inReplyTo: last?.messageId || null,
+    references: last?.references?.length ? [...last.references, last.messageId].filter(Boolean) : last?.messageId ? [last.messageId] : [],
+    attachments,
+  };
+}
+
+async function uploadComposeFiles() {
+  const files = state.compose?.files || [];
+  return Promise.all(
+    files.map(async (file) => ({
+      filename: file.name,
+      mime: file.type || 'application/octet-stream',
+      data: await readAsBase64(file),
+    })),
+  );
 }
 
 async function sendMail() {
@@ -1364,48 +1717,31 @@ async function sendMail() {
     toast('请先添加一个账号', 'error');
     return;
   }
-  const to = $('#compose-to').value.split(/[,;]/).map((s) => s.trim()).filter(Boolean);
-  const cc = $('#compose-cc').value.split(/[,;]/).map((s) => s.trim()).filter(Boolean);
+  const editor = composeEditor();
+  const to = splitAddresses($('#compose-to').value);
+  const cc = splitAddresses($('#compose-cc').value);
+  const bcc = splitAddresses($('#compose-bcc').value);
   if (!to.length) {
     toast('请填写收件人', 'error');
     $('#compose-to').focus();
     return;
   }
-  const body = $('#compose-body').value.replace($('#compose-body').dataset.quoted || '', '').trim() || $('#compose-body').value.trim();
-  if (!body) {
+  if (composeIsEmpty(editor)) {
     toast('正文是空的', 'error');
+    editor.focus();
     return;
   }
+
   const btn = $('#btn-send');
   btn.disabled = true;
   try {
     const files = state.compose.files || [];
-    $('#compose-status').textContent = files.length ? `正在上传 ${files.length} 个附件…` : '正在发送…';
-    const attachments = await Promise.all(
-      files.map(async (file) => ({
-        filename: file.name,
-        mime: file.type || 'application/octet-stream',
-        data: await readAsBase64(file),
-      })),
-    );
+    $('#compose-status').textContent = files.length ? `正在处理 ${files.length} 个附件…` : '正在发送…';
+    const attachments = await uploadComposeFiles();
     $('#compose-status').textContent = '正在发送…';
-    const last = state.compose.thread?.messages?.[state.compose.thread.messages.length - 1];
-    await api('/mail/send', {
-      method: 'POST',
-      body: {
-        accountId: account.id,
-        to,
-        cc,
-        bcc: [],
-        subject: $('#compose-subject').value,
-        body,
-        inReplyTo: last?.messageId || null,
-        references: last?.references?.length ? [...last.references, last.messageId].filter(Boolean) : last?.messageId ? [last.messageId] : [],
-        attachments,
-      },
-    });
+    await api('/mail/send', { method: 'POST', body: composePayload(account, { to, cc, bcc, attachments }) });
     toast('已发送');
-    closeCompose();
+    resetCompose();
     if (state.activeId) openThread(state.activeId, { silent: true });
   } catch (err) {
     toast(err.message, 'error', 6000);
@@ -1415,26 +1751,499 @@ async function sendMail() {
   }
 }
 
-async function composeAssist() {
-  const body = $('#compose-body').value;
-  if (!body.trim()) {
-    toast('先写一点内容，再让模型帮你润色', 'error');
+async function saveComposeDraft() {
+  const account = currentAccount();
+  if (!account) {
+    toast('请先添加一个账号', 'error');
     return;
   }
+  closeComposePops();
+  try {
+    $('#compose-status').textContent = '正在保存草稿…';
+    await api('/mail/draft', {
+      method: 'POST',
+      body: {
+        id: '',
+        accountId: account.id,
+        to: $('#compose-to').value,
+        cc: $('#compose-cc').value,
+        bcc: $('#compose-bcc').value,
+        subject: $('#compose-subject').value,
+        body: composePlainText(),
+      },
+    });
+    toast('已存为草稿');
+    resetCompose();
+  } catch (err) {
+    toast(err.message, 'error', 5000);
+    $('#compose-status').textContent = '草稿保存失败';
+  }
+}
+
+function localDatetimeValue(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+async function scheduleCompose() {
+  const account = currentAccount();
+  if (!account) {
+    toast('请先添加一个账号', 'error');
+    return;
+  }
+  const value = $('#compose-send-at').value;
+  const when = value ? new Date(value) : null;
+  if (!when || Number.isNaN(when.getTime())) {
+    toast('请选择发送时间', 'error');
+    return;
+  }
+  if (when.getTime() < Date.now() + 30_000) {
+    toast('发送时间要晚于当前时间 30 秒以上', 'error');
+    return;
+  }
+  const to = splitAddresses($('#compose-to').value);
+  if (!to.length) {
+    toast('请填写收件人', 'error');
+    return;
+  }
+  if (composeIsEmpty(composeEditor())) {
+    toast('正文是空的', 'error');
+    return;
+  }
+  closeComposePops();
+  try {
+    $('#compose-status').textContent = '正在排期…';
+    const attachments = await uploadComposeFiles();
+    await api('/mail/schedule', {
+      method: 'POST',
+      body: {
+        ...composePayload(account, {
+          to,
+          cc: splitAddresses($('#compose-cc').value),
+          bcc: splitAddresses($('#compose-bcc').value),
+          attachments,
+        }),
+        sendAt: when.toISOString(),
+      },
+    });
+    toast(`已排期：${when.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })} 发送`);
+    resetCompose();
+  } catch (err) {
+    toast(err.message, 'error', 6000);
+    $('#compose-status').textContent = '排期失败';
+  }
+}
+
+async function discardCompose() {
+  const editor = composeEditor();
+  const hasContent = editor && !composeIsEmpty(editor);
+  if (hasContent) {
+    const ok = await askConfirm('放弃这封还没发送的邮件？正文与附件都会被丢弃。', {
+      title: '放弃草稿',
+      kind: 'warning',
+    });
+    if (!ok) return;
+  }
+  resetCompose();
+  toast('已放弃这封邮件', 'ok', 2400);
+}
+
+/* ---------------------------------------------------- formatting toolbar */
+
+function formatBarPreferred() {
+  const stored = localStorage.getItem('mailmuse.formatBar');
+  if (stored === '0' || stored === '1') return stored === '1';
+  return state.settings?.compose?.formatBar !== false;
+}
+
+function toggleFormatBar() {
+  const bar = $('#compose-format');
+  bar.hidden = !bar.hidden;
+  localStorage.setItem('mailmuse.formatBar', bar.hidden ? '0' : '1');
+  syncComposeChrome();
+  if (!bar.hidden) saveComposeRange();
+}
+
+function applyFormat(action) {
+  withComposeEditor(() => {
+    switch (action) {
+      case 'quote': {
+        const current = String(document.queryCommandValue('formatBlock') || '').toLowerCase();
+        document.execCommand('formatBlock', false, current === 'blockquote' ? 'div' : 'blockquote');
+        break;
+      }
+      case 'clear':
+        document.execCommand('removeFormat');
+        document.execCommand('formatBlock', false, 'div');
+        break;
+      case 'strike':
+        document.execCommand('strikeThrough');
+        break;
+      default:
+        document.execCommand(action, false, null);
+    }
+  });
+}
+
+function applyColor(kind, value) {
+  if (!value) return;
+  withComposeEditor(() => {
+    document.execCommand(kind === 'hilite' ? 'hiliteColor' : 'foreColor', false, value);
+  });
+}
+
+function updateFormatState() {
+  const editor = composeEditor();
+  if (!editor) return;
+  let active = [];
+  try {
+    active = ['bold', 'italic', 'underline', 'strikeThrough', 'insertUnorderedList', 'insertOrderedList'].filter((cmd) => document.queryCommandState(cmd));
+  } catch {
+    active = [];
+  }
+  $$('.fmt-btn[data-fmt]', $('#compose-format')).forEach((btn) => {
+    const cmd = btn.dataset.fmt;
+    const on = active.includes(cmd) || (cmd === 'strike' && active.includes('strikeThrough'));
+    btn.classList.toggle('on', on);
+  });
+}
+
+/* ------------------------------------------------------------- popovers */
+
+const COMPOSE_POPS = ['#send-menu', '#schedule-pop', '#link-pop', '#emoji-pop', '#sign-pop', '#ai-pop'];
+
+function closeComposePops(except = null) {
+  COMPOSE_POPS.forEach((selector) => {
+    const node = $(selector);
+    if (node && node !== except) node.hidden = true;
+  });
+}
+
+function toggleComposePop(selector) {
+  const node = $(selector);
+  const open = node.hidden;
+  closeComposePops(node);
+  node.hidden = !open;
+  if (!open) return;
+  if (selector === '#emoji-pop') renderEmojiPop();
+  if (selector === '#sign-pop') renderSignPop();
+  if (selector === '#ai-pop') renderAiPop();
+  if (selector === '#schedule-pop') {
+    $('#compose-send-at').value = localDatetimeValue(new Date(Date.now() + 60 * 60 * 1000));
+  }
+  if (selector === '#link-pop') {
+    const sel = window.getSelection();
+    const selected = sel && !sel.isCollapsed ? String(sel) : '';
+    $('#link-url').value = /^https?:\/\//i.test(selected) ? selected : '';
+    if (!selected) saveComposeRange();
+    setTimeout(() => $('#link-url').focus(), 30);
+  }
+}
+
+function renderEmojiPop() {
+  $('#emoji-pop').innerHTML = EMOJI_SET.map((emoji) => `<button type="button" data-emoji="${emoji}">${emoji}</button>`).join('');
+}
+
+function insertEmoji(emoji) {
+  withComposeEditor(() => document.execCommand('insertText', false, emoji));
+  closeComposePops();
+}
+
+function renderSignPop() {
+  const configured = state.settings?.compose?.signature || '';
+  const accountSig = currentAccount()?.signature || '';
+  const items = [];
+  if (configured.trim()) items.push({ label: '默认签名', html: signatureHtml(configured) });
+  if (accountSig.trim() && accountSig.trim() !== configured.trim()) {
+    items.push({ label: `账号签名（${currentAccount()?.email || ''}）`, html: signatureHtml(accountSig) });
+  }
+  items.push({ label: '移除正文里的签名', html: '' });
+  const pop = $('#sign-pop');
+  pop._items = items;
+  pop.innerHTML = items.map((item, index) => `<button type="button" data-sign="${index}">${esc(item.label)}</button>`).join('');
+}
+
+function insertSignature(html) {
+  const editor = composeEditor();
+  if (!editor) return;
+  editor.querySelectorAll('.mm-sign').forEach((node) => node.remove());
+  if (!html) {
+    toast('已移除签名', 'ok', 2000);
+    return;
+  }
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  editor.appendChild(template.content.firstElementChild);
+  state.compose.signatureHtml = html;
+  editor.dataset.empty = composeIsEmpty(editor) ? 'true' : 'false';
+}
+
+function renderAiPop() {
+  const pop = $('#ai-pop');
+  pop.innerHTML =
+    '<div class="ai-pop-title">AI 辅助（用你配置的模型）</div>' +
+    AI_COMPOSE_ACTIONS.map((action) => `<button type="button" data-ai-action="${action.id}">${esc(action.label)}</button>`).join('');
+}
+
+function normalizeUrl(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return '';
+  if (/^(https?:|mailto:|tel:)/i.test(value)) return value;
+  if (/^[\w.+-]+@[\w.-]+\.\w+$/.test(value)) return `mailto:${value}`;
+  return `https://${value}`;
+}
+
+function insertLink() {
+  const url = normalizeUrl($('#link-url').value);
+  if (!url) {
+    toast('请填写链接地址', 'error');
+    return;
+  }
+  withComposeEditor((editor) => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) {
+      document.execCommand('insertHTML', false, `<a href="${esc(url)}">${esc(url)}</a>`);
+    } else {
+      document.execCommand('createLink', false, url);
+    }
+    editor.querySelectorAll('a[href]').forEach((link) => {
+      link.setAttribute('target', '_blank');
+      link.setAttribute('rel', 'noopener noreferrer');
+    });
+  });
+  closeComposePops();
+}
+
+const readAsDataUrl = (file) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error(`读取「${file.name}」失败`));
+    reader.readAsDataURL(file);
+  });
+
+async function insertImageFile(file) {
+  if (!file) return;
+  if (file.size > 4 * 1024 * 1024) {
+    toast('内嵌图片请控制在 4 MB 以内，大图建议用附件', 'error', 5000);
+    return;
+  }
+  try {
+    const dataUrl = await readAsDataUrl(file);
+    withComposeEditor(() => {
+      document.execCommand(
+        'insertHTML',
+        false,
+        `<img src="${dataUrl}" alt="${esc(file.name)}" style="max-width:100%;height:auto">`,
+      );
+    });
+  } catch (err) {
+    toast(err.message, 'error', 5000);
+  }
+}
+
+async function composeAi(actionId) {
+  const action = AI_COMPOSE_ACTIONS.find((item) => item.id === actionId);
+  if (!action) return;
+  closeComposePops();
   const hint = $('#compose-ai-hint');
   hint.hidden = false;
-  hint.textContent = '正在润色…';
+  hint.textContent = `${action.label}…`;
   try {
     const out = await api('/ai/compose', {
       method: 'POST',
-      body: { instruction: 'Improve clarity and tone; keep it concise.', subject: $('#compose-subject').value, body },
+      body: { instruction: action.instruction, subject: $('#compose-subject').value, body: composePlainText() },
     });
-    hint.textContent = out.body;
-    hint.dataset.candidate = out.body;
-    hint.insertAdjacentHTML('beforeend', '<div style="margin-top:8px"><button class="mini-btn" data-apply-hint="1">采用这段</button></div>');
+    state.compose.aiCandidate = out.body || '';
+    hint.innerHTML = `<div class="ai-hint-head">${esc(action.label)} · 建议</div><div class="ai-hint-body">${esc(out.body || '')}</div>
+      <div class="pop-actions" style="margin-top:8px">
+        <button type="button" class="btn-ghost" data-ai-adopt="0">放弃</button>
+        <button type="button" class="btn-primary" data-ai-adopt="1">采用</button>
+      </div>`;
   } catch (err) {
     hint.textContent = err.message;
   }
+}
+
+function adoptAiText() {
+  const text = String(state.compose?.aiCandidate || '');
+  if (!text.trim()) return;
+  const editor = composeEditor();
+  const paragraphs = text
+    .replace(/\r\n/g, '\n')
+    .split(/\n{2,}/)
+    .map((block) => `<div>${esc(block).replace(/\n/g, '<br>')}</div>`)
+    .join('');
+  editor.innerHTML = paragraphs + (state.compose.signatureHtml || '') + (state.compose.quoteHtml || '');
+  editor.dataset.empty = 'false';
+  $('#compose-ai-hint').hidden = true;
+  toast('已采用模型给的版本', 'ok', 2400);
+}
+
+/* ----------------------------------------------------------- compose events */
+
+function bindComposeEvents() {
+  const layer = $('#compose');
+  const card = $('#compose-card');
+  const editor = composeEditor();
+
+  $('#btn-compose-close').addEventListener('click', closeCompose);
+  $('#btn-compose-min').addEventListener('click', () => {
+    state.compose.minimized = !state.compose?.minimized;
+    card.classList.toggle('minimized', Boolean(state.compose.minimized));
+    if (state.compose.minimized) closeComposePops();
+  });
+  $('#btn-compose-expand').addEventListener('click', () => {
+    const side = layer.dataset.mode === 'side';
+    layer.dataset.mode = side ? 'modal' : 'side';
+    state.compose.layout = layer.dataset.mode;
+    state.compose.minimized = false;
+    card.classList.remove('minimized');
+    syncComposeChrome();
+  });
+
+  $('#btn-send').addEventListener('click', sendMail);
+  $('#btn-send-menu').addEventListener('click', () => toggleComposePop('#send-menu'));
+  $('#btn-compose-discard').addEventListener('click', discardCompose);
+  $('#btn-format-toggle').addEventListener('click', toggleFormatBar);
+
+  $('#btn-compose-cc').addEventListener('click', () => {
+    const rows = [$('#compose-cc-row'), $('#compose-bcc-row')];
+    const opening = rows[0].hidden;
+    rows.forEach((row) => {
+      row.hidden = !opening;
+    });
+    $('#btn-compose-cc').textContent = opening ? '收起抄送' : '抄送 / 密送';
+    if (opening) $('#compose-cc').focus();
+  });
+
+  // Formatting. `mousedown` is cancelled on the format buttons so the editor
+  // never loses its caret; selects keep normal behaviour and the saved range is
+  // restored before the command runs.
+  const bar = $('#compose-format');
+  bar.addEventListener('mousedown', (event) => {
+    if (event.target.closest('[data-fmt]')) event.preventDefault();
+  });
+  bar.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-fmt]');
+    if (button) applyFormat(button.dataset.fmt);
+  });
+  $('#fmt-font').addEventListener('change', (event) => applyFontFamily(event.target.value));
+  $('#fmt-size').addEventListener('change', (event) => applyFontSize(Number(event.target.value)));
+  $('#fmt-color').addEventListener('input', (event) => applyColor('fore', event.target.value));
+  $('#fmt-highlight').addEventListener('input', (event) => applyColor('hilite', event.target.value));
+
+  // Tools
+  $('#btn-compose-attach').addEventListener('click', () => $('#compose-file').click());
+  $('#btn-compose-image').addEventListener('click', () => $('#compose-image').click());
+  $('#compose-file').addEventListener('change', (event) => {
+    addComposeFiles(event.target.files);
+    event.target.value = '';
+  });
+  $('#compose-image').addEventListener('change', (event) => {
+    insertImageFile(event.target.files?.[0]);
+    event.target.value = '';
+  });
+  $('#btn-compose-link').addEventListener('click', () => toggleComposePop('#link-pop'));
+  $('#btn-compose-emoji').addEventListener('click', () => toggleComposePop('#emoji-pop'));
+  $('#btn-compose-sign').addEventListener('click', () => toggleComposePop('#sign-pop'));
+  $('#btn-compose-ai').addEventListener('click', () => toggleComposePop('#ai-pop'));
+  $('#btn-compose-mic').addEventListener('click', () => startDictation(editor));
+
+  $('#link-pop').addEventListener('click', (event) => {
+    const action = event.target.closest('[data-link-action]')?.dataset.linkAction;
+    if (!action) return;
+    if (action === 'cancel') closeComposePops();
+    else insertLink();
+  });
+  $('#link-url').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      insertLink();
+    }
+  });
+  $('#emoji-pop').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-emoji]');
+    if (button) insertEmoji(button.dataset.emoji);
+  });
+  $('#sign-pop').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-sign]');
+    if (!button) return;
+    const item = ($('#sign-pop')._items || [])[Number(button.dataset.sign)];
+    insertSignature(item ? item.html : '');
+    closeComposePops();
+  });
+  $('#ai-pop').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-ai-action]');
+    if (button) composeAi(button.dataset.aiAction);
+  });
+  $('#compose-ai-hint').addEventListener('click', (event) => {
+    if (event.target.closest('[data-ai-adopt="1"]')) adoptAiText();
+    else if (event.target.closest('[data-ai-adopt="0"]')) $('#compose-ai-hint').hidden = true;
+  });
+
+  $('#send-menu').addEventListener('click', (event) => {
+    const mode = event.target.closest('[data-send-mode]')?.dataset.sendMode;
+    if (!mode) return;
+    if (mode === 'draft') {
+      saveComposeDraft();
+    } else if (mode === 'schedule') {
+      closeComposePops($('#schedule-pop'));
+      $('#schedule-pop').hidden = false;
+      $('#compose-send-at').value = localDatetimeValue(new Date(Date.now() + 60 * 60 * 1000));
+    }
+  });
+  $('#schedule-pop').addEventListener('click', (event) => {
+    const mode = event.target.closest('[data-send-mode]')?.dataset.sendMode;
+    if (mode === 'schedule-cancel') closeComposePops();
+    else if (mode === 'schedule-ok') scheduleCompose();
+  });
+
+  // Editor state: placeholder, discard guard, caret memory.
+  editor.addEventListener('input', () => {
+    editor.dataset.empty = composeIsEmpty(editor) ? 'true' : 'false';
+    $('#btn-compose-discard').disabled = !composeHasAnyContent(editor);
+  });
+  editor.addEventListener('keyup', saveComposeRange);
+  editor.addEventListener('mouseup', saveComposeRange);
+  editor.addEventListener('paste', () => setTimeout(saveComposeRange, 0));
+  editor.addEventListener('keydown', (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+      event.preventDefault();
+      sendMail();
+    }
+  });
+
+  // Drop onto the composer: a lone image goes inline, everything else becomes
+  // an attachment chip.
+  card.addEventListener('dragover', (event) => {
+    event.preventDefault();
+    card.classList.add('dropping');
+  });
+  card.addEventListener('dragleave', (event) => {
+    if (event.target === card) card.classList.remove('dropping');
+  });
+  card.addEventListener('drop', (event) => {
+    event.preventDefault();
+    card.classList.remove('dropping');
+    const files = [...(event.dataTransfer?.files || [])];
+    if (files.length === 1 && files[0].type.startsWith('image/')) insertImageFile(files[0]);
+    else addComposeFiles(files);
+  });
+
+  $('#compose-files').addEventListener('click', (event) => {
+    const remove = event.target.closest('[data-drop-att]');
+    if (!remove) return;
+    state.compose.files.splice(Number(remove.dataset.dropAtt), 1);
+    renderComposeFiles();
+  });
+
+  // A click anywhere else dismisses the popovers.
+  document.addEventListener('click', (event) => {
+    if ($('#compose').hidden) return;
+    if (event.target.closest('.pop') || event.target.closest('.tool-wrap') || event.target.closest('.send-split')) return;
+    closeComposePops();
+  });
 }
 
 /* ----------------------------------------------------------------- settings */
@@ -1456,6 +2265,7 @@ function renderSettings(tab) {
   if (tab === 'models') return renderModelSettings(body);
   if (tab === 'translation') return renderTranslationSettings(body);
   if (tab === 'voice') return renderVoiceSettings(body);
+  if (tab === 'compose') return renderComposeSettings(body);
   if (tab === 'appearance') return renderAppearanceSettings(body);
   return renderAbout(body);
 }
@@ -1550,7 +2360,7 @@ function renderAccountSettings(body) {
           <div class="help">当前是浏览器演示模式，没有本地后端，OAuth 登录不可用；请通过桌面应用（Tauri）使用，届时回调为 <code>http://127.0.0.1:&lt;随机空闲端口&gt;/callback</code>（授权时自动监听）。</div>`}
     </div>
 
-    <h4>IMAP / POP3 登录</h4>
+    <h4>IMAP / POP3 / EWS 登录</h4>
     <div class="grid-2">
       <div class="field">
         <label>服务商</label>
@@ -1560,9 +2370,14 @@ function renderAccountSettings(body) {
       </div>
       <div class="field">
         <label>邮箱地址</label>
-        <input id="acc-email" placeholder="you@example.com" autocomplete="username">
+        <div class="input-with-btn">
+          <input id="acc-email" placeholder="you@your-domain.com" autocomplete="username" spellcheck="false">
+          <button class="mini-btn solid" data-acc-action="discover" title="按 autoconfig / SRV / Exchange / 常见主机名自动探测">自动检测</button>
+        </div>
+        <div class="help">填入任意自有域名邮箱，离开输入框就会自动探测服务器与端口。</div>
       </div>
     </div>
+    <div class="discover-box" id="acc-discover" hidden></div>
     <div class="field">
       <label>密码 / 授权码</label>
       <input id="acc-password" type="password" placeholder="163 / QQ 请用客户端授权码" autocomplete="current-password">
@@ -1571,7 +2386,7 @@ function renderAccountSettings(body) {
     <div class="grid-3">
       <div class="field"><label>IMAP 服务器</label><input id="acc-imap-host" placeholder="imap.example.com"></div>
       <div class="field"><label>端口</label><input id="acc-imap-port" placeholder="993" value="993"></div>
-      <div class="field"><label>传输方式</label>
+      <div class="field"><label>收信协议</label>
         <select id="acc-transport">
           <option value="imap">IMAP</option>
           <option value="pop3">POP3</option>
@@ -1580,13 +2395,29 @@ function renderAccountSettings(body) {
         </select>
       </div>
     </div>
-    <div class="grid-2">
+    <div class="grid-3">
+      <div class="field"><label>POP3 服务器</label><input id="acc-pop3-host" placeholder="pop.example.com"></div>
+      <div class="field"><label>端口</label><input id="acc-pop3-port" placeholder="995" value="995"></div>
+      <div class="field"><label>POP3 加密</label>
+        <select id="acc-pop3-secure">
+          <option value="tls">SSL / TLS（995）</option>
+          <option value="starttls">STARTTLS（110）</option>
+          <option value="plain">不加密</option>
+        </select>
+      </div>
+    </div>
+    <div class="grid-3">
       <div class="field"><label>SMTP 服务器</label><input id="acc-smtp-host" placeholder="smtp.example.com"></div>
       <div class="field"><label>端口</label><input id="acc-smtp-port" placeholder="465" value="465"></div>
+      <div class="field"><label>SMTP 加密</label>
+        <select id="acc-smtp-secure">
+          <option value="tls">SSL / TLS（465）</option>
+          <option value="starttls">STARTTLS（587）</option>
+          <option value="plain">不加密（仅内网中继）</option>
+        </select>
+      </div>
     </div>
-    <label class="switch"><input type="checkbox" id="acc-smtp-plain"><span class="track"></span>
-      <span><span class="label">SMTP 不加密</span><span class="desc">仅用于本机或内网中继（如 MailHog / 内网 Postfix）；公网邮箱不要勾选</span></span></label>
-    <div class="field"><label>EWS 地址（Exchange 专用）</label><input id="acc-ews" placeholder="https://mail.corp.com/EWS/Exchange.asmx"></div>
+    <div class="field"><label>EWS 地址</label><input id="acc-ews" placeholder="https://mail.corp.com/EWS/Exchange.asmx"></div>
     <button class="btn-primary" data-acc-action="create">${icon('plus')}添加账号</button>
 
     <h4>收信与同步</h4>
@@ -1621,12 +2452,158 @@ function renderAccountSettings(body) {
     $('#acc-imap-port').value = p.imap?.port || '';
     $('#acc-smtp-host').value = p.smtp?.host || '';
     $('#acc-smtp-port').value = p.smtp?.port || '';
+    $('#acc-smtp-secure').value = p.smtp?.plain ? 'plain' : p.smtp?.secure === false ? 'starttls' : 'tls';
+    $('#acc-pop3-host').value = p.pop3?.host || '';
+    $('#acc-pop3-port').value = p.pop3?.port || 995;
+    $('#acc-pop3-secure').value = p.pop3?.secure === false ? 'starttls' : 'tls';
     $('#acc-hint').textContent = p.hint || '';
     if (p.capabilities?.includes('ews') && !p.capabilities?.includes('imap')) $('#acc-transport').value = 'ews';
     else $('#acc-transport').value = 'imap';
   };
-  providerSelect?.addEventListener('change', applyPreset);
+  providerSelect?.addEventListener('change', () => {
+    // A manual provider choice invalidates whatever auto-discovery produced.
+    state.discovery = null;
+    state.discoveryEmail = '';
+    $('#acc-discover').hidden = true;
+    applyPreset();
+  });
   applyPreset();
+
+  // Auto-discovery on blur, but never overwrite hosts the user already has
+  // (either typed by hand or filled in by a built-in preset).
+  const emailInput = $('#acc-email');
+  emailInput?.addEventListener('blur', () => {
+    const email = emailInput.value.trim();
+    const domain = email.split('@')[1] || '';
+    if (!domain.includes('.') || state.discoveryEmail === email) return;
+    if ($('#acc-imap-host').value.trim() || $('#acc-pop3-host').value.trim() || $('#acc-ews').value.trim()) return;
+    runDiscover({ auto: true });
+  });
+}
+
+/* -------------------------------------------------- server auto-discovery */
+
+const PROTOCOL_LABELS = { imap: 'IMAP', pop3: 'POP3', ews: 'EWS（Exchange）' };
+const SOURCE_LABELS = {
+  autoconfig: 'Mozilla Autoconfig',
+  srv: 'DNS SRV',
+  exchange: 'Exchange Autodiscover',
+  guess: '主机名探测',
+  none: '未识别',
+};
+
+const protocolLabel = (key) => PROTOCOL_LABELS[key] || key.toUpperCase();
+const sourceLabel = (key) => SOURCE_LABELS[key] || key || '未知';
+
+function levelRow(level) {
+  return `<div class="discover-level ${level.ok ? 'ok' : ''}">
+    <span class="lv">L${level.level}</span>
+    <span class="lv-title">${esc(level.title)}</span>
+    <span class="lv-detail">${esc(level.detail)}</span>
+  </div>`;
+}
+
+async function runDiscover({ auto = false } = {}) {
+  const email = $('#acc-email')?.value.trim() || '';
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+    if (!auto) toast('先填一个完整的邮箱地址，例如 you@your-domain.com', 'error');
+    return;
+  }
+  const box = $('#acc-discover');
+  box.hidden = false;
+  box.innerHTML = `<div class="discover-loading"><span class="spinner"></span>正在探测 autoconfig → DNS SRV → Exchange → 常见主机名…</div>`;
+  try {
+    const result = await api(`/discover?email=${encodeURIComponent(email)}`);
+    state.discovery = result;
+    state.discoveryEmail = email;
+    state.discoveryPick = (result.protocols || [])[0] || '';
+    renderDiscovery(result);
+    if ((result.protocols || []).length) {
+      toast(`已识别 ${result.protocols.map(protocolLabel).join(' / ')}，填好密码即可添加`, 'ok', 4200);
+    } else {
+      toast('没有自动识别到服务器，请手动填写', 'error', 6000);
+    }
+  } catch (err) {
+    box.innerHTML = `<div class="discover-head error">${icon('alert')} ${esc(err.message)}</div>`;
+  }
+}
+
+function renderDiscovery(result) {
+  const box = $('#acc-discover');
+  const protocols = result.protocols || [];
+  const levels = (result.levels || []).map(levelRow).join('');
+  box.hidden = false;
+
+  if (!protocols.length) {
+    box.innerHTML = `
+      <div class="discover-head error">${icon('alert')} 没有自动识别到收信服务器</div>
+      <div class="discover-summary">${esc(result.note || '请手动填写服务器地址，或确认域名已发布 autoconfig / SRV 记录。')}</div>
+      <details class="discover-details"><summary>探测过程</summary>${levels}</details>`;
+    return;
+  }
+
+  const pick = protocols.includes(state.discoveryPick) ? state.discoveryPick : protocols[0];
+  state.discoveryPick = pick;
+  box.innerHTML = `
+    <div class="discover-head">${icon('bolt')} 已自动识别
+      <span class="discover-meta">来源 ${esc(sourceLabel(result.source))} · ${Number(result.elapsedMs) || 0} ms</span>
+    </div>
+    <div class="proto-tabs">
+      ${protocols.map((key) => `<button type="button" class="proto-tab ${key === pick ? 'active' : ''}" data-proto="${esc(key)}">${esc(protocolLabel(key))}</button>`).join('')}
+    </div>
+    <div class="discover-summary">${discoverySummary(result, pick)}</div>
+    <details class="discover-details"><summary>探测过程（4 级）</summary>${levels}</details>`;
+
+  applyDiscovery(pick);
+}
+
+function discoverySummary(result, pick) {
+  const rows = [];
+  const server = result[pick];
+  if (server) {
+    if (pick === 'ews') rows.push(`EWS：${server.url}`);
+    else rows.push(`${protocolLabel(pick)}：${server.host}:${server.port} · ${socketLabel(server)}`);
+  }
+  if (result.smtp) rows.push(`SMTP：${result.smtp.host}:${result.smtp.port} · ${socketLabel(result.smtp)}`);
+  if (result.username) rows.push(`用户名：${result.username}`);
+  return rows.map((line) => `<div>${esc(line)}</div>`).join('');
+}
+
+function socketLabel(server) {
+  if (server.plain) return '不加密';
+  return server.secure ? 'SSL / TLS' : 'STARTTLS';
+}
+
+function applyDiscovery(pick) {
+  const data = state.discovery;
+  if (!data) return;
+  const provider = $('#acc-provider');
+  // Switch to "custom" so the numbers we are about to fill in are authoritative;
+  // assigning `.value` programmatically does not fire `change`, so the preset
+  // handler will not overwrite them.
+  if (provider) provider.value = 'custom';
+
+  if (pick === 'imap' && data.imap) {
+    $('#acc-transport').value = 'imap';
+    $('#acc-imap-host').value = data.imap.host;
+    $('#acc-imap-port').value = data.imap.port;
+  }
+  if (pick === 'pop3' && data.pop3) {
+    $('#acc-transport').value = 'pop3';
+    $('#acc-pop3-host').value = data.pop3.host;
+    $('#acc-pop3-port').value = data.pop3.port;
+    $('#acc-pop3-secure').value = data.pop3.plain ? 'plain' : data.pop3.secure ? 'tls' : 'starttls';
+  }
+  if (pick === 'ews' && data.ews) {
+    $('#acc-transport').value = 'ews';
+    $('#acc-ews').value = data.ews.url;
+  }
+  if (data.smtp) {
+    $('#acc-smtp-host').value = data.smtp.host;
+    $('#acc-smtp-port').value = data.smtp.port;
+    $('#acc-smtp-secure').value = data.smtp.plain ? 'plain' : data.smtp.secure ? 'tls' : 'starttls';
+  }
+  $('#acc-hint').textContent = '服务器地址来自自动探测，只需要填密码 / 授权码即可添加。';
 }
 
 function renderModelSettings(body) {
@@ -1791,6 +2768,33 @@ function renderVoiceSettings(body) {
     </div>
     <div class="notice" style="margin-top:18px">${icon('alert')}
       <span>听写需要 Chrome / Edge；Firefox 与 Safari 支持不完整。</span>
+    </div>`;
+}
+
+function renderComposeSettings(body) {
+  const cfg = state.settings?.compose || {};
+  const accountSig = currentAccount()?.signature || '';
+  body.innerHTML = `
+    <h3>写信</h3>
+    <p class="sub">这里的签名会以纯文本存进本机 settings.json，插入正文时逐行转成 HTML——粘进来的标签不会变成脚本。</p>
+
+    <h4>默认签名</h4>
+    <div class="field">
+      <label>签名档（纯文本，支持多行）</label>
+      <textarea id="compose-signature" rows="5" placeholder="例：\n张三 / 产品部\nMailMuse · https://example.com">${esc(cfg.signature || '')}</textarea>
+      <div class="help">写邮件时自动加在正文下方；工具栏的「签名」按钮可以随时换成账号签名或移除。</div>
+    </div>
+    <div class="row-flex" style="gap:8px;margin:4px 0 18px">
+      <button class="btn-primary" data-compose-action="save-signature">${icon('check')}保存签名</button>
+      <button class="btn-secondary" data-compose-action="insert-signature-now">插入到当前邮件</button>
+      <span class="sub" style="margin:0">${accountSig ? `账号签名：${esc(accountSig.split('\n')[0])}` : '账号未单独设置签名'}</span>
+    </div>
+
+    <h4>编辑器</h4>
+    <label class="switch"><input type="checkbox" id="compose-format-bar" ${cfg.formatBar !== false ? 'checked' : ''}><span class="track"></span>
+      <span><span class="label">默认展开富文本格式工具栏</span><span class="desc">也可以用写信窗口底部的 Aa 按钮随时开关，开关状态会记住</span></span></label>
+    <div class="notice" style="margin-top:14px">${icon('spark')}
+      <span>「定时发送」把邮件排进本机队列（data/scheduled.jsonl），到点由后台发送，关掉窗口、重启应用都不会丢；失败会在界面上提示。</span>
     </div>`;
 }
 
@@ -2096,39 +3100,7 @@ function bindEvents() {
 
   $('#ai-panel-body').addEventListener('click', onAiPanelClick);
 
-  $('#btn-compose-close').addEventListener('click', closeCompose);
-  $('#btn-compose-min').addEventListener('click', () => $('#compose').classList.toggle('minimized'));
-  $('#btn-send').addEventListener('click', sendMail);
-  $('#btn-compose-ai').addEventListener('click', composeAssist);
-  $('#btn-compose-mic').addEventListener('click', () => startDictation($('#compose-body')));
-
-  // Attachments: picker + drag & drop onto the compose window.
-  $('#btn-compose-attach').addEventListener('click', () => $('#compose-file').click());
-  $('#compose-file').addEventListener('change', (event) => {
-    addComposeFiles(event.target.files);
-    event.target.value = '';
-  });
-  const compose = $('#compose');
-  compose.addEventListener('dragover', (event) => {
-    if (!state.compose) return;
-    event.preventDefault();
-    compose.classList.add('dropping');
-  });
-  compose.addEventListener('dragleave', (event) => {
-    if (event.target === compose) compose.classList.remove('dropping');
-  });
-  compose.addEventListener('drop', (event) => {
-    if (!state.compose) return;
-    event.preventDefault();
-    compose.classList.remove('dropping');
-    addComposeFiles(event.dataTransfer?.files);
-  });
-  $('#compose-files').addEventListener('click', (event) => {
-    const remove = event.target.closest('[data-drop-att]');
-    if (!remove) return;
-    state.compose.files.splice(Number(remove.dataset.dropAtt), 1);
-    renderComposeFiles();
-  });
+  bindComposeEvents();
 
   // Attachment preview: fetched as a blob so a stored file can never execute
   // inside the app's origin.
@@ -2165,17 +3137,6 @@ function bindEvents() {
   $('#voice-stop').addEventListener('click', () => {
     voice.recognition?.stop();
     $('#voice-bar').hidden = true;
-  });
-  $('#compose-body').addEventListener('keydown', (event) => {
-    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') sendMail();
-  });
-  $('#compose-ai-hint').addEventListener('click', (event) => {
-    if (event.target.closest('[data-apply-hint]')) {
-      const hint = $('#compose-ai-hint');
-      $('#compose-body').value = hint.dataset.candidate || '';
-      hint.hidden = true;
-      toast('已采用润色后的正文');
-    }
   });
 
   $('#settings-modal').addEventListener('click', (event) => {
@@ -2219,7 +3180,16 @@ function onGlobalKey(event) {
 
   if (event.key === 'Escape') {
     if (!$('#settings-modal').hidden) return closeSettings();
-    if (!$('#compose').hidden && !typing) return closeCompose();
+    if (!$('#compose').hidden) {
+      // First Escape dismisses an open popover, the second one closes (and
+      // stashes) the composer.
+      const openPop = COMPOSE_POPS.map((selector) => $(selector)).find((node) => node && !node.hidden);
+      if (openPop) {
+        closeComposePops();
+        return;
+      }
+      return closeCompose();
+    }
     if ($('#ai-panel') && !$('#ai-panel').hidden && !typing) return closeAiPanel();
   }
   if (typing) return;
@@ -2375,8 +3345,16 @@ async function onAiPanelClick(event) {
     const draft = state.ai.draft;
     if (!draft) return;
     openCompose({ mode: 'reply', thread: state.thread });
-    $('#compose-body').value = draft.body;
+    const editor = composeEditor();
+    const paragraphs = String(draft.body || '')
+      .replace(/\r\n/g, '\n')
+      .split(/\n{2,}/)
+      .map((block) => `<div>${esc(block).replace(/\n/g, '<br>')}</div>`)
+      .join('');
+    editor.innerHTML = paragraphs + (state.compose.signatureHtml || '') + (state.compose.quoteHtml || '');
+    editor.dataset.empty = 'false';
     $('#compose-subject').value = draft.subject;
+    placeCaretAtStart();
     toast('草稿已填入编辑器，发送前请检查');
   }
   if (action === 'copy-draft') {
@@ -2391,6 +3369,13 @@ function onSettingsClick(event) {
   const oauthBtn = event.target.closest('[data-oauth]');
   if (oauthBtn) {
     startOauth(oauthBtn.dataset.oauth);
+    return;
+  }
+  const protoTab = event.target.closest('[data-proto]');
+  if (protoTab) {
+    state.discoveryPick = protoTab.dataset.proto;
+    $$('[data-proto]').forEach((btn) => btn.classList.toggle('active', btn === protoTab));
+    applyDiscovery(protoTab.dataset.proto);
     return;
   }
   const accAction = event.target.closest('[data-acc-action]')?.dataset.accAction;
@@ -2422,6 +3407,35 @@ function onSettingsClick(event) {
   const voiceAction = event.target.closest('[data-voice-action]')?.dataset.voiceAction;
   if (voiceAction) {
     handleVoiceAction(voiceAction);
+    return;
+  }
+  const composeAction = event.target.closest('[data-compose-action]')?.dataset.composeAction;
+  if (composeAction) {
+    handleComposeAction(composeAction);
+  }
+}
+
+async function handleComposeAction(action) {
+  const signature = $('#compose-signature')?.value ?? '';
+  if (action === 'save-signature') {
+    try {
+      state.settings = await saveSettings({
+        compose: { ...(state.settings.compose || {}), signature, formatBar: $('#compose-format-bar')?.checked !== false },
+      });
+      localStorage.removeItem('mailmuse.formatBar');
+      renderComposeSettings($('#settings-body'));
+    } catch {
+      /* saveSettings already surfaced the error */
+    }
+    return;
+  }
+  if (action === 'insert-signature-now') {
+    if ($('#compose').hidden) {
+      toast('先打开一个写信窗口，再插入签名', 'error');
+      return;
+    }
+    insertSignature(signature.trim() ? signatureHtml(signature) : '');
+    toast('已插入签名');
   }
 }
 
@@ -2438,6 +3452,11 @@ function onSettingsChange(event) {
   }
   if (id === 'tr-provider') {
     // keep the key fields visible; the note explains which one is needed
+  }
+  if (id === 'compose-format-bar') {
+    localStorage.removeItem('mailmuse.formatBar');
+    state.settings.compose = { ...(state.settings.compose || {}), formatBar: event.target.checked };
+    saveSettings({ compose: state.settings.compose }).catch(() => {});
   }
 }
 
@@ -2473,6 +3492,10 @@ async function startOauth(provider) {
 }
 
 async function handleAccountAction(action, id) {
+  if (action === 'discover') {
+    runDiscover();
+    return;
+  }
   if (action === 'create') {
     const providerId = $('#acc-provider').value;
     const email = $('#acc-email').value.trim();
@@ -2480,6 +3503,8 @@ async function handleAccountAction(action, id) {
       toast('请填写邮箱地址', 'error');
       return;
     }
+    const smtpSecure = $('#acc-smtp-secure').value;
+    const pop3Secure = $('#acc-pop3-secure').value;
     try {
       const created = await api('/accounts', {
         method: 'POST',
@@ -2491,7 +3516,12 @@ async function handleAccountAction(action, id) {
           imapPort: Number($('#acc-imap-port').value) || undefined,
           smtpHost: $('#acc-smtp-host').value,
           smtpPort: Number($('#acc-smtp-port').value) || undefined,
-          smtpPlain: Boolean($('#acc-smtp-plain')?.checked),
+          smtpSecure: smtpSecure === 'tls',
+          smtpPlain: smtpSecure === 'plain',
+          pop3Host: $('#acc-pop3-host').value,
+          pop3Port: Number($('#acc-pop3-port').value) || undefined,
+          pop3Secure: pop3Secure === 'tls',
+          pop3Plain: pop3Secure === 'plain',
           ewsUrl: $('#acc-ews').value,
           transport: $('#acc-transport').value,
         },

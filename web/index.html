@@ -44,6 +44,23 @@
   <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2L5 13h5l-1 9 8-11h-5l1-9z"/></symbol>
   <symbol id="i-doc" viewBox="0 0 24 24"><path d="M6 3.5h8l4 4V20a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 20V3.5z"/><path d="M14 3.5V8h4"/><path d="M9 13h6M9 16.5h6"/></symbol>
   <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11"/><path d="M7.5 10.5L12 15l4.5-4.5"/><path d="M4.5 19.5h15"/></symbol>
+  <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+  <symbol id="i-expand" viewBox="0 0 24 24"><path d="M9.5 4H4v5.5M14.5 4H20v5.5M9.5 20H4v-5.5M14.5 20H20v-5.5"/></symbol>
+  <symbol id="i-collapse" viewBox="0 0 24 24"><path d="M4 9.5h5.5V4M20 9.5h-5.5V4M4 14.5h5.5V20M20 14.5h-5.5V20"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 8H5V4"/><path d="M5 8a8 8 0 1 1 3.2 9.4"/></symbol>
+  <symbol id="i-redo" viewBox="0 0 24 24"><path d="M15 8h4V4"/><path d="M19 8a8 8 0 1 0-3.2 9.4"/></symbol>
+  <symbol id="i-align-left" viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h13"/></symbol>
+  <symbol id="i-align-center" viewBox="0 0 24 24"><path d="M4 6h16M7 12h10M5.5 18h13"/></symbol>
+  <symbol id="i-align-right" viewBox="0 0 24 24"><path d="M4 6h16M10 12h10M7 18h13"/></symbol>
+  <symbol id="i-list-ul" viewBox="0 0 24 24"><path d="M9 6.5h11M9 12h11M9 17.5h11"/><circle cx="5" cy="6.5" r="1.2"/><circle cx="5" cy="12" r="1.2"/><circle cx="5" cy="17.5" r="1.2"/></symbol>
+  <symbol id="i-list-ol" viewBox="0 0 24 24"><path d="M10 6.5h10M10 12h10M10 17.5h10"/><path d="M4 5.5h1.2V9M3.6 15.4c0-.7.5-1.2 1.2-1.2s1.2.5 1.2 1.1c0 1.3-2.4 1.4-2.4 2.9h2.5"/></symbol>
+  <symbol id="i-indent" viewBox="0 0 24 24"><path d="M4 6h16M10 12h10M10 18h16"/><path d="M4 9.5l3 2.5-3 2.5z"/></symbol>
+  <symbol id="i-outdent" viewBox="0 0 24 24"><path d="M4 6h16M10 12h10M10 18h16"/><path d="M7 9.5L4 12l3 2.5z"/></symbol>
+  <symbol id="i-quote" viewBox="0 0 24 24"><path d="M9 6c-3 1.2-4.5 3.6-4.5 7.2V18h5.4v-5.4H6.3c0-2.1.9-3.4 2.7-4.1z"/><path d="M19.5 6c-3 1.2-4.5 3.6-4.5 7.2V18h5.4v-5.4h-3.6c0-2.1.9-3.4 2.7-4.1z"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10.5 13.5a4.2 4.2 0 0 0 6 0l2.4-2.4a4.2 4.2 0 0 0-6-6l-1.2 1.2"/><path d="M13.5 10.5a4.2 4.2 0 0 0-6 0l-2.4 2.4a4.2 4.2 0 0 0 6 6l1.2-1.2"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="8.6" cy="9.6" r="1.5"/><path d="M4 16.5l4.6-4.2a1.6 1.6 0 0 1 2.2 0l3 2.8 1.8-1.6a1.6 1.6 0 0 1 2.1 0L20.5 16"/></symbol>
+  <symbol id="i-emoji" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M8.8 9.8v.6M15.2 9.8v.6"/><path d="M8.4 14.2a4.6 4.6 0 0 0 7.2 0"/></symbol>
+  <symbol id="i-signature" viewBox="0 0 24 24"><path d="M4 17.5c3.4 0 3.2-8.5 6.2-8.5 1.8 0 1.4 3.6 3.2 3.6 1.4 0 1.9-2.6 3.6-2.6 1.2 0 1.6 1 2.5 1"/><path d="M4 20.5h16"/></symbol>
 </svg>
 
 <header class="topbar">
@@ -174,33 +191,144 @@
   </main>
 </div>
 
-<!-- compose -->
-<div class="compose" id="compose" hidden>
-  <div class="compose-head">
-    <span id="compose-title">新邮件</span>
-    <div class="compose-head-actions">
-      <button class="icon-btn sm" id="btn-compose-ai" title="AI 润色 / 续写"><svg><use href="#i-spark"/></svg></button>
-      <button class="icon-btn sm" id="btn-compose-min" title="收起"><svg class="compose-chevron"><use href="#i-chevron"/></svg></button>
-      <button class="icon-btn sm" id="btn-compose-close" title="关闭"><svg><use href="#i-close"/></svg></button>
+<!-- compose: centred modal by default, dockable to the side, minimisable -->
+<div class="compose-layer" id="compose" data-mode="modal" hidden>
+  <div class="compose-card" id="compose-card">
+    <header class="compose-head">
+      <span class="compose-title" id="compose-title">新邮件</span>
+      <div class="compose-head-actions">
+        <button class="icon-btn sm" id="btn-compose-min" title="最小化"><svg><use href="#i-minus"/></svg></button>
+        <button class="icon-btn sm" id="btn-compose-expand" title="切换全屏 / 侧边窗口"><svg id="compose-expand-icon"><use href="#i-collapse"/></svg></button>
+        <button class="icon-btn sm" id="btn-compose-close" title="关闭"><svg><use href="#i-close"/></svg></button>
+      </div>
+    </header>
+
+    <div class="compose-fields">
+      <div class="compose-field">
+        <label for="compose-to">收件人</label>
+        <input id="compose-to" placeholder="姓名或邮箱，逗号分隔" autocomplete="off" spellcheck="false">
+        <button class="compose-cc-toggle" id="btn-compose-cc" title="添加抄送 / 密送">抄送 / 密送</button>
+      </div>
+      <div class="compose-field" id="compose-cc-row" hidden>
+        <label for="compose-cc">抄送</label>
+        <input id="compose-cc" placeholder="可选" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="compose-field" id="compose-bcc-row" hidden>
+        <label for="compose-bcc">密送</label>
+        <input id="compose-bcc" placeholder="可选" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="compose-field">
+        <label for="compose-subject">主题</label>
+        <input id="compose-subject" placeholder="主题" autocomplete="off">
+      </div>
     </div>
-  </div>
-  <div class="compose-body">
-    <div class="compose-field"><label>收件人</label><input id="compose-to" placeholder="姓名或邮箱，逗号分隔"></div>
-    <div class="compose-field"><label>主题</label><input id="compose-subject" placeholder="主题"></div>
-    <div class="compose-field"><label>抄送</label><input id="compose-cc" placeholder="可选"></div>
-    <textarea id="compose-body" class="compose-text" placeholder="写点什么…（⌘/Ctrl + Enter 发送，麦克风可语音输入）"></textarea>
+
+    <div class="compose-editor-wrap">
+      <div class="compose-editor" id="compose-body" contenteditable="true" role="textbox" aria-multiline="true"
+           data-placeholder="写点什么…（Ctrl / ⌘ + Enter 发送）" spellcheck="true"></div>
+
+      <div class="compose-format" id="compose-format" hidden>
+        <button class="fmt-btn" data-fmt="undo" title="撤销 (Ctrl+Z)"><svg><use href="#i-undo"/></svg></button>
+        <button class="fmt-btn" data-fmt="redo" title="重做 (Ctrl+Y)"><svg><use href="#i-redo"/></svg></button>
+        <span class="fmt-sep"></span>
+        <select class="fmt-select" id="fmt-font" title="字体">
+          <option value="sans">无衬线</option>
+          <option value="serif">衬线</option>
+          <option value="mono">等宽</option>
+          <option value="yahei">微软雅黑</option>
+        </select>
+        <select class="fmt-select" id="fmt-size" title="字号">
+          <option value="13">小</option>
+          <option value="15" selected>正常</option>
+          <option value="19">大</option>
+          <option value="24">特大</option>
+        </select>
+        <span class="fmt-sep"></span>
+        <button class="fmt-btn fmt-letter fmt-b" data-fmt="bold" title="加粗 (Ctrl+B)">B</button>
+        <button class="fmt-btn fmt-letter fmt-i" data-fmt="italic" title="斜体 (Ctrl+I)">I</button>
+        <button class="fmt-btn fmt-letter fmt-u" data-fmt="underline" title="下划线 (Ctrl+U)">U</button>
+        <button class="fmt-btn fmt-letter fmt-s" data-fmt="strike" title="删除线">S</button>
+        <label class="fmt-color" title="文字颜色">A<input type="color" id="fmt-color" value="#202124"></label>
+        <label class="fmt-color fmt-highlight" title="高亮背景色"><i class="hl-swatch"></i><input type="color" id="fmt-highlight" value="#fff475"></label>
+        <span class="fmt-sep"></span>
+        <button class="fmt-btn" data-fmt="justifyLeft" title="左对齐"><svg><use href="#i-align-left"/></svg></button>
+        <button class="fmt-btn" data-fmt="justifyCenter" title="居中"><svg><use href="#i-align-center"/></svg></button>
+        <button class="fmt-btn" data-fmt="justifyRight" title="右对齐"><svg><use href="#i-align-right"/></svg></button>
+        <span class="fmt-sep"></span>
+        <button class="fmt-btn" data-fmt="insertUnorderedList" title="无序列表"><svg><use href="#i-list-ul"/></svg></button>
+        <button class="fmt-btn" data-fmt="insertOrderedList" title="有序列表"><svg><use href="#i-list-ol"/></svg></button>
+        <button class="fmt-btn" data-fmt="outdent" title="减少缩进"><svg><use href="#i-outdent"/></svg></button>
+        <button class="fmt-btn" data-fmt="indent" title="增加缩进"><svg><use href="#i-indent"/></svg></button>
+        <button class="fmt-btn" data-fmt="quote" title="引用块"><svg><use href="#i-quote"/></svg></button>
+        <button class="fmt-btn fmt-clear" data-fmt="clear" title="清除格式">Tx</button>
+      </div>
+    </div>
+
     <div class="compose-files" id="compose-files" hidden></div>
     <div class="compose-ai-hint" id="compose-ai-hint" hidden></div>
-  </div>
-  <input type="file" id="compose-file" multiple hidden>
-  <div class="compose-foot">
-    <button class="send-btn" id="btn-send">发送<svg><use href="#i-send"/></svg></button>
-    <button class="icon-btn sm" id="btn-compose-mic" title="语音输入"><svg><use href="#i-mic"/></svg></button>
-    <button class="icon-btn sm" id="btn-compose-attach" title="添加附件（也可直接拖文件进来）"><svg><use href="#i-attach"/></svg></button>
-    <span class="spacer"></span>
-    <span class="compose-status" id="compose-status"></span>
+
+    <footer class="compose-foot">
+      <div class="send-split">
+        <button class="send-btn" id="btn-send">发送<svg><use href="#i-send"/></svg></button>
+        <button class="send-caret" id="btn-send-menu" title="更多发送选项" aria-haspopup="menu"><svg><use href="#i-chevron"/></svg></button>
+        <div class="pop send-menu" id="send-menu" hidden role="menu">
+          <button type="button" data-send-mode="schedule" role="menuitem">定时发送…</button>
+          <button type="button" data-send-mode="draft" role="menuitem">存为草稿</button>
+        </div>
+        <div class="pop schedule-pop" id="schedule-pop" hidden>
+          <label for="compose-send-at">选择发送时间</label>
+          <input type="datetime-local" id="compose-send-at">
+          <div class="pop-actions">
+            <button type="button" class="btn-ghost" data-send-mode="schedule-cancel">取消</button>
+            <button type="button" class="btn-primary" data-send-mode="schedule-ok">排期</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="compose-tools">
+        <button class="tool-btn tool-aa" id="btn-format-toggle" title="文字格式（Aa）" aria-pressed="true">Aa</button>
+        <span class="tool-sep"></span>
+        <div class="tool-wrap">
+          <button class="tool-btn" id="btn-compose-attach" title="添加附件"><svg><use href="#i-attach"/></svg></button>
+        </div>
+        <div class="tool-wrap">
+          <button class="tool-btn" id="btn-compose-link" title="插入链接"><svg><use href="#i-link"/></svg></button>
+          <div class="pop link-pop" id="link-pop" hidden>
+            <label for="link-url">链接地址</label>
+            <input id="link-url" placeholder="https://example.com" autocomplete="off" spellcheck="false">
+            <div class="pop-actions">
+              <button type="button" class="btn-ghost" data-link-action="cancel">取消</button>
+              <button type="button" class="btn-primary" data-link-action="ok">插入</button>
+            </div>
+          </div>
+        </div>
+        <div class="tool-wrap">
+          <button class="tool-btn tool-emoji" id="btn-compose-emoji" title="插入表情">🙂</button>
+          <div class="pop emoji-pop" id="emoji-pop" hidden></div>
+        </div>
+        <div class="tool-wrap">
+          <button class="tool-btn" id="btn-compose-image" title="插入图片"><svg><use href="#i-image"/></svg></button>
+        </div>
+        <div class="tool-wrap">
+          <button class="tool-btn" id="btn-compose-mic" title="语音输入"><svg><use href="#i-mic"/></svg></button>
+        </div>
+        <div class="tool-wrap">
+          <button class="tool-btn" id="btn-compose-sign" title="插入签名"><svg><use href="#i-signature"/></svg></button>
+          <div class="pop sign-pop" id="sign-pop" hidden></div>
+        </div>
+        <div class="tool-wrap">
+          <button class="tool-btn" id="btn-compose-ai" title="AI 写信 / 润色 / 翻译"><svg><use href="#i-spark"/></svg></button>
+          <div class="pop ai-pop" id="ai-pop" hidden></div>
+        </div>
+      </div>
+
+      <span class="compose-status" id="compose-status"></span>
+      <button class="icon-btn" id="btn-compose-discard" title="放弃草稿"><svg><use href="#i-trash"/></svg></button>
+    </footer>
   </div>
 </div>
+<input type="file" id="compose-file" multiple hidden>
+<input type="file" id="compose-image" accept="image/*" hidden>
 
 <!-- attachment preview -->
 <div class="lightbox" id="lightbox" hidden>
@@ -224,6 +352,7 @@
       <button class="settings-tab" data-tab="models">AI 模型（BYOK）</button>
       <button class="settings-tab" data-tab="translation">翻译</button>
       <button class="settings-tab" data-tab="voice">语音</button>
+      <button class="settings-tab" data-tab="compose">写信</button>
       <button class="settings-tab" data-tab="appearance">外观</button>
       <button class="settings-tab" data-tab="about">关于</button>
     </aside>
