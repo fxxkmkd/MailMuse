@@ -22,7 +22,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::mail::{accounts, ews, imap, mime, providers, smtp, sync};
 use crate::model::{Address, Message, Thread};
 use crate::query::SearchQuery;
-use crate::state::AppState;
+use crate::state::{AppState, PendingOauth, SignInPath};
 use crate::threads;
 use crate::translate;
 use crate::util::{new_id, now_iso};
@@ -178,27 +178,22 @@ pub async fn oauth_start(
     let request = auth::build_auth_request(&body.provider, &redirect, body.login_hint.as_deref())
         .map_err(ApiError::bad)?;
 
-    // `state` and the PKCE verifier travel into the callback task as plain
-    // arguments: they belong to this one sign-in. A process-wide map keyed by
-    // state used to hold them, which meant a stale entry (or a second click)
-    // could make a live callback look forged.
-    let callback_state = request.state.clone();
-    let callback_verifier = request.verifier.clone();
-    let provider = body.provider.clone();
-    let callback_redirect = redirect.clone();
+    // This sign-in's `state`, PKCE verifier and redirect URI are registered as
+    // one unit. The loopback task needs them, and so does the paste box, which
+    // has no other route to the verifier once the browser is the one holding
+    // the code. A second click replaces the entry instead of adding to it, so a
+    // stale sign-in can never answer for the live one.
+    let pending = Arc::new(PendingOauth::new(
+        body.provider.clone(),
+        request.state.clone(),
+        request.verifier.clone(),
+        redirect.clone(),
+    ));
+    state.begin_oauth(pending.clone());
     let state_arc = state.inner().clone();
     let app_for_callback = app.clone();
     tokio::spawn(async move {
-        run_oauth_callback(
-            app_for_callback,
-            state_arc,
-            loopback,
-            provider,
-            callback_redirect,
-            callback_state,
-            callback_verifier,
-        )
-        .await;
+        run_oauth_callback(app_for_callback, state_arc, loopback, pending).await;
     });
 
     // Open the system browser from the backend. `opener` goes through
@@ -217,6 +212,157 @@ pub async fn oauth_start(
 
 /// How long a sign-in may wait for the browser before the port is released.
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Finish a sign-in from a callback URL the user copied out of the browser.
+///
+/// The loopback redirect is the normal path, but it is also the fragile one: a
+/// local firewall can drop the connection, a browser (or an extension, or a
+/// proxy that rewrites `localhost`) can refuse to follow the redirect, and the
+/// user is then left staring at a `localhost` tab while the app waits out its
+/// three minutes and gives up. Everything needed is already visible in that tab,
+/// so this command trades the pasted URL for a token along exactly the same code
+/// path the listener uses, and shuts the listener down instead of letting it
+/// expire.
+///
+/// `state` is checked against the live sign-in, not against anything the caller
+/// supplies: the paste box is a convenience, not a way to inject a code from
+/// some other session.
+#[tauri::command]
+pub async fn oauth_complete_manual(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+    callback_url: String,
+) -> ApiResult<Value> {
+    let pending = state.current_oauth().ok_or_else(|| {
+        ApiError::bad(
+            "当前没有进行中的登录。请先点一次「使用 Google / Microsoft 登录」，\
+             等浏览器地址栏变成 http://localhost:… 开头后，再把整条链接粘贴到这里。",
+        )
+    })?;
+
+    if pending.expired(CALLBACK_TIMEOUT) {
+        // The port is already released and the code's own lifetime is nearly
+        // spent: pretending to retry would only fail one layer deeper.
+        state.end_oauth(&pending);
+        pending.complete_elsewhere();
+        return Err(ApiError::bad(
+            "这次登录已经超过 3 分钟，授权码通常已失效。请回到应用重新点一次登录，再把新链接粘贴过来。",
+        ));
+    }
+
+    let callback = parse_request_target(&manual_request_target(&callback_url));
+    let route = redirect_path(&pending.provider);
+    if !callback.route_matches(route) {
+        let expected = if route == "/" {
+            "根路径（http://localhost:端口/…）".to_string()
+        } else {
+            format!("{route} 路径")
+        };
+        return Err(ApiError::bad(format!(
+            "这条链接不像是这次登录的回调地址，它的路径应为{expected}。\
+             请确认复制的是授权完成后浏览器地址栏里那条 http://localhost:… 开头的链接。"
+        )));
+    }
+
+    let Callback { code, state: got_state, error, error_description, .. } = callback;
+
+    if got_state.as_deref() != Some(pending.state.as_str()) {
+        return Err(ApiError::bad(
+            "链接里的 state 与当前这次登录不一致：多半是复制了更早一次登录的地址，或中间又点过一次登录。\
+             请重新点一次登录，再粘贴它给出的那条链接。",
+        ));
+    }
+
+    if let Some(err) = error {
+        let detail = match error_description {
+            Some(description) if !description.is_empty() => format!("{err}：{description}"),
+            _ => err,
+        };
+        // The provider refused this attempt: nothing can complete it, so stop
+        // the listener rather than letting the UI wait out the budget. The
+        // command's own error is where the user is looking, so no event here.
+        state.end_oauth(&pending);
+        pending.complete_elsewhere();
+        return Err(ApiError::bad(detail));
+    }
+
+    let Some(code) = code else {
+        return Err(ApiError::bad(
+            "这条链接里既没有 code 也没有 error，不像授权服务器给出的回调地址。请重新点一次登录。",
+        ));
+    };
+
+    if !pending.claim(SignInPath::Manual) {
+        return Err(ApiError::bad(
+            "这次登录已经由浏览器的自动回调完成了，不需要再粘贴。账号列表随即会自动刷新。",
+        ));
+    }
+
+    match finish_sign_in(&state, &pending.provider, &code, &pending.verifier, &pending.redirect_uri).await {
+        Ok(email) => {
+            state.end_oauth(&pending);
+            // Release the port now: the abandoned browser tab then gets
+            // "connection refused", which is the honest answer for a link that
+            // has already been used.
+            pending.complete_elsewhere();
+            crate::mail::idle::ensure(&state);
+            focus_main_window(&app);
+            let _ = app.emit(
+                "oauth:complete",
+                json!({ "ok": true, "email": email, "provider": pending.provider }),
+            );
+            Ok(json!({ "ok": true, "email": email }))
+        }
+        Err(err) => {
+            // Same shape as the listener's failure: the sign-in is over, and the
+            // paste box is what shows the reason.
+            state.end_oauth(&pending);
+            pending.complete_elsewhere();
+            Err(ApiError::bad(err))
+        }
+    }
+}
+
+/// Reduce a pasted callback URL to the origin-form target a listener would have
+/// seen.
+///
+/// Users paste what the browser shows — `http://localhost:52341/callback?…` for
+/// Google, `http://localhost:52341/?…` for Microsoft — and often retype it
+/// without the scheme or without the slash before the query, because that is
+/// how the registration itself reads. Only path and query carry meaning here,
+/// so the authority is dropped rather than re-parsed: the port of that sign-in
+/// is already gone by the time anyone resorts to pasting.
+fn manual_request_target(url: &str) -> String {
+    let trimmed = url.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() {
+        return "/".to_string();
+    }
+
+    let had_scheme = trimmed.contains("://");
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let (authority, tail) = match after_scheme.find(|c: char| matches!(c, '/' | '?' | '#')) {
+        Some(index) => (&after_scheme[..index], &after_scheme[index..]),
+        None => (after_scheme, ""),
+    };
+
+    // `localhost`, `127.0.0.1`, `[::1]:52341`, `host:port` — all of these are an
+    // authority. A path such as `/callback?…` has neither a colon nor a dot, so
+    // it stays part of the path.
+    let authority_is_host = had_scheme
+        || authority.eq_ignore_ascii_case("localhost")
+        || authority.contains(':')
+        || authority.contains('.');
+    if !authority_is_host {
+        return if trimmed.starts_with('/') { trimmed.to_string() } else { format!("/{trimmed}") };
+    }
+
+    let tail = tail.split('#').next().unwrap_or("");
+    match tail.strip_prefix('?') {
+        Some(query) => format!("/?{query}"),
+        None if tail.is_empty() => "/".to_string(),
+        None => tail.to_string(),
+    }
+}
 
 /// The loopback listeners one sign-in waits on.
 ///
@@ -309,7 +455,8 @@ impl Loopback {
     }
 }
 
-/// Serve the loopback callback until the real redirect arrives.
+/// Serve the loopback callback until the real redirect arrives — or until the
+/// user finishes the same sign-in by pasting the URL.
 ///
 /// A browser does not send exactly one request to a loopback URL: alongside the
 /// redirect it fires `/favicon.ico`, sometimes an empty preconnect, and — for
@@ -323,57 +470,104 @@ async fn run_oauth_callback(
     app: tauri::AppHandle,
     state: Arc<AppState>,
     listener: Loopback,
-    provider: String,
-    redirect_uri: String,
-    expected_state: String,
-    verifier: String,
+    pending: Arc<PendingOauth>,
 ) {
     let deadline = tokio::time::Instant::now() + CALLBACK_TIMEOUT;
-    // Borrowed once, outside the loop: the exchange future must own the code it
-    // receives but may borrow the rest for the lifetime of this task.
-    let app_state: &AppState = &state;
-    let provider_ref = &provider;
-    let verifier_ref = &verifier;
-    let redirect_ref = &redirect_uri;
     // Microsoft answers on `/`, Google on `/callback`: the route check is part
     // of the handshake, not a generic "any path with a code" rule.
-    let expected = ExpectedCallback { path: redirect_path(&provider), state: &expected_state };
+    let expected = ExpectedCallback { path: redirect_path(&pending.provider), state: &pending.state };
+    // Set when the paste box finished the sign-in: the port is dead weight from
+    // that moment, and no timeout message must follow a success.
+    let mut finished_elsewhere = false;
+
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
             break;
         }
-        let Ok(Ok((stream, _))) = tokio::time::timeout(left, listener.accept()).await else {
+        // Two ways out of the wait: a connection, or a paste that already
+        // completed the exchange. `biased` keeps the completion check first, so
+        // a finished sign-in cannot be resurrected by a late favicon request.
+        let accepted = tokio::select! {
+            biased;
+            () = pending.finished() => None,
+            result = tokio::time::timeout(left, listener.accept()) => Some(result),
+        };
+        let Some(accepted) = accepted else {
+            finished_elsewhere = true;
             break;
         };
+        let Ok(Ok((stream, _))) = accepted else {
+            break;
+        };
+
+        let state_for_finish = state.clone();
+        let pending_for_finish = pending.clone();
         let outcome = handle_callback_connection(stream, &expected, Some(&app), |code| async move {
-            finish_sign_in(app_state, provider_ref, &code, verifier_ref, redirect_ref).await
+            // A paste may have won the race between `accept` and this call.
+            if !pending_for_finish.claim(SignInPath::Loopback) {
+                return Err("这次登录已经完成，账号列表随即会刷新。".to_string());
+            }
+            finish_sign_in(
+                &state_for_finish,
+                &pending_for_finish.provider,
+                &code,
+                &pending_for_finish.verifier,
+                &pending_for_finish.redirect_uri,
+            )
+            .await
         })
         .await;
 
         if let Outcome::Done(result) = outcome {
-            match result {
-                Ok(email) => {
-                    let _ = app.emit("oauth:complete", json!({ "ok": true, "email": email, "provider": provider }));
-                    // New account: pick up IDLE immediately instead of next launch.
-                    crate::mail::idle::ensure(&state);
-                }
-                Err(error) => {
-                    let _ = app.emit("oauth:complete", json!({ "ok": false, "provider": provider, "error": error }));
+            // Whoever claimed the exchange reports it. When the paste box
+            // claimed first it has already emitted, and a second event would
+            // turn a success into an error toast a moment later.
+            if pending.owner() != Some(SignInPath::Manual) {
+                match result {
+                    Ok(email) => {
+                        let _ = app.emit(
+                            "oauth:complete",
+                            json!({ "ok": true, "email": email, "provider": pending.provider }),
+                        );
+                        // New account: pick up IDLE immediately instead of next launch.
+                        crate::mail::idle::ensure(&state);
+                    }
+                    Err(error) => {
+                        let _ = app.emit(
+                            "oauth:complete",
+                            json!({ "ok": false, "provider": pending.provider, "error": error }),
+                        );
+                    }
                 }
             }
+            state.end_oauth(&pending);
             return;
         }
     }
 
+    state.end_oauth(&pending);
+    if finished_elsewhere {
+        return;
+    }
+    // A paste may have finished the sign-in between the last accept and the
+    // deadline; its own message already went out, so the timeout must not
+    // arrive after the success and call it a failure.
+    if pending.owner() == Some(SignInPath::Manual) {
+        return;
+    }
+
     // Nothing arrived: say why, instead of leaving the UI spinning forever.
-    let label = auth::client_for(&provider).map_or("OAuth", |client| client.label);
+    let label = auth::client_for(&pending.provider).map_or("OAuth", |client| client.label);
     let _ = app.emit(
         "oauth:complete",
         json!({
             "ok": false,
-            "provider": provider,
-            "error": format!("{label} 授权超时：3 分钟内没有收到浏览器回调。请确认浏览器没有拦截跳转，然后重新点一次登录。"),
+            "provider": pending.provider,
+            "error": format!(
+                "{label} 授权超时：3 分钟内没有收到浏览器回调。请确认浏览器没有拦截跳转；\
+                 若地址栏已经变成 http://localhost:… 开头，把整条链接粘贴到「浏览器卡住未自动返回」里也能完成登录。"
+            ),
         }),
     );
 }
@@ -463,10 +657,12 @@ const REQUEST_LINE_TIMEOUT: Duration = Duration::from_millis(500);
 /// answered with `204` — and a 204 keeps Chrome on the consent page. This loops
 /// over the buffered reader until the terminating `\n`, with a per-read timeout
 /// so a preconnect cannot park the listener.
-async fn read_request_line(stream: &mut tokio::net::TcpStream) -> Option<String> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+async fn read_request_line<R>(reader: &mut R) -> Option<String>
+where
+    R: tokio::io::AsyncBufRead + tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
-    let mut reader = BufReader::new(&mut *stream);
     let mut line: Vec<u8> = Vec::with_capacity(512);
     loop {
         // `take` bounds what one round can append, so a peer that never sends
@@ -474,7 +670,7 @@ async fn read_request_line(stream: &mut tokio::net::TcpStream) -> Option<String>
         let room = MAX_REQUEST_LINE.saturating_sub(line.len()) as u64;
         let read = tokio::time::timeout(
             REQUEST_LINE_TIMEOUT,
-            (&mut reader).take(room).read_until(b'\n', &mut line),
+            (&mut *reader).take(room).read_until(b'\n', &mut line),
         )
         .await;
         match read {
@@ -499,6 +695,66 @@ async fn read_request_line(stream: &mut tokio::net::TcpStream) -> Option<String>
         line.pop();
     }
     Some(String::from_utf8_lossy(&line).trim().to_string())
+}
+
+/// Read and discard the rest of the HTTP request head.
+///
+/// Chrome sends the whole redirect — request line plus headers — in one burst,
+/// so by the time the request line has been read the remainder is already
+/// sitting in the socket's receive buffer (or in the shared `BufReader`).
+/// Closing a socket with unread data makes Winsock answer with a RST rather than
+/// a FIN, and a RST arriving right after the response can make Chrome discard
+/// the document it just received and stay on the consent page — the exact shape
+/// of "the tab only moves once the app gives up". Draining first is what makes
+/// the FIN land cleanly.
+///
+/// It reads through the *same* buffered reader as the request line: a private
+/// reader would already have swallowed those bytes, and the drain would then sit
+/// out its timeout on every request.
+///
+/// Bounded in both directions: at most 16 KiB total, and at most 100 ms per
+/// read, so a browser that dribbles headers (or opens a preconnect and says
+/// nothing) cannot hold the handshake.
+async fn drain_request_headers<R>(reader: &mut R)
+where
+    R: tokio::io::AsyncBufRead + tokio::io::AsyncRead + Unpin,
+{
+    /// A request head larger than this is not something a browser produces for
+    /// a loopback redirect; stop reading rather than buffering it.
+    const MAX_HEADER_BYTES: usize = 16 * 1024;
+    /// Long enough for a header block that is already in flight, short enough
+    /// that a silent keeps-alive socket does not delay the response.
+    const READ_TIMEOUT: Duration = Duration::from_millis(100);
+
+    use tokio::io::AsyncReadExt;
+
+    let mut seen: Vec<u8> = Vec::with_capacity(256);
+    let mut buf = [0u8; 1024];
+    while seen.len() < MAX_HEADER_BYTES {
+        match tokio::time::timeout(READ_TIMEOUT, reader.read(&mut buf)).await {
+            // Peer closed, idle, or a read error: nothing more is coming.
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+            Ok(Ok(n)) => {
+                seen.extend_from_slice(&buf[..n]);
+                if headers_are_complete(&seen) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Whether `head` already contains the blank line that ends the header section.
+///
+/// The request line was consumed together with its own CRLF, so an empty header
+/// section arrives as a bare `\r\n` — checking only for `\r\n\r\n` would then
+/// wait out the timeout on every header-less request.
+fn headers_are_complete(head: &[u8]) -> bool {
+    let contains = |needle: &[u8]| head.windows(needle.len()).any(|window| window == needle);
+    head.starts_with(b"\r\n")
+        || head.starts_with(b"\n")
+        || contains(b"\r\n\r\n")
+        || contains(b"\n\n")
 }
 
 /// Parse a request target the way RFC 9112 §3.2 splits it: path, then query.
@@ -568,7 +824,21 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
-    let Some(request_line) = read_request_line(&mut stream).await else {
+    // One buffered reader for both steps: the request line and the headers
+    // arrive together, and a second reader would lose whatever the first one
+    // had already pulled in — leaving nothing to drain and a timeout to pay.
+    let request_line = {
+        let mut reader = tokio::io::BufReader::new(&mut stream);
+        let line = read_request_line(&mut reader).await;
+        if line.is_some() {
+            // Empty the receive buffer before answering: a close with unread
+            // data is a RST on Windows, and a RST can make Chrome throw away the
+            // very page that was supposed to take it off the consent screen.
+            drain_request_headers(&mut reader).await;
+        }
+        line
+    };
+    let Some(request_line) = request_line else {
         return Outcome::KeepWaiting; // preconnect, or a socket that died early
     };
 
@@ -706,8 +976,14 @@ fn escape_html(text: &str) -> String {
 /// makes the browser leave the consent page, so the bytes must be on the wire
 /// before the socket goes away — and `Connection: close` tells the browser not
 /// to wait for a keep-alive request it will never send.
+///
+/// `shutdown` half-closes (FIN) rather than aborting, and the short read that
+/// follows waits for the browser to close its end. Without that wait the socket
+/// can be torn down while the peer still has bytes in flight, and Windows
+/// reports that to the browser as `ECONNRESET` — which Chrome surfaces as a
+/// navigation error, discarding the 200 OK it had already received.
 async fn respond(stream: &mut tokio::net::TcpStream, status: u16, body: &str) {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let reason = match status {
         200 => "OK",
         204 => "No Content",
@@ -726,8 +1002,16 @@ async fn respond(stream: &mut tokio::net::TcpStream, status: u16, body: &str) {
     // Best-effort: the response is already complete, so a failing peer must not
     // change the outcome of the handshake.
     let _ = stream.flush().await;
+    // FIN, not RST.
     let _ = stream.shutdown().await;
+    // Let the browser finish reading and close its side; capped so a client that
+    // never closes costs 150 ms, not the rest of the sign-in.
+    let mut sink = [0u8; 64];
+    let _ = tokio::time::timeout(LINGER_TIMEOUT, stream.read(&mut sink)).await;
 }
+
+/// How long `respond` waits for the peer to close after the response is sent.
+const LINGER_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Bring the main window back to the foreground after the browser hands the
 /// code back.
@@ -1829,6 +2113,89 @@ pub async fn stats(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Value> {
 mod callback_tests {
     use super::*;
 
+    /// A pasted URL is what the browser shows, which is not always the same
+    /// string the provider sent: the scheme may be retyped away, and Microsoft's
+    /// root redirect has no slash before its query. All of these have to reduce
+    /// to the target the listener would have received.
+    #[test]
+    fn a_pasted_url_reduces_to_the_request_target() {
+        assert_eq!(
+            manual_request_target("http://localhost:52341/callback?state=AbC&code=4%2F0Ab"),
+            "/callback?state=AbC&code=4%2F0Ab"
+        );
+        // Microsoft: the registration is the bare origin, so the slash before
+        // the query is optional — both forms are the same resource.
+        assert_eq!(
+            manual_request_target("http://localhost:52341/?code=M.C516&state=AbC"),
+            "/?code=M.C516&state=AbC"
+        );
+        assert_eq!(
+            manual_request_target("http://localhost:52341?code=M.C516&state=AbC"),
+            "/?code=M.C516&state=AbC"
+        );
+        // Scheme dropped, and the IPv6 spelling of loopback.
+        assert_eq!(
+            manual_request_target("localhost:52341/callback?code=x"),
+            "/callback?code=x"
+        );
+        assert_eq!(manual_request_target("http://[::1]:52341/callback?code=x"), "/callback?code=x");
+        // Already origin-form (someone pasted the path from DevTools).
+        assert_eq!(manual_request_target("/callback?code=x"), "/callback?code=x");
+        assert_eq!(manual_request_target("callback?code=x"), "/callback?code=x");
+        // Copied with the browser's own quoting, plus a fragment that a server
+        // would never see.
+        assert_eq!(
+            manual_request_target("\"http://localhost:52341/callback?code=x#frag\""),
+            "/callback?code=x"
+        );
+        assert_eq!(manual_request_target("http://localhost:52341"), "/");
+        assert_eq!(manual_request_target("   "), "/");
+    }
+
+    /// The header terminator is easy to get wrong when the request line has
+    /// already eaten its own CRLF: header-less requests look like a bare `\r\n`.
+    #[test]
+    fn the_header_terminator_is_recognised_in_every_shape() {
+        assert!(headers_are_complete(b"\r\n"), "no headers at all");
+        assert!(headers_are_complete(b"\n"));
+        assert!(!headers_are_complete(b"Host: localhost\r\n"));
+        assert!(headers_are_complete(b"Host: localhost\r\n\r\n"));
+        assert!(!headers_are_complete(b"Host: localhost\r\nAccept: text/html\r\n"));
+        assert!(headers_are_complete(b"Host: localhost\r\nAccept: text/html\r\n\r\n"));
+        assert!(headers_are_complete(b"Host: localhost\n\n"));
+    }
+
+    /// The paste box and the listener can reach the exchange at the same time;
+    /// only one of them may spend the code.
+    #[test]
+    fn only_one_path_may_exchange_a_code() {
+        use crate::state::{PendingOauth, SignInPath};
+        let pending = PendingOauth::new("google", "state", "verifier", "http://localhost:1/callback");
+
+        assert_eq!(pending.owner(), None);
+        assert!(pending.claim(SignInPath::Manual));
+        // The browser arriving a millisecond later must not try again.
+        assert!(!pending.claim(SignInPath::Loopback));
+        assert_eq!(pending.owner(), Some(SignInPath::Manual));
+
+        // And the other way round.
+        let other = PendingOauth::new("google", "state", "verifier", "http://localhost:1/callback");
+        assert!(other.claim(SignInPath::Loopback));
+        assert!(!other.claim(SignInPath::Manual));
+        assert_eq!(other.owner(), Some(SignInPath::Loopback));
+    }
+
+    /// A sign-in that has outlived the listener's budget can no longer buy a
+    /// token, so the paste box refuses it with an explanation instead of
+    /// failing inside the provider's response.
+    #[test]
+    fn an_old_sign_in_is_reported_as_expired() {
+        use crate::state::PendingOauth;
+        let pending = PendingOauth::new("google", "state", "verifier", "http://localhost:1/callback");
+        assert!(!pending.expired(CALLBACK_TIMEOUT));
+        assert!(pending.expired(Duration::ZERO));
+    }
+
     /// Route and payload are separate questions. What must never happen is a
     /// request on the *registered* path being classed as noise and answered
     /// `204` — Chrome keeps the consent page on a 204, which is exactly the
@@ -2287,6 +2654,14 @@ mod wire_args {
         email: String,
     }
 
+    /// `oauth_complete_manual(callback_url)` binds one scalar parameter by name.
+    /// The frontend sends it as `callbackUrl`, which is what Tauri looks up.
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WithCallbackUrl {
+        callback_url: String,
+    }
+
     #[derive(Deserialize, Serialize)]
     #[serde(rename_all = "camelCase")]
     struct PatchBody {
@@ -2366,6 +2741,8 @@ mod wire_args {
 
         match command {
             "oauth_start" => parse::<OauthStart>(wrapped("body")?, command),
+            // Flat arguments: `{ callbackUrl: "http://localhost:…" }`.
+            "oauth_complete_manual" => parse::<WithCallbackUrl>(args.clone(), command),
             "set_window_theme" => {
                 // The command takes a bare `String`, so the payload is flat.
                 let theme = args

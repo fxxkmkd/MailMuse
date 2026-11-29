@@ -819,6 +819,13 @@ export const DEMO = {
             ? 'http://localhost:<随机空闲端口>'
             : 'http://localhost:<随机空闲端口>/callback',
       }),
+      // Demo mode has no loopback listener either, so the manual-paste fallback
+      // only proves the UI path (input → toast). The real command validates the
+      // pasted URL against the live sign-in.
+      'oauth/complete-manual': ({ body }) => {
+        if (!body?.callbackUrl) throw new Error('请粘贴浏览器地址栏里的回调链接');
+        return { ok: true, email: ME.email };
+      },
       'accounts/:id': ({ method, body }) => {
         if (method === 'PATCH') return { ...ACCOUNT, displayName: body?.displayName || ACCOUNT.displayName };
         if (method === 'DELETE') return { ok: true };

@@ -51,6 +51,16 @@ export const calls = [
 
   // `app.js` passes `provider` in the URL for these two, not in `query`.
   ['/oauth/start?provider=google'],
+  // Fallback path: the user pastes the callback URL the browser is showing.
+  [
+    '/oauth/complete-manual',
+    {
+      method: 'POST',
+      body: {
+        callbackUrl: 'http://localhost:52341/callback?state=AbC123&iss=https%3A%2F%2Faccounts.google.com&code=4%2F0Ab_c-1',
+      },
+    },
+  ],
   ['/ai/models?provider=openai'],
 
   [

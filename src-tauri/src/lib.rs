@@ -197,6 +197,7 @@ pub fn run() {
             api::bootstrap,
             api::set_window_theme,
             api::oauth_start,
+            api::oauth_complete_manual,
             api::list_accounts,
             api::create_account,
             api::patch_account,

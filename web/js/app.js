@@ -2475,6 +2475,18 @@ function renderAccountSettings(body) {
         <span>使用 Microsoft 登录<span class="small">Outlook / Microsoft 365 · ${channelOf('microsoft')}</span></span>
       </button>
     </div>
+    <details class="oauth-manual">
+      <summary>浏览器卡住未自动返回？手动粘贴回调链接</summary>
+      <div class="field">
+        <label for="oauth-manual-url">浏览器地址栏里那条 <code>http://localhost:…</code> 链接</label>
+        <div class="row-flex" style="gap:8px;margin:0">
+          <input id="oauth-manual-url" placeholder="http://localhost:52341/callback?state=…&code=…" autocomplete="off" spellcheck="false">
+          <button class="btn-secondary" data-acc-action="oauth-manual">${icon('check')}完成登录</button>
+        </div>
+        <div class="help">先点上面的登录按钮，等浏览器地址栏变成 <code>http://localhost:…</code> 开头后，把整条地址复制到这里。
+        链接里的 state 必须对应刚才那次登录（3 分钟内有效）；过期了请重新点一次登录。</div>
+      </div>
+    </details>
     <div class="field" style="margin-top:12px">
       ${isTauri
         ? `<label>OAuth 回调</label>
@@ -3305,6 +3317,13 @@ function bindEvents() {
   });
   $('#settings-body').addEventListener('click', onSettingsClick);
   $('#settings-body').addEventListener('change', onSettingsChange);
+  // 手动粘贴回调链接：回车即提交。输入框是动态渲染的，所以用事件委托。
+  $('#settings-body').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && event.target.id === 'oauth-manual-url') {
+      event.preventDefault();
+      completeManualOauth();
+    }
+  });
 
   // OAuth popup listener
   window.addEventListener('message', (event) => {
@@ -3633,7 +3652,39 @@ async function startOauth(provider) {
   }
 }
 
+/**
+ * Fallback for a browser that never follows the loopback redirect.
+ *
+ * The normal path is: browser → `http://localhost:<port>/callback` → the app
+ * exchanges the code and emits `oauth:complete`. When that redirect is blocked
+ * (firewall, extension, a proxy rewriting `localhost`), the address bar still
+ * holds the whole callback — so the user pastes it and the backend trades it for
+ * a token along exactly the same path, then releases the listener.
+ */
+async function completeManualOauth() {
+  const input = $('#oauth-manual-url');
+  const callbackUrl = input?.value.trim() || '';
+  if (!callbackUrl) {
+    toast('请先粘贴浏览器地址栏里的 http://localhost:… 链接', 'error', 7000);
+    return;
+  }
+  try {
+    const done = await api('/oauth/complete-manual', { method: 'POST', body: { callbackUrl } });
+    if (input) input.value = '';
+    input?.closest('details')?.removeAttribute('open');
+    // 桌面版由 `oauth:complete` 事件统一提示并刷新账号，避免同一次登录弹两次；
+    // 演示模式没有事件通道，这里补一条提示。
+    if (runtime.demo) toast(`已连接 ${done?.email || '账号'}（演示数据）`, 'ok', 5200);
+  } catch (err) {
+    toast(err.message, 'error', 9000);
+  }
+}
+
 async function handleAccountAction(action, id) {
+  if (action === 'oauth-manual') {
+    completeManualOauth();
+    return;
+  }
   if (action === 'discover') {
     runDiscover();
     return;

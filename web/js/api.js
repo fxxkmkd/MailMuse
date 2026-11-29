@@ -61,6 +61,13 @@ export function toCommand(path, { method = 'GET', body, query } = {}) {
 
     // oauth
     'oauth/start': ['oauth_start', { body: { provider: q.provider, loginHint: q.loginHint } }],
+    // Fallback for a browser that never follows the redirect: the user pastes
+    // the `http://localhost:…` URL from the address bar. The parameter is
+    // `callbackUrl` because the Rust side declares `callback_url`.
+    'oauth/complete-manual': [
+      'oauth_complete_manual',
+      { callbackUrl: body?.callbackUrl ?? q.callbackUrl },
+    ],
 
     // accounts (GET /accounts → list_accounts, POST → create_account)
     accounts: [

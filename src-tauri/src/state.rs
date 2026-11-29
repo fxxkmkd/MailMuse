@@ -1,18 +1,23 @@
 //! Process-wide state: settings, storage, HTTP client.
 //!
 //! In the Tauri build there is no long-lived HTTP server, so `base_url` and the
-//! static `web_dir` are gone. The OAuth `state` and PKCE verifier deliberately
-//! live nowhere in here: they are arguments of the one callback task that owns
-//! them (`api::oauth_start`), so a second sign-in — or a stale entry from five
-//! minutes ago — can never invalidate a live one. Real-time push to the UI goes
-//! through `AppHandle::emit` instead of an SSE stream, but the internal broadcast
+//! static `web_dir` are gone. Real-time push to the UI goes through
+//! `AppHandle::emit` instead of an SSE stream, but the internal broadcast
 //! channel is kept so IDLE watchers and sync tasks can fan out one event to
 //! every interested listener without each holding an `AppHandle`.
+//!
+//! The one piece of sign-in data that does live here is [`PendingOauth`]: the
+//! loopback task and the "paste the callback URL" command are two ways into the
+//! same handshake, and the paste box has no way to learn the PKCE verifier from
+//! a closed-over argument. It is one slot, replaced on every new `oauth_start`,
+//! so a stale sign-in can never shadow a live one — and it is claimed exactly
+//! once, so the two paths cannot both exchange the same code.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::settings::SettingsStore;
 use crate::store::Store;
@@ -36,6 +41,117 @@ pub struct AppState {
     /// second call, locking the account out until re-login. Uses a tokio mutex
     /// so the guard can be held across the async `auth::refresh` call.
     pub refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The sign-in currently waiting for a code — at most one.
+    pending_oauth: Mutex<Option<Arc<PendingOauth>>>,
+}
+
+/// Which door a code came through.
+///
+/// Recorded on the pending sign-in because the two paths have to behave
+/// differently afterwards: whoever claims the exchange reports it to the UI, and
+/// the loser must stay silent instead of turning a success into an error toast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInPath {
+    /// The browser delivered the redirect to the loopback listener.
+    Loopback,
+    /// The user pasted the callback URL into the app.
+    Manual,
+}
+
+impl SignInPath {
+    fn code(self) -> u8 {
+        match self {
+            Self::Loopback => 1,
+            Self::Manual => 2,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Loopback),
+            2 => Some(Self::Manual),
+            _ => None,
+        }
+    }
+}
+
+/// One sign-in in flight: everything the code exchange needs, plus a way to stop
+/// the listener.
+///
+/// It has to be shared (`Arc`) because three places touch it: the loopback task
+/// that is still holding the port, the paste command, and the cleanup that
+/// forgets it. `claim` makes the exchange a single-owner operation — a user who
+/// pastes the URL while the browser is also delivering it would otherwise create
+/// two accounts from one code, and the provider rejects the second exchange with
+/// an opaque `invalid_grant`.
+pub struct PendingOauth {
+    pub provider: String,
+    /// The `state` minted for this authorize request, and only this one.
+    pub state: String,
+    /// The PKCE verifier matching the `code_challenge` that was sent.
+    pub verifier: String,
+    /// Byte-identical to the `redirect_uri` in the authorize request; Entra
+    /// compares the whole string and rejects any drift.
+    pub redirect_uri: String,
+    pub created_at: Instant,
+    /// 0 = unclaimed, 1 = loopback, 2 = paste box.
+    owner: AtomicU8,
+    /// Wakes the loopback task so it drops the port instead of waiting out the
+    /// remaining budget.
+    finish: tokio::sync::Notify,
+}
+
+impl PendingOauth {
+    pub fn new(
+        provider: impl Into<String>,
+        state: impl Into<String>,
+        verifier: impl Into<String>,
+        redirect_uri: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            state: state.into(),
+            verifier: verifier.into(),
+            redirect_uri: redirect_uri.into(),
+            created_at: Instant::now(),
+            owner: AtomicU8::new(0),
+            finish: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Become the one path allowed to exchange the code.
+    ///
+    /// `compare_exchange` rather than a plain store: exactly one caller wins,
+    /// even when the browser redirect and a paste land in the same millisecond.
+    pub fn claim(&self, path: SignInPath) -> bool {
+        self.owner
+            .compare_exchange(0, path.code(), Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Who claimed the exchange, if anyone.
+    pub fn owner(&self) -> Option<SignInPath> {
+        SignInPath::from_code(self.owner.load(Ordering::Acquire))
+    }
+
+    /// Whether this sign-in is older than the listener's own budget, i.e. the
+    /// port is gone and a pasted URL can no longer be traded for a token.
+    pub fn expired(&self, budget: Duration) -> bool {
+        self.created_at.elapsed() > budget
+    }
+
+    /// Wait until either path finishes the sign-in.
+    ///
+    /// Cancel-safe: `Notify` stores one permit, so a completion that happens
+    /// between two loops is still observed.
+    pub async fn finished(&self) {
+        self.finish.notified().await;
+    }
+
+    /// Tell the loopback task to stop: the sign-in is done elsewhere.
+    pub fn complete_elsewhere(&self) {
+        self.finish.notify_one();
+    }
 }
 
 impl AppState {
@@ -60,7 +176,33 @@ impl AppState {
             events,
             idle_accounts: Mutex::new(HashSet::new()),
             refresh_locks: Mutex::new(HashMap::new()),
+            pending_oauth: Mutex::new(None),
         })
+    }
+
+    /// Remember a new sign-in, replacing whatever was waiting before.
+    ///
+    /// Replacing rather than queueing is deliberate: two sign-ins cannot share
+    /// one loopback port, and an older entry would only ever produce a `state`
+    /// mismatch against the window the user is actually looking at.
+    pub fn begin_oauth(&self, pending: Arc<PendingOauth>) {
+        *self.pending_oauth.lock().unwrap_or_else(|e| e.into_inner()) = Some(pending);
+    }
+
+    /// The sign-in waiting for a code right now, if any.
+    pub fn current_oauth(&self) -> Option<Arc<PendingOauth>> {
+        self.pending_oauth.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Forget `pending` — but only if it is still the current sign-in.
+    ///
+    /// The identity check matters: a task that times out three minutes late
+    /// must not clear the slot a fresh sign-in just filled.
+    pub fn end_oauth(&self, pending: &Arc<PendingOauth>) {
+        let mut slot = self.pending_oauth.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, pending)) {
+            *slot = None;
+        }
     }
 
     /// Acquire (or lazily create) the per-account mutex that serialises OAuth
