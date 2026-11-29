@@ -82,16 +82,66 @@ function relativeTime(iso) {
   return fmtDate(iso);
 }
 
-/** Allowlist-ish sanitizer for rendered email HTML. */
-function sanitize(html) {
+/* ----------------------------------------------------- email HTML rendering */
+
+/**
+ * Scrub an email's CSS. `<style>` blocks are kept (newsletters and corporate
+ * signatures are built almost entirely out of them), but the handful of
+ * declarations that can execute or escape the frame are neutralised.
+ */
+function sanitizeCss(css) {
+  return String(css || '')
+    .replace(/@import[^;]*;?/gi, '')
+    .replace(/expression\s*\(/gi, 'none(')
+    .replace(/url\(\s*['"]?\s*(javascript|vbscript|data:text\/html)[^)]*\)/gi, 'none')
+    .replace(/(behavior|-moz-binding)\s*:[^;}]*;?/gi, '')
+    .replace(/position\s*:\s*fixed/gi, 'position:static');
+}
+
+/** Attributes that are always removed: scripts, inline handlers, form targets. */
+const DANGEROUS_ATTR = /^(on[a-z-]+|srcdoc|formaction|ping|xlink:href|http-equiv)$/i;
+
+/**
+ * Turn a message body into a self-contained, inert HTML document.
+ *
+ * The document is rendered inside `<iframe sandbox="allow-same-origin">`, so
+ * the mail's own `<style>`/`<table width align bgcolor>` layout survives while
+ * its scripts cannot run and its CSS cannot leak into the app shell. Getting
+ * this wrong is what made IMAP mail look "broken" next to EWS: the old
+ * `sanitize()` stripped every `<style>` element and the table attributes that
+ * carry the entire layout of a newsletter.
+ */
+function emailDocument(html) {
   const doc = new DOMParser().parseFromString(html || '', 'text/html');
-  doc.querySelectorAll('script,style,iframe,object,embed,link,meta,form').forEach((n) => n.remove());
+
+  // Anything that can execute, navigate the frame, or load remote resources
+  // implicitly. `link` would pull remote stylesheets, `meta` could redirect,
+  // `base` would rewrite every relative URL.
+  doc
+    .querySelectorAll('script,iframe,frame,frameset,object,embed,applet,link,meta,base,form,input,button,textarea,select,option')
+    .forEach((node) => node.remove());
+
+  const styleBlocks = [];
+  doc.querySelectorAll('style').forEach((node) => {
+    styleBlocks.push(sanitizeCss(node.textContent));
+    node.remove(); // re-injected into <head> once, below
+  });
+
   doc.querySelectorAll('*').forEach((node) => {
     for (const attr of [...node.attributes]) {
       const name = attr.name.toLowerCase();
-      if (name.startsWith('on')) node.removeAttribute(attr.name);
-      if ((name === 'href' || name === 'src') && /^\s*(javascript|data:text\/html)/i.test(attr.value)) {
+      if (DANGEROUS_ATTR.test(name)) {
         node.removeAttribute(attr.name);
+        continue;
+      }
+      if ((name === 'href' || name === 'src' || name === 'srcset' || name === 'background') &&
+          /^\s*(javascript|vbscript|data:text\/html)/i.test(attr.value)) {
+        node.removeAttribute(attr.name);
+        continue;
+      }
+      // Inline `style="..."` gets the same scrub as the stylesheet.
+      if (name === 'style' && /expression\s*\(|javascript:/i.test(attr.value)) {
+        node.setAttribute(attr.name, sanitizeCss(attr.value));
       }
     }
     if (node.tagName === 'A') {
@@ -99,7 +149,88 @@ function sanitize(html) {
       node.setAttribute('rel', 'noopener noreferrer');
     }
   });
-  return doc.body.innerHTML;
+
+  // Body-level colours (`<body bgcolor=…>`) are part of the message design.
+  const bg = doc.body.getAttribute('bgcolor');
+  const bodyBackground = bg && /^[#a-z0-9(),.%\s-]+$/i.test(bg) ? `body{background:${bg} !important}` : '';
+
+  // Mail is authored for a light canvas: render it on white with dark text,
+  // like every other desktop client. Inheriting the app's dark theme would put
+  // light-grey text on white for any message that does not set its own colour.
+  const base = `
+    html{background:#fff;color-scheme:light;overflow-x:auto}
+    body{margin:0;padding:2px 0;background:#fff;color:#202124;
+      font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+      overflow-wrap:anywhere;word-break:break-word}
+    img{max-width:100%;height:auto}
+    table{max-width:100%;border-collapse:collapse}
+    a{color:#0b57d0}
+    blockquote{margin:10px 0;padding:6px 0 6px 14px;border-left:3px solid rgba(128,128,128,.35);color:inherit;opacity:.85}
+    pre{white-space:pre-wrap;overflow-wrap:anywhere}
+  `;
+
+  return [
+    '<!doctype html><html><head><meta charset="utf-8">',
+    `<style>${base}</style>`,
+    styleBlocks.length ? `<style>${styleBlocks.join('\n')}</style>` : '',
+    bodyBackground ? `<style>${bodyBackground}</style>` : '',
+    '</head><body>',
+    doc.body.innerHTML,
+    '</body></html>',
+  ].join('');
+}
+
+/** Size a mail frame to its content. `contentDocument` can be replaced when
+ *  the srcdoc finishes loading, so it is re-read on every call. */
+function fitEmailFrame(frame) {
+  const doc = frame.contentDocument;
+  if (!doc?.body) return;
+  const height = Math.max(doc.documentElement?.scrollHeight || 0, doc.body.scrollHeight || 0);
+  if (height > 0 && Math.abs(height + 2 - parseFloat(frame.style.height || '0')) > 1) {
+    frame.style.height = `${height + 2}px`;
+  }
+}
+
+/** Route link clicks to the browser and keep the height in sync with images. */
+function wireEmailFrame(frame) {
+  const doc = frame.contentDocument;
+  if (!doc?.body) return;
+  // Clicks do not bubble out of a frame, so the document-level link handler in
+  // bindEvents() never sees them: install one inside the frame. A new document
+  // is created for each srcdoc load, so this never stacks up.
+  doc.addEventListener('click', (event) => {
+    const link = event.target.closest?.('a[href]');
+    if (!link) return;
+    event.preventDefault();
+    const href = link.getAttribute('href') || '';
+    if (/^(https?:|mailto:|tel:)/i.test(href)) openExternal(href);
+  });
+
+  fitEmailFrame(frame);
+  doc.querySelectorAll('img').forEach((img) => {
+    if (!img.complete) img.addEventListener('load', () => fitEmailFrame(frame), { once: true, passive: true });
+  });
+  requestAnimationFrame(() => fitEmailFrame(frame));
+  setTimeout(() => fitEmailFrame(frame), 300);
+
+  // Late layout (web fonts, images without dimensions) keeps changing the
+  // height; observe the document root instead of guessing more timeouts.
+  if (typeof ResizeObserver === 'function' && !frame.dataset.observed) {
+    frame.dataset.observed = '1';
+    const observer = new ResizeObserver(() => fitEmailFrame(frame));
+    observer.observe(doc.documentElement);
+  }
+}
+
+function fitEmailFrames(root = document) {
+  $$('iframe.email-frame', root).forEach((frame) => {
+    if (frame.dataset.wired === '1') return;
+    frame.dataset.wired = '1';
+    // `srcdoc` parses asynchronously and swaps contentDocument under us, so the
+    // frame must be re-measured (and re-wired) on its load event.
+    frame.addEventListener('load', () => wireEmailFrame(frame));
+    wireEmailFrame(frame);
+  });
 }
 
 const plainText = (html) => {
@@ -107,20 +238,61 @@ const plainText = (html) => {
   return doc.body.textContent || '';
 };
 
-/** Open a URL in the system default browser, never inside the app window. */
-function openExternal(url) {
+/**
+ * Open a URL in the system default browser, never inside the app window.
+ *
+ * Returns whether a browser was actually launched. The Tauri dialog/opener
+ * plugins both ship an IIFE that patches globals, but `window.open` inside
+ * WebView2 can silently do nothing, so the plugin API is tried first and the
+ * raw IPC command second. Callers that care can surface a "copy this link"
+ * fallback when both fail.
+ */
+async function openExternal(url) {
   if (isTauri) {
-    // The opener plugin is exposed as a Tauri command (its JS API is an ES
-    // module we deliberately don't bundle), so call it through `invoke`.
+    const viaApi = TAU?.opener?.openUrl;
+    if (typeof viaApi === 'function') {
+      try {
+        await viaApi(url);
+        return true;
+      } catch (err) {
+        console.warn('[mailmuse] opener.openUrl 失败，改用 IPC', err);
+      }
+    }
     const invoke = TAU?.core?.invoke;
     if (invoke) {
-      invoke('plugin:opener|open_url', { url })
-        .then(() => {})
-        .catch(() => {});
-      return;
+      try {
+        await invoke('plugin:opener|open_url', { url });
+        return true;
+      } catch (err) {
+        console.warn('[mailmuse] plugin:opener|open_url 失败', err);
+      }
+    }
+    return false;
+  }
+  const win = window.open(url, '_blank', 'noopener,noreferrer');
+  return Boolean(win);
+}
+
+/**
+ * Ask the user before a destructive action.
+ *
+ * `window.confirm` cannot be used here: the Tauri dialog plugin replaces it
+ * with an **async** function that returns a Promise, and a Promise is always
+ * truthy — so `if (!confirm(...)) return;` silently let every delete through.
+ * `dialog.ask` resolves to a real boolean; the browser build falls back to the
+ * native confirm, awaited in case it is the patched variant.
+ */
+async function askConfirm(message, { title = '请确认', kind = 'warning' } = {}) {
+  const ask = TAU?.dialog?.ask;
+  if (isTauri && typeof ask === 'function') {
+    try {
+      return Boolean(await ask(message, { title, kind }));
+    } catch (err) {
+      console.warn('[mailmuse] 原生确认框不可用，回退到 confirm', err);
     }
   }
-  window.open(url, '_blank', 'noopener,noreferrer');
+  const answer = window.confirm(message);
+  return answer instanceof Promise ? Boolean(await answer) : Boolean(answer);
 }
 
 /** Decode a base64 data envelope into a Blob (typed from its MIME). */
@@ -572,13 +744,16 @@ function renderThread() {
 
   $('#quick-reply').hidden = false;
   $('#btn-speak').classList.remove('on');
+  // Sandboxed frames have no intrinsic height: size them to their content
+  // once the browser has parsed the srcdoc documents.
+  requestAnimationFrame(() => fitEmailFrames($('#thread-messages')));
 }
 
 function messageCard(m, expanded) {
   const fromMe = m.from?.email === currentAccount()?.email;
   const toLine = (m.to || []).map((a) => a.name || a.email).join('、');
   const body = m.html
-    ? `<div class="email-html">${sanitize(m.html)}</div>`
+    ? `<iframe class="email-frame" sandbox="allow-same-origin" title="邮件正文" data-msg-frame="${esc(m.id)}" srcdoc="${esc(emailDocument(m.html))}"></iframe>`
     : `<div class="email-text">${esc(m.text)}</div>`;
   return `<article class="message-card ${expanded ? 'expanded' : ''}" data-message="${esc(m.id)}">
     <header class="message-head">
@@ -1289,8 +1464,13 @@ function renderAccountSettings(body) {
   // OAuth 回调：桌面版在发起授权时才绑定一个随机空闲的本地回环端口，启动时
   // 并不存在一个「固定回调地址」可以展示，所以绝不渲染后端给的占位串
   // （形如 `http://127.0.0.1:/callback`，端口为空），只给用户明确的说明文案。
-  const oauthGoogle = state.capabilities?.oauthGoogle;
-  const oauthMs = state.capabilities?.oauthMicrosoft;
+  // OAuth 凭据现在保存在 settings.json 里，界面上直接填即可；环境变量只作兜底，
+  // 所以这两个开关要同时看「刚保存的设置」和启动时的 capability。
+  const oauthCfg = state.settings?.oauth || {};
+  const oauthGoogle = Boolean(String(oauthCfg.googleClientId || '').trim()) || Boolean(state.capabilities?.oauthGoogle);
+  const oauthMs = Boolean(String(oauthCfg.microsoftClientId || '').trim()) || Boolean(state.capabilities?.oauthMicrosoft);
+  const googleSecretSaved = Boolean(oauthCfg.googleClientSecret?.configured);
+  const msSecretSaved = Boolean(oauthCfg.microsoftClientSecret?.configured);
   // MAPI 探测改为用户意图驱动（点测试/添加时才探测），启动时不再自动弹窗。
   // 这里只做「已可用 / 不可用 / 未检测」三态展示，选项始终可选，让用户能主动触发探测。
   const mapiReady = Boolean(state.capabilities?.mapi);
@@ -1324,21 +1504,48 @@ function renderAccountSettings(body) {
       .join('') || '<div class="notice">还没有账号。下面可以用 OAuth 或 IMAP 授权码登录。</div>'}
 
     <h4>OAuth 一键登录</h4>
+    <p class="sub" style="margin-top:0">填入自己申请的 OAuth 客户端 ID 即可启用下方按钮，凭据保存在本机 data/settings.json，不会上传。桌面应用请把客户端类型建成「桌面应用 / 移动应用」，重定向 URI 登记 <code>http://127.0.0.1</code>（回环端口允许变化）。</p>
+    <div class="grid-2">
+      <div class="field">
+        <label>Google Client ID</label>
+        <input id="oauth-google-id" placeholder="xxxxx.apps.googleusercontent.com" autocomplete="off" spellcheck="false" value="${esc(oauthCfg.googleClientId || '')}">
+      </div>
+      <div class="field">
+        <label>Google Client Secret（可选）</label>
+        <input id="oauth-google-secret" type="password" autocomplete="off"
+          placeholder="${googleSecretSaved ? '已保存，留空则不修改' : '桌面应用通常不需要'}">
+      </div>
+    </div>
+    <div class="grid-2">
+      <div class="field">
+        <label>Microsoft Client ID</label>
+        <input id="oauth-ms-id" placeholder="00000000-0000-0000-0000-000000000000" autocomplete="off" spellcheck="false" value="${esc(oauthCfg.microsoftClientId || '')}">
+      </div>
+      <div class="field">
+        <label>Microsoft Client Secret（可选）</label>
+        <input id="oauth-ms-secret" type="password" autocomplete="off"
+          placeholder="${msSecretSaved ? '已保存，留空则不修改' : '公共客户端可不填'}">
+      </div>
+    </div>
+    <div class="row-flex" style="gap:8px;margin:4px 0 16px">
+      <button class="btn-secondary" data-acc-action="save-oauth">${icon('check')}保存 OAuth 凭据</button>
+      <span class="sub" style="margin:0">${oauthGoogle ? '✓ Google 已配置' : 'Google 未配置'} · ${oauthMs ? '✓ Microsoft 已配置' : 'Microsoft 未配置'}</span>
+    </div>
     <div class="oauth-row">
       <button class="oauth-btn" data-oauth="google" ${oauthGoogle ? '' : 'disabled'}>
         <span class="logo" style="background:#ea4335">G</span>
-        <span>使用 Google 登录<span class="small">${oauthGoogle ? 'Gmail / Workspace，OAuth2 + PKCE' : '需设置 GOOGLE_CLIENT_ID'}</span></span>
+        <span>使用 Google 登录<span class="small">${oauthGoogle ? 'Gmail / Workspace，OAuth2 + PKCE' : '请先填写上方 Google Client ID'}</span></span>
       </button>
       <button class="oauth-btn" data-oauth="microsoft" ${oauthMs ? '' : 'disabled'}>
         <span class="logo" style="background:#0f6cbd">M</span>
-        <span>使用 Microsoft 登录<span class="small">${oauthMs ? 'Outlook / Microsoft 365' : '需设置 MICROSOFT_CLIENT_ID'}</span></span>
+        <span>使用 Microsoft 登录<span class="small">${oauthMs ? 'Outlook / Microsoft 365' : '请先填写上方 Microsoft Client ID'}</span></span>
       </button>
     </div>
     <div class="field" style="margin-top:12px">
       ${isTauri
         ? `<label>OAuth 回调</label>
           <div class="help"><code>http://127.0.0.1:&lt;随机空闲端口&gt;/callback</code>（授权时自动监听）：点击上方登录按钮后，应用会临时绑定一个本地回环空闲端口接收回调，完成后立即释放，无需手工配置。
-          在 Google Cloud Console / Azure AD 里把 OAuth 客户端建成「桌面应用」类型，重定向 URI 登记 <code>http://127.0.0.1</code>（回环端口允许变化）。</div>`
+          授权页面会由应用直接调用系统默认浏览器打开；若没有自动弹出，可复制上面登记的回调说明自行排查默认浏览器设置。</div>`
         : `<label>OAuth 回调</label>
           <div class="help">当前是浏览器演示模式，没有本地后端，OAuth 登录不可用；请通过桌面应用（Tauri）使用，届时回调为 <code>http://127.0.0.1:&lt;随机空闲端口&gt;/callback</code>（授权时自动监听）。</div>`}
     </div>
@@ -1681,6 +1888,11 @@ function writableSettings(settings) {
     delete cfg.keyConfigured;
     delete cfg.keyHint;
   }
+  // OAuth secrets come back as {configured, hint}; an omitted secret means
+  // "keep the saved one", exactly like the AI keys.
+  for (const key of ['googleClientSecret', 'microsoftClientSecret']) {
+    if (out.oauth?.[key] && typeof out.oauth[key] === 'object') delete out.oauth[key];
+  }
   return out;
 }
 
@@ -1691,6 +1903,9 @@ async function saveSettings(patch) {
   }
   if (patch?.ai?.providers) {
     merged.ai.providers = { ...state.settings.ai.providers, ...patch.ai.providers };
+  }
+  if (patch?.oauth) {
+    merged.oauth = { ...state.settings.oauth, ...patch.oauth };
   }
   try {
     const data = await api('/settings', { method: 'PUT', body: writableSettings(merged) });
@@ -2227,16 +2442,33 @@ function onSettingsChange(event) {
 }
 
 async function startOauth(provider) {
+  const label = provider === 'google' ? 'Google' : 'Microsoft';
+  const idField = provider === 'google' ? '#oauth-google-id' : '#oauth-ms-id';
+  const savedId = provider === 'google' ? state.settings?.oauth?.googleClientId : state.settings?.oauth?.microsoftClientId;
+  const enabled = provider === 'google' ? state.capabilities?.oauthGoogle : state.capabilities?.oauthMicrosoft;
+  if (!String(savedId || '').trim() && !enabled) {
+    // Explicit feedback beats a button that looks clickable and does nothing.
+    toast(`请先填写并保存 ${label} Client ID`, 'error', 6000);
+    const field = $(idField);
+    if (field) {
+      openSettings('accounts');
+      field.focus();
+    }
+    return;
+  }
   try {
     const data = await api(`/oauth/start?provider=${encodeURIComponent(provider)}`);
     if (!data?.url) throw new Error('后端没有返回授权地址');
-    // Tauri: open the provider in the system browser. The backend binds a
-    // one-shot loopback listener and `emit`s `oauth:complete` (listened to in
-    // startEvents) the moment the redirect lands — no in-app navigation.
-    openExternal(data.url);
-    toast('已在浏览器打开授权页面，完成后会自动返回', 'ok', 5200);
+    // The backend already calls ShellExecute and reports whether it worked;
+    // only fall back to the webview opener when it did not.
+    const opened = data.opened === true ? true : await openExternal(data.url);
+    if (!opened) {
+      toast(`无法自动打开浏览器，请手动访问：${data.url}`, 'error', 12000);
+      return;
+    }
+    toast('已在默认浏览器打开授权页面，完成后会自动返回', 'ok', 5200);
   } catch (err) {
-    toast(err.message, 'error', 7000);
+    toast(err.message, 'error', 8000);
   }
 }
 
@@ -2315,12 +2547,49 @@ async function handleAccountAction(action, id) {
     }
     return;
   }
+  if (action === 'save-oauth') {
+    const googleClientId = $('#oauth-google-id')?.value.trim() || '';
+    const microsoftClientId = $('#oauth-ms-id')?.value.trim() || '';
+    const googleClientSecret = $('#oauth-google-secret')?.value.trim() || '';
+    const microsoftClientSecret = $('#oauth-ms-secret')?.value.trim() || '';
+    try {
+      const data = await saveSettings({
+        oauth: { googleClientId, microsoftClientId, googleClientSecret, microsoftClientSecret },
+      });
+      state.settings = data;
+      // The backend reads the ids from settings immediately, so the capability
+      // flags (and therefore the login buttons) can be updated in place.
+      state.capabilities = {
+        ...state.capabilities,
+        oauthGoogle: Boolean(String(data.oauth?.googleClientId || '').trim()),
+        oauthMicrosoft: Boolean(String(data.oauth?.microsoftClientId || '').trim()),
+      };
+      renderAccountSettings($('#settings-body'));
+      toast(
+        googleClientId || microsoftClientId
+          ? 'OAuth 凭据已保存，现在可以点击下方按钮登录'
+          : '已清空 OAuth 凭据',
+        'ok',
+      );
+    } catch (err) {
+      toast(`保存失败：${err.message}`, 'error', 6000);
+    }
+    return;
+  }
   if (action === 'delete') {
-    if (!confirm('移除这个账号？本地缓存的邮件也会被删除。')) return;
+    const account = state.accounts.find((a) => a.id === id);
+    const confirmed = await askConfirm(
+      `确定要移除 ${account?.email || '该账号'} 及其本地缓存数据吗？\n删除后需要重新登录才能恢复。`,
+      { title: '确认移除账号', kind: 'warning' },
+    );
+    // No await on the dialog = the Promise is truthy = the account was gone
+    // before the user could answer. This guard is the whole point of `askConfirm`.
+    if (!confirmed) return;
     try {
       await api(`/accounts/${id}`, { method: 'DELETE' });
       toast('账号已移除');
       await refreshBootstrap();
+      if (!$('#settings-modal')?.hidden) renderAccountSettings($('#settings-body'));
     } catch (err) {
       toast(err.message, 'error');
     }

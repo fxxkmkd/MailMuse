@@ -50,6 +50,9 @@ impl AppState {
     pub fn new(data_dir: PathBuf) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&data_dir)?;
         let settings = SettingsStore::load(&data_dir);
+        // Publish the OAuth client ids saved in settings before anything can
+        // start a sign-in or refresh a token.
+        crate::auth::apply_settings(&settings.get().oauth);
         let store = Store::open(data_dir.clone());
         let http = reqwest::Client::builder()
             .user_agent("MailMuse/0.1 (+https://github.com/your-org/mailmuse)")

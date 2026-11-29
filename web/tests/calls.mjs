@@ -103,6 +103,15 @@ export const calls = [
         translation: { provider: 'google', targetLang: 'zh-CN', autoTranslate: false, keys: { google: 'k' } },
         voice: { language: 'zh-CN', rate: 1, pitch: 1, autoSpeak: false, dictationLanguage: 'zh-CN' },
         sync: { initialLimit: 500, markReadOnOpen: true, fetchHtml: true, idle: true },
+        // OAuth client ids are entered in the settings UI and stored here, so
+        // the backend must accept every one of these keys (env vars are only a
+        // fallback now).
+        oauth: {
+          googleClientId: '1234-abcd.apps.googleusercontent.com',
+          googleClientSecret: 'gsecret',
+          microsoftClientId: '00000000-0000-0000-0000-000000000000',
+          microsoftClientSecret: 'msecret',
+        },
       },
     },
   ],

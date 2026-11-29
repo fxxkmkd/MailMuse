@@ -210,6 +210,24 @@ impl Default for SyncSettings {
     }
 }
 
+/// OAuth client credentials entered in the settings UI.
+///
+/// They live here rather than in environment variables because a desktop user
+/// installing an MSI has no practical way to set `GOOGLE_CLIENT_ID` for the
+/// process the shell starts. `auth.rs` reads this first and falls back to the
+/// environment so CI / power users can still inject one.
+///
+/// A client id is not a secret (it travels in every authorize URL), so the
+/// public view returns it verbatim; the secret is masked like any other key.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OauthSettings {
+    pub google_client_id: String,
+    pub google_client_secret: String,
+    pub microsoft_client_id: String,
+    pub microsoft_client_secret: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -218,6 +236,7 @@ pub struct Settings {
     pub translation: TranslationSettings,
     pub voice: VoiceSettings,
     pub sync: SyncSettings,
+    pub oauth: OauthSettings,
 }
 
 /* --------------------------------------------------------------- persistence */
@@ -315,6 +334,16 @@ impl SettingsStore {
         if next.translation.provider.is_empty() {
             next.translation.provider = old.translation.provider.clone();
         }
+
+        // Client ids are echoed to the UI, so an empty value means the user
+        // cleared it on purpose. Secrets are never echoed, so empty keeps the
+        // saved one (same rule as the AI keys above).
+        if next.oauth.google_client_secret.is_empty() {
+            next.oauth.google_client_secret = old.oauth.google_client_secret.clone();
+        }
+        if next.oauth.microsoft_client_secret.is_empty() {
+            next.oauth.microsoft_client_secret = old.oauth.microsoft_client_secret.clone();
+        }
         next
     }
 
@@ -359,6 +388,14 @@ impl SettingsStore {
             },
             "voice": s.voice,
             "sync": s.sync,
+            "oauth": {
+                // Verbatim: a client id is public by design and the form has to
+                // show what is saved so it can be edited or cleared.
+                "googleClientId": s.oauth.google_client_id,
+                "microsoftClientId": s.oauth.microsoft_client_id,
+                "googleClientSecret": secret(&s.oauth.google_client_secret),
+                "microsoftClientSecret": secret(&s.oauth.microsoft_client_secret),
+            },
         })
     }
 

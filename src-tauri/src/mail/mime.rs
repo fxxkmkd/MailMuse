@@ -1,9 +1,16 @@
 //! MIME in, MIME out.
 //!
-//! Parsing is delegated to `mailparse` (charset, quoted-printable, base64, RFC
-//! 2047 subjects — all handled). Composition is hand-written so the client keeps
-//! full control over threading headers and never sends a header it cannot see.
+//! Parsing is delegated to `mailparse` for the tree + transfer encodings, but
+//! character sets are decoded here: `mailparse::ParsedMail::get_body` uses the
+//! `charset` crate, which does not know GBK/GB2312/GB18030, so Chinese mail
+//! (163/126/QQ/企业邮) came out as mojibake. `encoding_rs` has the full WHATWG
+//! label table, so `gb2312`, `gbk` and `gb18030` all decode correctly.
+//!
+//! Composition is hand-written so the client keeps full control over threading
+//! headers and never sends a header it cannot see.
 
+use base64::Engine;
+use encoding_rs::{Encoding, GB18030};
 use mailparse::{DispositionType, MailHeaderMap, ParsedMail};
 
 use crate::model::{Address, Attachment};
@@ -23,8 +30,9 @@ pub struct Parsed {
     pub html: Option<String>,
     pub attachments: Vec<Attachment>,
     pub size: u64,
-    /// Original bytes, kept only when the message carries attachments so the
-    /// caller can persist them once (see `crate::blob`).
+    /// Original RFC 822 bytes. Kept for every message (not just those with
+    /// attachments) so "下载原文" works and attachments can be sliced out later
+    /// without a second IMAP round trip.
     pub raw: Option<Vec<u8>>,
 }
 
@@ -40,7 +48,19 @@ struct Bodies {
     text: Option<String>,
     html: Option<String>,
     attachments: Vec<Attachment>,
+    /// `Content-ID` → (mime, bytes) for parts the HTML references through
+    /// `cid:`. Rewritten to `data:` URIs so the body renders offline.
+    inline: Vec<(String, String, Vec<u8>)>,
 }
+
+/// A single message can legitimately carry a 20 MB newsletter; the body we keep
+/// in the JSONL index must stay reasonable, so embedded images are budgeted.
+/// (The full RFC 822 bytes still go to `blobs/`, so nothing is lost.)
+const INLINE_BUDGET: usize = 4 * 1024 * 1024;
+const HTML_LIMIT: usize = 3_000_000;
+const TEXT_LIMIT: usize = 400_000;
+/// Files above this are never written to `blobs/` either (see `blob::MAX_BLOB`).
+const RAW_KEEP_LIMIT: usize = 48 * 1024 * 1024;
 
 pub fn parse(raw: &[u8]) -> Parsed {
     let fallback = Parsed {
@@ -57,7 +77,7 @@ pub fn parse(raw: &[u8]) -> Parsed {
         html: None,
         attachments: vec![],
         size: raw.len() as u64,
-        raw: None,
+        raw: if raw.len() <= RAW_KEEP_LIMIT { Some(raw.to_vec()) } else { None },
     };
 
     let Ok(mail) = mailparse::parse_mail(raw) else {
@@ -66,7 +86,7 @@ pub fn parse(raw: &[u8]) -> Parsed {
 
     let header = |name: &str| mail.headers.get_first_value(name).unwrap_or_default();
 
-    let subject = header("Subject");
+    let subject = subject_header(&mail);
     let from = parse_address(&header("From"));
     let to = parse_address_list(&header("To"));
     let cc = parse_address_list(&header("Cc"));
@@ -103,16 +123,17 @@ pub fn parse(raw: &[u8]) -> Parsed {
         .collect();
 
     let mut bodies = Bodies::default();
-    walk(&mail, &mut bodies);
+    walk(&mail, &mut bodies, 0);
 
-    let text = match (&bodies.text, &bodies.html) {
-        (Some(t), _) if !t.trim().is_empty() => truncate_chars(t, 200_000),
-        (_, Some(h)) => truncate_chars(&html_to_text(h), 200_000),
+    // Prefer a real text/plain part; otherwise derive readable text from the
+    // HTML. `html` itself is kept verbatim (sanitised in the webview), never
+    // replaced by the plain-text alternative.
+    let html = bodies.html.as_ref().map(|h| inline_images(h, &bodies.inline));
+    let text = match (&bodies.text, &html) {
+        (Some(t), _) if !t.trim().is_empty() => truncate_chars(t, TEXT_LIMIT),
+        (_, Some(h)) => truncate_chars(&html_to_text(h), TEXT_LIMIT),
         _ => String::from("(无正文)"),
     };
-
-    // Keep the bytes only when there is something to slice out of them later.
-    let keep_raw = !bodies.attachments.is_empty() && raw.len() <= 48 * 1024 * 1024;
 
     Parsed {
         message_id,
@@ -122,58 +143,290 @@ pub fn parse(raw: &[u8]) -> Parsed {
         to,
         cc,
         reply_to,
-        subject: if subject.is_empty() { String::from("(无主题)") } else { subject },
+        subject: if subject.trim().is_empty() { String::from("(无主题)") } else { subject },
         date,
         text,
-        html: bodies.html.map(|h| truncate_chars(&h, 400_000)),
+        html: html.map(|h| truncate_chars(&h, HTML_LIMIT)),
         attachments: bodies.attachments,
         size: raw.len() as u64,
-        raw: if keep_raw { Some(raw.to_vec()) } else { None },
+        raw: if raw.len() <= RAW_KEEP_LIMIT { Some(raw.to_vec()) } else { None },
     }
 }
 
-fn walk(part: &ParsedMail<'_>, out: &mut Bodies) {
-    if part.subparts.is_empty() {
-        let ctype = part.ctype.mimetype.to_ascii_lowercase();
-        let disposition = part.get_content_disposition();
-        let filename = disposition
-            .params
-            .get("filename")
-            .cloned()
-            .or_else(|| part.ctype.params.get("name").cloned());
-        let is_attachment = disposition.disposition == DispositionType::Attachment || filename.is_some();
+/// `Subject` (and other unstructured headers) arrive RFC 2047 encoded; the
+/// charset inside the encoded word can also be GBK, which `mailparse` would
+/// garble for the same reason as bodies.
+fn subject_header(mail: &ParsedMail<'_>) -> String {
+    let raw = mail.headers.get_first_value("Subject").unwrap_or_default();
+    decode_rfc2047(&raw)
+}
 
-        if is_attachment {
-            let size = part.get_body_raw().map(|b| b.len()).unwrap_or(0);
-            let content_id = part.ctype.params.get("name").cloned();
-            out.attachments.push(Attachment {
-                filename: filename.unwrap_or_else(|| "attachment".into()),
-                mime: ctype,
-                size: size as u64,
-                content_id,
-            });
-            return;
+fn decode_rfc2047(value: &str) -> String {
+    if !value.contains("=?") {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find("=?") {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start + 2..];
+        // `tail` is `charset?B|Q?payload?=…`; anything unparsable is literal.
+        let mut fields = tail.splitn(3, '?');
+        let (Some(charset), Some(encoding), Some(after_encoding)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            out.push_str("=?");
+            rest = tail;
+            continue;
+        };
+        let Some(end) = after_encoding.find("?=") else {
+            out.push_str("=?");
+            rest = tail;
+            continue;
+        };
+        let payload = &after_encoding[..end];
+        let decoded = match encoding.to_ascii_uppercase().as_str() {
+            "B" => base64::engine::general_purpose::STANDARD.decode(payload).ok(),
+            "Q" => {
+                let mut buf = Vec::with_capacity(payload.len());
+                let mut bytes = payload.bytes();
+                let mut ok = true;
+                while let Some(b) = bytes.next() {
+                    match b {
+                        b'_' => buf.push(b' '),
+                        b'=' => match (bytes.next(), bytes.next()) {
+                            (Some(hi), Some(lo)) => {
+                                let pair = [hi, lo];
+                                match std::str::from_utf8(&pair)
+                                    .ok()
+                                    .and_then(|s| u8::from_str_radix(s, 16).ok())
+                                {
+                                    Some(byte) => buf.push(byte),
+                                    None => ok = false,
+                                }
+                            }
+                            _ => ok = false,
+                        },
+                        other => buf.push(other),
+                    }
+                }
+                if ok {
+                    Some(buf)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        match decoded {
+            Some(bytes) => {
+                out.push_str(&decode_bytes(&bytes, charset));
+                rest = &after_encoding[end + 2..];
+            }
+            None => {
+                out.push_str("=?");
+                rest = tail;
+            }
         }
+    }
+    out.push_str(rest);
+    out
+}
 
-        if ctype == "text/plain" && out.text.is_none() {
-            if let Ok(body) = part.get_body() {
-                out.text = Some(body);
-            }
-        } else if ctype == "text/html" && out.html.is_none() {
-            if let Ok(body) = part.get_body() {
-                out.html = Some(body);
-            }
-        } else if ctype.starts_with("multipart/") {
-            for sub in &part.subparts {
-                walk(sub, out);
-            }
+/// Decode `bytes` with the declared charset.
+///
+/// `gb2312`/`gbk` are routed to GB18030 on purpose: GB18030 is a strict
+/// superset, so a GB2312 declaration that actually carries GBK-only characters
+/// (extremely common) decodes instead of producing replacement glyphs.
+pub fn decode_bytes(bytes: &[u8], charset: &str) -> String {
+    let label = charset.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+    let label = match label.as_str() {
+        "gb2312" | "gb_2312" | "gb_2312-80" | "gbk" | "x-gbk" | "cp936" | "ms936" | "gb18030" | "euc-cn" => "gb18030",
+        "" => "",
+        other => other,
+    };
+    if label == "gb18030" {
+        let (text, _, _) = GB18030.decode(bytes);
+        return text.into_owned();
+    }
+    if !label.is_empty() {
+        if let Some(encoding) = Encoding::for_label(label.as_bytes()) {
+            let (text, _, _) = encoding.decode(bytes);
+            return text.into_owned();
+        }
+    }
+    sniff(bytes)
+}
+
+/// No usable charset: UTF-8 wins, then GB18030 (the common real-world case for
+/// mail declared as `us-ascii` / `unknown-8bit`), then a lossy fallback.
+fn sniff(bytes: &[u8]) -> String {
+    if bytes.is_ascii() {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    let (text, _, errors) = GB18030.decode(bytes);
+    if errors {
+        String::from_utf8_lossy(bytes).into_owned()
+    } else {
+        text.into_owned()
+    }
+}
+
+/// What a leaf part is, decided once so `walk` (building the index) and
+/// `find_part` (slicing attachment N out of a blob) always agree on ordering.
+enum PartKind {
+    Html,
+    Text,
+    /// Inline image referenced by `Content-ID` from the HTML.
+    Inline(String),
+    Attachment {
+        filename: Option<String>,
+        mime: String,
+        content_id: Option<String>,
+    },
+    Other,
+}
+
+fn classify(part: &ParsedMail<'_>) -> PartKind {
+    let ctype = part.ctype.mimetype.to_ascii_lowercase();
+    let disposition = part.get_content_disposition();
+    let filename = disposition
+        .params
+        .get("filename")
+        .cloned()
+        .or_else(|| part.ctype.params.get("name").cloned())
+        .filter(|name| !name.trim().is_empty());
+    let content_id = part
+        .headers
+        .get_first_value("Content-ID")
+        .map(|value| value.trim().trim_matches(|c| c == '<' || c == '>').to_string())
+        .filter(|value| !value.is_empty());
+    let declared_attachment = disposition.disposition == DispositionType::Attachment;
+
+    // A part with a filename is an attachment even when it claims to be
+    // text/plain (`.txt`, `.log`, `.csv`); without one it is the body.
+    if !declared_attachment && filename.is_none() {
+        if ctype == "text/html" {
+            return PartKind::Html;
+        }
+        if ctype == "text/plain" {
+            return PartKind::Text;
+        }
+    }
+
+    // Signature logos, screenshots pasted into the body: displayed in place,
+    // never listed as a downloadable attachment.
+    if ctype.starts_with("image/") && content_id.is_some() && !declared_attachment {
+        return PartKind::Inline(content_id.unwrap_or_default());
+    }
+
+    if declared_attachment || filename.is_some() || content_id.is_some() {
+        return PartKind::Attachment { filename, mime: ctype, content_id };
+    }
+    PartKind::Other
+}
+
+fn walk(part: &ParsedMail<'_>, out: &mut Bodies, depth: usize) {
+    // Malformed mail can nest arbitrarily; no real message needs this deep.
+    if depth > 12 {
+        return;
+    }
+    let ctype = part.ctype.mimetype.to_ascii_lowercase();
+    if ctype.starts_with("multipart/") {
+        for sub in &part.subparts {
+            walk(sub, out, depth + 1);
         }
         return;
     }
 
-    for sub in &part.subparts {
-        walk(sub, out);
+    match classify(part) {
+        // multipart/alternative lists text/plain before text/html; keeping the
+        // first of each type means the HTML variant is never replaced by the
+        // plain one, and `html` stays available for the reader pane.
+        PartKind::Html => {
+            if out.html.is_none() {
+                if let Ok(body) = part.get_body_raw() {
+                    out.html = Some(trim_body_breaks(decode_bytes(&body, &part.ctype.charset)));
+                }
+            }
+        }
+        PartKind::Text => {
+            if out.text.is_none() {
+                if let Ok(body) = part.get_body_raw() {
+                    out.text = Some(trim_body_breaks(decode_bytes(&body, &part.ctype.charset)));
+                }
+            }
+        }
+        PartKind::Inline(cid) => {
+            let Ok(bytes) = part.get_body_raw() else { return };
+            let used: usize = out.inline.iter().map(|(_, _, data)| data.len()).sum();
+            if used + bytes.len() <= INLINE_BUDGET {
+                out.inline.push((cid, ctype, bytes));
+            }
+        }
+        PartKind::Attachment { filename, mime, content_id } => {
+            let Ok(bytes) = part.get_body_raw() else { return };
+            out.attachments.push(Attachment {
+                filename: filename.unwrap_or_else(|| default_filename(&mime, out.attachments.len())),
+                mime,
+                size: bytes.len() as u64,
+                content_id,
+            });
+        }
+        // An attached `.eml` was handled above; a *forwarded* one (no filename,
+        // no disposition) is part of the body, so descend into it.
+        PartKind::Other => {
+            if ctype == "message/rfc822" {
+                for sub in &part.subparts {
+                    walk(sub, out, depth + 1);
+                }
+            }
+        }
     }
+}
+
+/// mailparse keeps the CRLF that precedes the next MIME boundary; no client
+/// shows it, and it adds a stray blank line to every rendered body.
+fn trim_body_breaks(text: String) -> String {
+    text.trim_end_matches(['\r', '\n']).to_string()
+}
+
+fn default_filename(mime: &str, index: usize) -> String {    let ext = match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "application/pdf" => "pdf",
+        "message/rfc822" => "eml",
+        _ => "bin",
+    };
+    format!("attachment-{}.{ext}", index + 1)
+}
+
+/// Replace `cid:…` references with `data:` URIs so inline images paint without
+/// a network fetch (the app has no HTTP file server for mail parts).
+fn inline_images(html: &str, inline: &[(String, String, Vec<u8>)]) -> String {
+    if inline.is_empty() || !html.contains("cid:") {
+        return html.to_string();
+    }
+    let mut out = html.to_string();
+    for (cid, mime, bytes) in inline {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let uri = format!("data:{mime};base64,{encoded}");
+        for needle in [
+            format!("cid:{cid}"),
+            format!("cid:{}", cid.replace('%', "%25")),
+            format!("CID:{cid}"),
+        ] {
+            if out.contains(&needle) {
+                out = out.replace(&needle, &uri);
+            }
+        }
+    }
+    out
 }
 
 fn strip_brackets(raw: &str) -> String {
@@ -195,31 +448,27 @@ pub fn attachment_at(raw: &[u8], index: usize) -> Option<AttachmentPart> {
 }
 
 fn find_part(part: &ParsedMail<'_>, counter: &mut usize, want: usize) -> Option<AttachmentPart> {
-    if part.subparts.is_empty() {
-        let disposition = part.get_content_disposition();
-        let filename = disposition
-            .params
-            .get("filename")
-            .cloned()
-            .or_else(|| part.ctype.params.get("name").cloned());
-        let is_attachment = disposition.disposition == DispositionType::Attachment || filename.is_some();
-        if is_attachment {
-            if *counter == want {
-                let bytes = part.get_body_raw().ok()?;
-                return Some(AttachmentPart {
-                    filename: filename.unwrap_or_else(|| "attachment".into()),
-                    mime: part.ctype.mimetype.to_ascii_lowercase(),
-                    bytes,
-                });
+    let ctype = part.ctype.mimetype.to_ascii_lowercase();
+    if ctype.starts_with("multipart/") || (part.subparts.len() == 1 && ctype == "message/rfc822") {
+        for sub in &part.subparts {
+            if let Some(found) = find_part(sub, counter, want) {
+                return Some(found);
             }
-            *counter += 1;
         }
         return None;
     }
-    for sub in &part.subparts {
-        if let Some(found) = find_part(sub, counter, want) {
-            return Some(found);
+    // Same classification as `walk`, so `attachments[i]` always addresses the
+    // i-th part counted here (this used to drift when a text part had a name).
+    if let PartKind::Attachment { filename, mime, .. } = classify(part) {
+        if *counter == want {
+            let bytes = part.get_body_raw().ok()?;
+            return Some(AttachmentPart {
+                filename: filename.unwrap_or_else(|| default_filename(&mime, *counter)),
+                mime,
+                bytes,
+            });
         }
+        *counter += 1;
     }
     None
 }
@@ -551,5 +800,98 @@ mod tests {
         let second = attachment_at(&raw, 1).expect("second attachment");
         assert_eq!(second.bytes, b"hello attachment");
         assert!(attachment_at(&raw, 9).is_none());
+    }
+
+    /* ------------------------------------------------- chinese mailbox mime */
+
+    /// A GB2312 body must decode to real characters, not `??????`. This is the
+    /// regression that made IMAP accounts (163/QQ/企业邮) show mojibake.
+    #[test]
+    fn gb2312_body_is_decoded() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"Subject: hi\r\nMIME-Version: 1.0\r\n");
+        raw.extend_from_slice(b"Content-Type: text/plain; charset=\"gb2312\"\r\n");
+        raw.extend_from_slice(b"Content-Transfer-Encoding: 8bit\r\n\r\n");
+        // "中文" in GBK.
+        raw.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4]);
+
+        let parsed = parse(&raw);
+        assert_eq!(parsed.text, "中文", "GB2312 must be decoded via encoding_rs");
+        assert!(parsed.html.is_none());
+    }
+
+    /// GBK-only characters in a part declared as `gb2312` still decode: the
+    /// label is routed to GB18030, which is a strict superset.
+    #[test]
+    fn gbk_label_is_treated_as_gb18030() {
+        // "镕" (U+9555) is not in GB2312 but exists in GBK/GB18030: A8 80? ->
+        // use the GBK encoding of "葲" style rare char: 0xFE 0x50 for "龘".
+        let rare = "\u{9F98}"; // 龘
+        let (encoded, _, _) = GB18030.encode(rare);
+        let decoded = decode_bytes(&encoded, "gb2312");
+        assert_eq!(decoded, rare);
+    }
+
+    /// Encoded-word subjects from Outlook China carry `=?gb2312?B?…?=`.
+    #[test]
+    fn rfc2047_gbk_subject_is_decoded() {
+        assert_eq!(decode_rfc2047("=?gb2312?B?1tDOxA==?="), "中文");
+        assert_eq!(decode_rfc2047("Re: =?GBK?B?1tDOxA==?="), "Re: 中文");
+        assert_eq!(decode_rfc2047("plain subject"), "plain subject");
+    }
+
+    /// multipart/alternative: the HTML variant must win for `html`, and the
+    /// plain part must still be kept for the text preview.
+    #[test]
+    fn alternative_keeps_html_and_text() {
+        let raw = concat!(
+            "Subject: t\r\nMIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; boundary=\"b\"\r\n\r\n",
+            "--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nplain body\r\n",
+            "--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>html body</p>\r\n",
+            "--b--\r\n"
+        );
+        let parsed = parse(raw.as_bytes());
+        assert_eq!(parsed.text, "plain body");
+        assert_eq!(parsed.html.as_deref(), Some("<p>html body</p>"));
+    }
+
+    /// `cid:` images are embedded as `data:` URIs instead of becoming a
+    /// downloadable attachment, so signatures and pasted screenshots paint.
+    #[test]
+    fn inline_cid_images_become_data_uris() {
+        let raw = concat!(
+            "Subject: t\r\nMIME-Version: 1.0\r\n",
+            "Content-Type: multipart/related; boundary=\"b\"\r\n\r\n",
+            "--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p><img src=\"cid:logo@x\"></p>\r\n",
+            "--b\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n",
+            "--b--\r\n"
+        );
+        let parsed = parse(raw.as_bytes());
+        let html = parsed.html.expect("html body");
+        assert!(html.contains("src=\"data:image/png;base64,iVBORw0KGgo=\""), "got: {html}");
+        assert!(!html.contains("cid:"), "cid reference left unresolved: {html}");
+        assert!(parsed.attachments.is_empty(), "inline image must not be listed as a file");
+    }
+
+    /// A text part with a filename is a file, not the message body.
+    #[test]
+    fn named_text_part_is_an_attachment() {
+        let raw = concat!(
+            "Subject: t\r\nMIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n",
+            "--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nbody\r\n",
+            "--b\r\nContent-Type: text/plain; charset=utf-8; name=\"log.txt\"\r\n",
+            "Content-Disposition: attachment; filename=\"log.txt\"\r\n\r\nlines\r\n",
+            "--b--\r\n"
+        );
+        let parsed = parse(raw.as_bytes());
+        assert_eq!(parsed.text, "body");
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "log.txt");
+        // 7bit parts keep the CRLF before the boundary; base64 ones are exact.
+        assert!(attachment_at(raw.as_bytes(), 0).unwrap().bytes.starts_with(b"lines"));
     }
 }

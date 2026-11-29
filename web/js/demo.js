@@ -559,6 +559,14 @@ const settings = {
   },
   voice: { language: 'zh-CN', rate: 1, pitch: 1, autoSpeak: false, dictationLanguage: 'zh-CN' },
   sync: { initialLimit: 120, markReadOnOpen: true, fetchHtml: true },
+  // Same shape as the Rust `public_view`: the client id is returned verbatim so
+  // the settings form can show it, the secret is only reported as configured.
+  oauth: {
+    googleClientId: '',
+    microsoftClientId: '',
+    googleClientSecret: { configured: false, hint: null },
+    microsoftClientSecret: { configured: false, hint: null },
+  },
 };
 
 const AI_PROVIDERS = [
@@ -741,6 +749,19 @@ export const DEMO = {
           }
           if (body.voice) Object.assign(settings.voice, body.voice);
           if (body.sync) Object.assign(settings.sync, body.sync);
+          if (body.oauth) {
+            settings.oauth = {
+              ...settings.oauth,
+              googleClientId: body.oauth.googleClientId || '',
+              microsoftClientId: body.oauth.microsoftClientId || '',
+              googleClientSecret: body.oauth.googleClientSecret
+                ? { configured: true, hint: '••••' }
+                : settings.oauth.googleClientSecret,
+              microsoftClientSecret: body.oauth.microsoftClientSecret
+                ? { configured: true, hint: '••••' }
+                : settings.oauth.microsoftClientSecret,
+            };
+          }
           return settings;
         }
         return settings;

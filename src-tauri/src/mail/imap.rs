@@ -135,8 +135,13 @@ pub fn fetch_recent(
 
     let start = total.saturating_sub(limit).max(1);
     let range = format!("{start}:*");
+    // `BODY.PEEK[]` is the whole RFC 822 message, fetched without the implicit
+    // `\Seen` side effect of `RFC822`/`BODY[]`. That side effect was the reason
+    // every message looked read after a sync; and pulling only `BODY[1]` (as
+    // some clients do) drops the text/html alternative, which is what made
+    // IMAP mail render as flat plain text while EWS looked fine.
     let fetches = session
-        .fetch(range, "(UID FLAGS INTERNALDATE RFC822)")
+        .fetch(range, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
         .map_err(|e| format!("拉取邮件失败: {e}"))?;
 
     let mut out = Vec::with_capacity(fetches.len());

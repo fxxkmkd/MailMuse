@@ -199,13 +199,15 @@ pub fn remove(state: &AppState, id: &str) -> ApiResult<()> {
     for message in &messages {
         crate::blob::remove(&state.data_dir, &message.id);
     }
-    // Sweep any blob left behind by a message that is no longer indexed.
+    // Sweep any blob left behind by a message that is no longer indexed. Every
+    // message keeps its RFC 822 bytes now (not only the ones with attachments),
+    // so the keep-set is every remaining message — filtering by attachments
+    // here would delete the other accounts' attachment-less raw messages.
     let live: std::collections::HashSet<String> = state
         .store
         .messages
         .all()
         .iter()
-        .filter(|m| !m.attachments.is_empty())
         .map(|m| crate::blob::key_of(&m.id))
         .collect();
     let _ = crate::blob::prune(&state.data_dir, &live);

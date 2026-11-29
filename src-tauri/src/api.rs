@@ -64,8 +64,8 @@ pub async fn bootstrap(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Valu
             "ews": true,
             "mapi": crate::mail::mapi::available(),
             "mapiChecked": crate::mail::mapi::checked(),
-            "oauthGoogle": !std::env::var("GOOGLE_CLIENT_ID").unwrap_or_default().is_empty(),
-            "oauthMicrosoft": !std::env::var("MICROSOFT_CLIENT_ID").unwrap_or_default().is_empty(),
+            "oauthGoogle": auth::configured("google"),
+            "oauthMicrosoft": auth::configured("microsoft"),
             "ai": true,
             "translation": true,
             "voice": true,
@@ -90,12 +90,28 @@ pub struct OauthStart {
 /// 127.0.0.1 port only for the duration of this handshake; the moment the
 /// provider redirects back with a code, the listener is dropped and the port
 /// is released. No port is held while the user is not signing in.
+///
+/// The browser is opened **from Rust**: the webview's `window.open` is not
+/// reliable under WebView2, and a failed `openUrl` IPC call used to disappear
+/// without a trace. `opened` tells the frontend whether it still has to try.
 #[tauri::command]
 pub async fn oauth_start(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
     body: OauthStart,
 ) -> ApiResult<Value> {
+    // Check the credentials before binding a port, so a missing client id is a
+    // clear message instead of a hang followed by a timeout.
+    let Some(client) = auth::client_for(&body.provider) else {
+        return Err(ApiError::bad(format!("不支持的 OAuth 提供方: {}", body.provider)));
+    };
+    if !auth::configured(&body.provider) {
+        return Err(ApiError::bad(format!(
+            "还没有填写 {} 的 OAuth Client ID：请在「设置 → 账号与协议」的「OAuth 一键登录」里填写并保存后重试",
+            client.label
+        )));
+    }
+
     // Bind first so we know the real port before building the auth URL.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -129,11 +145,23 @@ pub async fn oauth_start(
     let state_arc = state.inner().clone();
     let state_token = request.state.clone();
     let provider = body.provider.clone();
+    let app_for_callback = app.clone();
     tokio::spawn(async move {
-        run_oauth_callback(app, state_arc, listener, provider, state_token).await;
+        run_oauth_callback(app_for_callback, state_arc, listener, provider, state_token).await;
     });
 
-    Ok(json!({ "url": request.url, "state": request.state }))
+    // Open the system browser from the backend. `opener` goes through
+    // ShellExecute on Windows, which is what actually launches the default
+    // browser; ShellExecute can block, so keep it off the async workers.
+    let url = request.url.clone();
+    let opened = tokio::task::spawn_blocking(move || {
+        use tauri_plugin_opener::OpenerExt;
+        app.opener().open_url(url, None::<&str>).is_ok()
+    })
+    .await
+    .unwrap_or(false);
+
+    Ok(json!({ "url": request.url, "state": request.state, "opened": opened }))
 }
 
 /// Drain the one-shot listener, exchange the code, emit the result.
@@ -1015,6 +1043,9 @@ pub async fn put_settings(
 ) -> ApiResult<Value> {
     let mut guard = state.settings.write().unwrap_or_else(|e| e.into_inner());
     guard.save(body).map_err(ApiError::from)?;
+    // The OAuth client id/secret just entered must be usable without a restart,
+    // including by the token-refresh path that never sees `AppState`.
+    crate::auth::apply_settings(&guard.get().oauth);
     Ok(guard.public_view())
 }
 

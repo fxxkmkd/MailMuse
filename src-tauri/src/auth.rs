@@ -6,6 +6,7 @@
 //! deployments behind a confidential client.
 
 use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
 
 use base64::Engine;
 use serde::Deserialize;
@@ -13,6 +14,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::model::OauthTokens;
+use crate::settings::OauthSettings;
 use crate::util::{b64url, now_ms};
 
 pub struct OauthClient {
@@ -60,24 +62,93 @@ pub fn client_for(key: &str) -> Option<&'static OauthClient> {
 }
 
 fn client_id(key: &str) -> String {
+    let saved = saved_credentials();
+    let from_settings = if key == "google" {
+        saved.google_client_id.clone()
+    } else {
+        saved.microsoft_client_id.clone()
+    };
+    if !from_settings.trim().is_empty() {
+        return from_settings.trim().to_string();
+    }
     let var = if key == "google" { "GOOGLE_CLIENT_ID" } else { "MICROSOFT_CLIENT_ID" };
-    std::env::var(var).unwrap_or_default()
+    std::env::var(var).unwrap_or_default().trim().to_string()
 }
 
 fn client_secret(key: &str) -> String {
+    let saved = saved_credentials();
+    let from_settings = if key == "google" {
+        saved.google_client_secret.clone()
+    } else {
+        saved.microsoft_client_secret.clone()
+    };
+    if !from_settings.trim().is_empty() {
+        return from_settings.trim().to_string();
+    }
     let var = if key == "google" { "GOOGLE_CLIENT_SECRET" } else { "MICROSOFT_CLIENT_SECRET" };
-    std::env::var(var).unwrap_or_default()
+    std::env::var(var).unwrap_or_default().trim().to_string()
+}
+
+/// Credentials entered in the settings UI, mirrored into a process-wide slot.
+///
+/// `auth` is reached from the sync/IDLE paths that hold no `AppState`, so the
+/// settings would otherwise have to be threaded through every credential
+/// lookup. The slot is written on startup and on every settings save.
+static SAVED: OnceLock<RwLock<OauthSettings>> = OnceLock::new();
+
+fn slot() -> &'static RwLock<OauthSettings> {
+    SAVED.get_or_init(|| RwLock::new(OauthSettings::default()))
+}
+
+fn saved_credentials() -> OauthSettings {
+    slot().read().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// Publish the credentials just saved in settings. Called on startup and after
+/// a settings write, so the next sign-in / token refresh sees them at once.
+pub fn apply_settings(oauth: &OauthSettings) {
+    if let Ok(mut guard) = slot().write() {
+        *guard = oauth.clone();
+    }
+}
+
+/// Is a usable client id known for this provider (settings first, env second)?
+pub fn configured(key: &str) -> bool {
+    !client_id(key).is_empty()
+}
+
+/// Where the id came from, for the "已配置 / 来自环境变量" hint in the UI.
+fn source(key: &str) -> &'static str {
+    let saved = saved_credentials();
+    let from_settings = if key == "google" {
+        saved.google_client_id
+    } else {
+        saved.microsoft_client_id
+    };
+    if !from_settings.trim().is_empty() {
+        "settings"
+    } else if std::env::var(if key == "google" { "GOOGLE_CLIENT_ID" } else { "MICROSOFT_CLIENT_ID" })
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+    {
+        "env"
+    } else {
+        "none"
+    }
 }
 
 pub fn availability() -> Value {
     let mut out = serde_json::Map::new();
     for key in ["google", "microsoft"] {
         let id = client_id(key);
+        // Char-boundary safe: a user can paste anything into the settings field.
+        let hint: String = id.chars().take(8).collect();
         out.insert(
             key.to_string(),
             json!({
                 "configured": !id.is_empty(),
-                "clientIdHint": if id.is_empty() { Value::Null } else { json!(format!("{}…", &id[..id.len().min(8)])) },
+                "clientIdHint": if id.is_empty() { Value::Null } else { json!(format!("{hint}…")) },
+                "source": source(key),
                 "envVar": if key == "google" { "GOOGLE_CLIENT_ID" } else { "MICROSOFT_CLIENT_ID" },
             }),
         );
@@ -96,7 +167,7 @@ pub fn build_auth_request(key: &str, redirect_uri: &str, login_hint: Option<&str
     let id = client_id(key);
     if id.is_empty() {
         return Err(format!(
-            "未配置 {} 的 OAuth 客户端：请设置环境变量 {}，并把回调地址注册为 {}",
+            "还没有填写 {} 的 OAuth Client ID：请到「设置 → 账号与协议 → OAuth 一键登录」里填入并保存（也可用环境变量 {} 注入），回调地址登记为 {}",
             client.label,
             if key == "google" { "GOOGLE_CLIENT_ID" } else { "MICROSOFT_CLIENT_ID" },
             redirect_uri

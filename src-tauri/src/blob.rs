@@ -2,11 +2,13 @@
 //!
 //! Attachments are never copied into the JSONL index — that would bloat every
 //! read and rewrite of the whole file. Instead the original RFC 822 bytes are
-//! kept once per message (only when the message actually carries attachments),
-//! and a download slices the part it needs straight out of that blob.
+//! kept once per message, and a download slices the part it needs straight out
+//! of that blob.
 //!
-//! Side benefit: "下载原文" is free, and re-parsing after an app update upgrades
-//! every old message without a re-sync.
+//! The raw message is kept for *every* message, not only the ones with
+//! attachments: `BODY.PEEK[]` already delivered it, "下载原文" needs it, and
+//! re-parsing a stored blob upgrades old messages after an app update without
+//! a re-sync.
 
 use std::path::{Path, PathBuf};
 
@@ -38,7 +40,16 @@ pub fn save(data_dir: &Path, message_id: &str, raw: &[u8]) -> Option<u64> {
     }
     let target = dir(data_dir);
     std::fs::create_dir_all(&target).ok()?;
-    write_atomically(&target.join(format!("{}.eml", key(message_id))), raw)?;
+    let path = target.join(format!("{}.eml", key(message_id)));
+    // Every message now keeps its raw bytes, so a routine re-sync would rewrite
+    // the whole mailbox. The same UID with the same size is the same message.
+    if std::fs::metadata(&path)
+        .map(|meta| meta.len() as usize == raw.len())
+        .unwrap_or(false)
+    {
+        return Some(raw.len() as u64);
+    }
+    write_atomically(&path, raw)?;
     Some(raw.len() as u64)
 }
 

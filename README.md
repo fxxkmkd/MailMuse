@@ -176,15 +176,16 @@ OAuth 使用 PKCE + **一次性本地回环端口**：点击「使用 Google / M
 
 1. Google Cloud Console → APIs & Services → Credentials → OAuth client ID → 类型选「桌面应用」，重定向 URI 填 `http://127.0.0.1`；启用 Gmail API，作用域用 `https://mail.google.com/`。
 2. Azure AD → App registrations → 「移动和桌面应用」平台，重定向 URI 填 `http://127.0.0.1`；API 权限授予 `IMAP.AccessAsUser.All`、`SMTP.Send`、`Mail.ReadWrite`。
-3. 把客户端标识设为**用户级环境变量**后启动应用（桌面应用读的是进程环境，设置后需重新登录或重启资源管理器生效）：
+3. 打开 **设置 → 账号与协议 → OAuth 一键登录**，把上一步拿到的 Client ID 填进对应输入框（Microsoft Client Secret 选填），点「保存 OAuth 凭据」。凭据写进本机 `data/settings.json`，保存后登录按钮立即解锁，**不需要重启应用**。
+4. 点击「使用 Google / Microsoft 登录」，应用会**由 Rust 端直接调系统默认浏览器**打开授权页；授权完成后账号列表自动刷新。
+
+> 老办法仍然可用：把 `GOOGLE_CLIENT_ID` / `MICROSOFT_CLIENT_ID` 设为用户级环境变量（`setx`）后重启应用。设置界面里填的值优先，环境变量只作兜底。
 
 ```powershell
-setx GOOGLE_CLIENT_ID "xxx.apps.googleusercontent.com"
-setx MICROSOFT_CLIENT_ID "xxx"
-setx MICROSOFT_CLIENT_SECRET "yyy"     # 可选
+setx GOOGLE_CLIENT_ID "xxx.apps.googleusercontent.com"   # 可选，兜底
+setx MICROSOFT_CLIENT_ID "xxx"                           # 可选，兜底
+setx MICROSOFT_CLIENT_SECRET "yyy"                        # 可选
 ```
-
-4. 设置 → 账号与协议 → 「使用 Google 登录」，在系统浏览器完成授权后账号列表自动刷新。
 
 **QQ / 163 / 126 / iCloud / 自定义**
 
@@ -251,11 +252,11 @@ setx MICROSOFT_CLIENT_SECRET "yyy"     # 可选
 
 ## 已知限制
 
-- **OAuth 客户端标识走环境变量**（`GOOGLE_CLIENT_ID` 等），还没有设置界面；桌面应用读的是进程环境，`setx` 之后要重新登录才生效。
+- **OAuth 客户端标识需要自己申请**（Google Cloud / Azure AD），填在设置界面里（环境变量仍可兜底）；不填的话登录按钮保持禁用并给出提示。
 - **MAPI/HTTP 仍未实现**。它是 Outlook Anywhere 用的二进制 RPC（`MS-OXCMAPIHTTP`），没有经过审计的 Rust 实现。已有的 MAPI 支持是 **Simple MAPI**（`mapi32.dll`），靠本机 Outlook 配置文件工作，只覆盖收件箱；要文件夹级访问请走 EWS。
 - **MAPI 的身份是「当前登录的 Windows 用户」**，程序里无法切换配置文件，多账号需要装多个 Outlook 配置文件或在 EWS 里单独配。
 - **IDLE 只在 IMAP 上生效**。POP3 天生没有推送，EWS 也没做 `StreamingSubscription`，这两类账号仍然是打开时同步 + 手动刷新。
-- **附件上限 20 MB / 封**（合计）。本地原始报文按 48 MB 截断保存，超过就不存原文——只有存了原文才能下载附件。
+- **附件上限 20 MB / 封**（合计）。每封邮件的原始报文都按 48 MB 上限落盘到 `data/blobs/`，超过则只保留解析后的正文（此时无法下载原文与附件）。
 - **EWS 用 Basic 认证**；OAuth 访问 EWS 需要额外的 `EWS.AccessAsUser.All` 作用域，未包含在默认流程里。
 - 本地副本存在 `data/messages.jsonl`，原始报文与附件在 `data/blobs/`；删除账号会一并清理并按引用计数回收孤儿文件。
 - 浏览器演示模式（用任意静态服务器托管 `web/`，访问 `?demo=1`）里的 AI 结果是预置示例，界面会标注「演示数据」。ES 模块不能从 `file://` 直接打开，必须经 HTTP 提供。
@@ -265,7 +266,7 @@ setx MICROSOFT_CLIENT_SECRET "yyy"     # 可选
 - 应用不监听任何常驻端口；唯一的监听是 OAuth 握手期间、绑定在 `127.0.0.1` 随机端口上的一次性回环监听，握手结束即释放。
 - 前端能力受 `src-tauri/capabilities/default.json` 约束（窗口控制、通知、对话框、外链打开），内容安全策略在 `tauri.conf.json` 的 `app.security.csp`。
 - 密码与令牌只写在 `data/settings.json`；前端只能看到 `keyConfigured` 与末四位提示。
-- 邮件 HTML 在渲染前经过白名单清洗（移除 script/iframe/on* 属性与 `javascript:` 链接）。
+- 邮件 HTML 渲染在 `<iframe sandbox="allow-same-origin">` 沙箱里：保留邮件自带的 `<style>` 与表格排版属性（`width` / `align` / `bgcolor`…），但去掉 `script`、`iframe`、`on*`、`javascript:` 与 `@import`，并把链接点击交给系统浏览器。
 - API Key 不写日志；上游错误只透传状态码与截断后的错误消息。
 - 没有遥测、没有账号体系、没有云端同步。
 

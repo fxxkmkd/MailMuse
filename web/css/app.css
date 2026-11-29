@@ -556,6 +556,17 @@ a { color: var(--accent); }
 .message-body { padding: 4px 20px 20px; border-top: 1px solid transparent; }
 .message-card.expanded .message-body { border-top-color: var(--border); }
 
+/* Mail bodies render in a sandboxed iframe: the message keeps its own <style>
+   and table layout, and cannot leak CSS into the app shell. The height is set
+   by JS from the frame's content (wireEmailFrame). */
+.email-frame {
+  display: block;
+  width: 100%;
+  min-height: 48px;
+  border: 0;
+  background: transparent;
+  color-scheme: light dark;
+}
 .email-html {
   font-size: 14px; line-height: 1.65; color: var(--text);
   overflow-wrap: anywhere;
