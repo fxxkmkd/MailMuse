@@ -1,6 +1,6 @@
 [package]
 name = "mailmuse"
-version = "0.2.9"
+version = "0.2.10"
 description = "Local-first, open-source mail client with bring-your-own-model AI"
 authors = ["MailMuse"]
 edition = "2021"

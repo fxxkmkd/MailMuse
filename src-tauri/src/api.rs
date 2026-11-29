@@ -2038,7 +2038,11 @@ mod callback_tests {
         let outcomes = server.await.expect("server");
         assert!(matches!(outcomes[0], Outcome::KeepWaiting), "favicon kept the handshake open");
         match &outcomes[1] {
-            Outcome::Done(Ok(code)) => assert_eq!(code, "4/0Ab", "the code must survive decoding"),
+            // The stub above echoes `signed-in:{code}`, so the prefix proves the
+            // exchange received the decoded code rather than the raw `4%2F0Ab`.
+            Outcome::Done(Ok(email)) => {
+                assert_eq!(email, "signed-in:4/0Ab", "the code must survive decoding")
+            }
             other => panic!("expected a completed sign-in, got {other:?}"),
         }
     }
