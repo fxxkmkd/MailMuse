@@ -924,11 +924,8 @@ where
         "conn | {} {} code={} state={}",
         method,
         callback.path,
-        callback.code.as_deref().map_or_else(|| "none".to_string(), |c| crate::trace::peek(c)),
-        callback
-            .state
-            .as_deref()
-            .map_or_else(|| "none".to_string(), |s| crate::trace::peek(s)),
+        callback.code.as_deref().map_or_else(|| "none".to_string(), crate::trace::peek),
+        callback.state.as_deref().map_or_else(|| "none".to_string(), crate::trace::peek),
     ));
 
     // `/favicon.ico`, the other provider's path, `GET / HTTP/1.1` on Google's
