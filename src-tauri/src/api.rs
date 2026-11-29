@@ -475,74 +475,108 @@ async fn run_oauth_callback(
     let deadline = tokio::time::Instant::now() + CALLBACK_TIMEOUT;
     // Microsoft answers on `/`, Google on `/callback`: the route check is part
     // of the handshake, not a generic "any path with a code" rule.
-    let expected = ExpectedCallback { path: redirect_path(&pending.provider), state: &pending.state };
+    let expected_path = redirect_path(&pending.provider);
     // Set when the paste box finished the sign-in: the port is dead weight from
     // that moment, and no timeout message must follow a success.
     let mut finished_elsewhere = false;
+
+    // Spawned per-connection handlers send `Outcome::Done` here; a preconnect
+    // or idle dual-stack socket can never block the real redirect behind it.
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<Result<String, String>>(1);
 
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
             break;
         }
-        // Two ways out of the wait: a connection, or a paste that already
-        // completed the exchange. `biased` keeps the completion check first, so
-        // a finished sign-in cannot be resurrected by a late favicon request.
-        let accepted = tokio::select! {
+        // Three ways out of the wait: a paste that already completed the
+        // exchange, a finished handler, or a new loopback connection. `biased`
+        // keeps completion checks ahead of accepting late browser probes.
+        enum Next {
+            FinishedElsewhere,
+            Done(Result<String, String>),
+            Accepted(std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)>),
+            TimedOut,
+        }
+        let next = tokio::select! {
             biased;
-            () = pending.finished() => None,
-            result = tokio::time::timeout(left, listener.accept()) => Some(result),
+            () = pending.finished() => Next::FinishedElsewhere,
+            Some(result) = done_rx.recv() => Next::Done(result),
+            result = tokio::time::timeout(left, listener.accept()) => match result {
+                Ok(conn) => Next::Accepted(conn),
+                Err(_) => Next::TimedOut,
+            },
         };
-        let Some(accepted) = accepted else {
-            finished_elsewhere = true;
-            break;
-        };
-        let Ok(Ok((stream, _))) = accepted else {
-            break;
-        };
-
-        let state_for_finish = state.clone();
-        let pending_for_finish = pending.clone();
-        let outcome = handle_callback_connection(stream, &expected, Some(&app), |code| async move {
-            // A paste may have won the race between `accept` and this call.
-            if !pending_for_finish.claim(SignInPath::Loopback) {
-                return Err("这次登录已经完成，账号列表随即会刷新。".to_string());
+        match next {
+            Next::FinishedElsewhere => {
+                finished_elsewhere = true;
+                break;
             }
-            finish_sign_in(
-                &state_for_finish,
-                &pending_for_finish.provider,
-                &code,
-                &pending_for_finish.verifier,
-                &pending_for_finish.redirect_uri,
-            )
-            .await
-        })
-        .await;
-
-        if let Outcome::Done(result) = outcome {
-            // Whoever claimed the exchange reports it. When the paste box
-            // claimed first it has already emitted, and a second event would
-            // turn a success into an error toast a moment later.
-            if pending.owner() != Some(SignInPath::Manual) {
-                match result {
-                    Ok(email) => {
-                        let _ = app.emit(
-                            "oauth:complete",
-                            json!({ "ok": true, "email": email, "provider": pending.provider }),
-                        );
-                        // New account: pick up IDLE immediately instead of next launch.
-                        crate::mail::idle::ensure(&state);
+            Next::TimedOut => break,
+            Next::Accepted(Err(_)) => break,
+            Next::Accepted(Ok((stream, _))) => {
+                let app_for_conn = app.clone();
+                let state_for_conn = state.clone();
+                let pending_for_conn = pending.clone();
+                let tx = done_tx.clone();
+                let provider = pending.provider.clone();
+                let expected_state = pending.state.clone();
+                tokio::spawn(async move {
+                    let expected = ExpectedCallback { path: expected_path, state: &expected_state };
+                    let outcome = handle_callback_connection(
+                        stream,
+                        &expected,
+                        Some(&app_for_conn),
+                        |code| {
+                            let state = state_for_conn.clone();
+                            let pending = pending_for_conn.clone();
+                            async move {
+                                // A paste may have won the race between `accept` and this call.
+                                if !pending.claim(SignInPath::Loopback) {
+                                    return Err("这次登录已经完成，账号列表随即会刷新。".to_string());
+                                }
+                                finish_sign_in(
+                                    &state,
+                                    &provider,
+                                    &code,
+                                    &pending.verifier,
+                                    &pending.redirect_uri,
+                                )
+                                .await
+                            }
+                        },
+                    )
+                    .await;
+                    if let Outcome::Done(result) = outcome {
+                        let _ = tx.send(result).await;
                     }
-                    Err(error) => {
-                        let _ = app.emit(
-                            "oauth:complete",
-                            json!({ "ok": false, "provider": pending.provider, "error": error }),
-                        );
+                });
+            }
+            Next::Done(result) => {
+                // Whoever claimed the exchange reports it. When the paste box
+                // claimed first it has already emitted, and a second event would
+                // turn a success into an error toast a moment later.
+                if pending.owner() != Some(SignInPath::Manual) {
+                    match result {
+                        Ok(email) => {
+                            let _ = app.emit(
+                                "oauth:complete",
+                                json!({ "ok": true, "email": email, "provider": pending.provider }),
+                            );
+                            // New account: pick up IDLE immediately instead of next launch.
+                            crate::mail::idle::ensure(&state);
+                        }
+                        Err(error) => {
+                            let _ = app.emit(
+                                "oauth:complete",
+                                json!({ "ok": false, "provider": pending.provider, "error": error }),
+                            );
+                        }
                     }
                 }
+                state.end_oauth(&pending);
+                return;
             }
-            state.end_oauth(&pending);
-            return;
         }
     }
 

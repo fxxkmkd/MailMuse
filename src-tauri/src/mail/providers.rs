@@ -71,7 +71,7 @@ pub fn all() -> Vec<Provider> {
             pop3: empty_server(),
             ews: EwsConfig { url: "https://outlook.office365.com/EWS/Exchange.asmx".into() },
             capabilities: vec!["oauth2".into(), "imap".into(), "smtp".into(), "ews".into()],
-            hint: "需在 Azure AD 注册应用并授予 IMAP.AccessAsUser.All / SMTP.Send / Mail.ReadWrite。".into(),
+            hint: "需在 Azure AD 注册应用并授予 IMAP.AccessAsUser.All / SMTP.Send。".into(),
         },
         Provider {
             id: "exchange".into(),

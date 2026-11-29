@@ -97,10 +97,26 @@ pub(crate) fn open(acc: &Account, cred: &Credential) -> Result<Session, String> 
             .map_err(|(e, _)| format!("登录被拒绝（163/QQ 等需使用授权码）: {e}"))?,
         Credential::OAuth(token) => client
             .authenticate("XOAUTH2", &XOauth2 { user, token: token.clone() })
-            .map_err(|(e, _)| format!("XOAUTH2 认证失败: {e}"))?,
+            .map_err(|(e, _)| format_xoauth2_error(&e))?,
     };
 
     Ok(session)
+}
+
+fn format_xoauth2_error(err: &imap::Error) -> String {
+    format_xoauth2_message(&err.to_string())
+}
+
+fn format_xoauth2_message(detail: &str) -> String {
+    if detail.to_ascii_lowercase().contains("user is authenticated but not connected") {
+        return format!(
+            "XOAUTH2 认证失败（{detail}）：微软已验证令牌，但拒绝建立 IMAP 会话。\
+             请检查：① 登录 outlook.live.com 网页版「设置 → 邮件 → 转发和 IMAP」，确认已开启「允许设备和应用使用 IMAP」（若已开启，建议先关闭保存、等待几分钟后重新开启）；\
+             ② 检查微软账号安全中心的「最近活动」是否有登录拦截；\
+             ③ 关闭其他同时连接该邮箱的客户端以减少并发连接。"
+        );
+    }
+    format!("XOAUTH2 认证失败: {detail}")
 }
 
 pub(crate) fn send_id(session: &mut Session) {
@@ -309,5 +325,14 @@ mod tests {
         // instead of an error constructed in the wrong place.
         assert_eq!(connection_mode("127.0.0.1", 1, false), imap::ConnectionMode::AutoTls);
         assert_eq!(connection_mode("127.0.0.1", 1, true), imap::ConnectionMode::Auto);
+    }
+
+    #[test]
+    fn outlook_not_connected_error_includes_actionable_hint() {
+        let msg = format_xoauth2_message("No Response: User is authenticated but not connected.");
+        assert!(msg.contains("允许设备和应用使用 IMAP"));
+        assert!(msg.contains("outlook.live.com"));
+        let generic = format_xoauth2_message("Invalid credentials");
+        assert_eq!(generic, "XOAUTH2 认证失败: Invalid credentials");
     }
 }

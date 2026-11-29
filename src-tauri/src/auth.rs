@@ -84,7 +84,6 @@ pub const MICROSOFT: OauthClient = OauthClient {
         "profile",
         "https://outlook.office.com/IMAP.AccessAsUser.All",
         "https://outlook.office.com/SMTP.Send",
-        "https://outlook.office.com/Mail.ReadWrite",
     ],
     extra_auth: &[("prompt", "select_account")],
 };
