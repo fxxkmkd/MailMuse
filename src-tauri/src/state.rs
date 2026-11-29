@@ -292,16 +292,14 @@ impl AppState {
     }
 
     /// Per-account sync serialisation, same pattern as [`Self::refresh_lock`].
-    /// The guard is held for the whole fetch + persist so a manual refresh and
-    /// a background poll cannot interleave on one account.
-    pub async fn sync_guard(&self, account_id: &str) -> tokio::sync::MutexGuard<'_, ()> {
-        let lock = {
-            let mut map = self.sync_locks.lock().unwrap_or_else(|e| e.into_inner());
-            map.entry(account_id.to_string())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
-        lock.lock().await
+    /// Callers hold the returned `Arc` (which must outlive the guard they take
+    /// from it) and lock it for the whole fetch + persist, so a manual refresh
+    /// and a background poll cannot interleave on one account.
+    pub fn sync_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.sync_locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(account_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// Whether the adaptive poller should use the fast cadence right now:
@@ -311,7 +309,7 @@ impl AppState {
             return true;
         }
         let sent_at = self.last_send_at.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(sent_at, Some(at) if at.elapsed() < Duration::from_secs(3 * 60))
+        matches!(*sent_at, Some(at) if at.elapsed() < Duration::from_secs(3 * 60))
     }
 }
 

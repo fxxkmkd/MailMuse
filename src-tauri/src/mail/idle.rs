@@ -140,15 +140,20 @@ async fn watch(state: Arc<AppState>, account_id: String) {
         };
 
         let acc = account.clone();
-        let outcome = tokio::task::spawn_blocking(move || wait_for_change(&acc, &cred)).await;
+        // A clone of the credential goes into the blocking wait; the original
+        // stays available for the incremental fetch after the wake-up.
+        let cred_for_wait = cred.clone();
+        let outcome =
+            tokio::task::spawn_blocking(move || wait_for_change(&acc, &cred_for_wait)).await;
 
         match outcome {
             Ok(Ok(())) => {
                 step = 0;
-                // Both phases run under the per-account sync guard, the same
+                // Both phases run under the per-account sync lock, the same
                 // one a manual "立即同步" takes — a poll and a click can never
                 // interleave on one mailbox.
-                let _guard = state.sync_guard(&account_id).await;
+                let sync_lock = state.sync_lock(&account_id);
+                let _guard = sync_lock.lock().await;
                 // Phase 1 — download only what is actually new and push the
                 // notification the moment it is persisted.
                 let acc = account.clone();

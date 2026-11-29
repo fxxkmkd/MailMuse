@@ -32,8 +32,11 @@ pub async fn sync_account(
 ) -> ApiResult<SyncReport> {
     // Serialise fetch+persist per account: a background poll and a manual
     // "立即同步" hitting the same mailbox would otherwise interleave and the
-    // older result would overwrite newer flags.
-    let _guard = state.sync_guard(account_id).await;
+    // older result would overwrite newer flags. The lock Arc outlives the
+    // guard (declared first), which is what makes the borrow checker happy
+    // while `state` still moves into the body below.
+    let lock = state.sync_lock(account_id);
+    let _guard = lock.lock().await;
     sync_account_locked(state, account_id, limit).await
 }
 
