@@ -92,6 +92,12 @@ jobs:
             fi
             printf '::error::clippy failed (exit %s) for: %s\n' "$rc" "$*"
             grep -E '^(error|warning)|^ *--> |^ *= (note|help):' "$log" 2>/dev/null | head -n 12 >"$log.diag"
+            # The grep above can come up empty on output it was not written for
+            # (a panic, a toolchain message). The tail still says something —
+            # never leave a red build without its evidence.
+            if [ ! -s "$log.diag" ]; then
+              tail -n 10 "$log" >"$log.diag" 2>/dev/null
+            fi
             while IFS= read -r line; do
               printf '::error::%s\n' "$line"
             done <"$log.diag"

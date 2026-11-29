@@ -340,7 +340,7 @@ fn manual_request_target(url: &str) -> String {
 
     let had_scheme = trimmed.contains("://");
     let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
-    let (authority, tail) = match after_scheme.find(|c: char| matches!(c, '/' | '?' | '#')) {
+    let (authority, tail) = match after_scheme.find(['/', '?', '#']) {
         Some(index) => (&after_scheme[..index], &after_scheme[index..]),
         None => (after_scheme, ""),
     };
