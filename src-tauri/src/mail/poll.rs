@@ -19,7 +19,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::mail::{accounts, sync};
+use crate::mail::sync;
 use crate::state::AppState;
 
 /// Foreground cadence (and the post-send burst window).
