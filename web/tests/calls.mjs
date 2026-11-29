@@ -15,6 +15,9 @@ export const calls = [
   ['/health'],
   ['/stats'],
 
+  // Native title bar follows the CSS theme (light palettes → light chrome).
+  ['/ui/theme', { method: 'PUT', body: { theme: 'dark' } }],
+
   ['/accounts'],
   [
     '/accounts',

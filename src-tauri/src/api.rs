@@ -77,6 +77,30 @@ pub async fn bootstrap(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Valu
     }))
 }
 
+/* --------------------------------------------------------------- ui / shell */
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeRequest {
+    pub theme: String,
+}
+
+/// Mirror the web theme onto the OS window decoration.
+///
+/// Windows paints the title bar itself, so a light palette would otherwise sit
+/// under a black bar. The value is always explicit (`light` / `dark`): passing
+/// `None` would mean "follow the OS", which is not the palette the user picked.
+/// The frontend prefers the webview's own window API and falls back to this
+/// command when that capability is unavailable.
+#[tauri::command]
+pub async fn set_window_theme(window: tauri::Window, theme: String) -> ApiResult<Value> {
+    let dark = theme.trim().eq_ignore_ascii_case("dark");
+    window
+        .set_theme(Some(if dark { tauri::Theme::Dark } else { tauri::Theme::Light }))
+        .map_err(|e| ApiError::internal(format!("设置窗口主题失败: {e}")))?;
+    Ok(json!({ "ok": true, "theme": if dark { "dark" } else { "light" } }))
+}
+
 /* ------------------------------------------------------------------ oauth */
 
 #[derive(Deserialize, Serialize)]
@@ -1809,6 +1833,7 @@ mod wire_args {
 
         match command {
             "oauth_start" => parse::<OauthStart>(wrapped("body")?, command),
+            "set_window_theme" => parse::<ThemeRequest>(args.clone(), command),
             "create_account" => parse::<accounts::NewAccount>(wrapped("body")?, command),
             "list_threads" => parse::<ThreadQuery>(wrapped("params")?, command),
             "get_thread" => parse::<ThreadRef>(wrapped("params")?, command),

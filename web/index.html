@@ -80,7 +80,10 @@
   </div>
 
   <div class="topbar-right">
-    <button class="icon-btn" id="btn-theme" title="切换明暗模式"><svg><use href="#i-sun"/></svg></button>
+    <div class="theme-wrap">
+      <button class="icon-btn" id="btn-theme" title="主题" aria-haspopup="true" aria-expanded="false" aria-controls="theme-pop"><svg><use href="#i-sun"/></svg></button>
+      <div class="theme-pop" id="theme-pop" role="menu" aria-label="主题" hidden></div>
+    </div>
     <button class="icon-btn" id="btn-voice-global" title="语音朗读设置"><svg><use href="#i-speaker"/></svg></button>
     <button class="icon-btn" id="btn-refresh" title="同步全部账号"><svg><use href="#i-refresh"/></svg></button>
     <button class="icon-btn" id="btn-settings" title="设置"><svg><use href="#i-settings"/></svg></button>

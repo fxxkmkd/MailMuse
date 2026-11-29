@@ -11,6 +11,7 @@
     "core:window:allow-set-focus",
     "core:window:allow-start-dragging",
     "core:window:allow-close",
+    "core:window:allow-set-theme",
     "core:window:allow-minimize",
     "core:webview:allow-internal-toggle-devtools",
     "notification:default",

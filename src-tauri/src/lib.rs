@@ -165,6 +165,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             api::health,
             api::bootstrap,
+            api::set_window_theme,
             api::oauth_start,
             api::list_accounts,
             api::create_account,

@@ -501,22 +501,140 @@ function setLiveBadge(on) {
 
 /* -------------------------------------------------------------------- theme */
 
-function applyStoredTheme() {
-  const stored = localStorage.getItem('mailmuse.theme');
-  if (stored) applyTheme(stored, false);
+/**
+ * The palette set. Each id maps to a token block in `css/app.css`; `mode` is
+ * what the *native* window chrome should be — all five light palettes ask for
+ * a light title bar, so a warm page never sits under a black bar. `bg`/`rail`/
+ * `accent` only feed the picker's swatch preview.
+ */
+const THEMES = [
+  { id: 'system', label: '跟随系统', note: '跟随桌面明暗', mode: 'auto', bg: '#f5f6f8', rail: '#eaecef', accent: '#0d63af' },
+  { id: 'light', label: '经典亮色', note: '纯白 · 微软蓝', mode: 'light', bg: '#ffffff', rail: '#eaecef', accent: '#0d63af' },
+  { id: 'dark', label: '经典深色', note: '炭灰 · 暗蓝灰', mode: 'dark', bg: '#1a1a1a', rail: '#202124', accent: '#7cb6ef' },
+  { id: 'sand', label: '柔光米', note: '护眼暖米 · 琥珀', mode: 'light', bg: '#f6f1e6', rail: '#ede6d8', accent: '#8a4e00' },
+  { id: 'sage', label: '鼠尾草绿', note: '莫兰迪灰绿 · 森绿', mode: 'light', bg: '#eef3ee', rail: '#e2eae2', accent: '#2c6349' },
+  { id: 'ocean', label: '静谧蓝', note: '冰川雾蓝 · 深海蓝', mode: 'light', bg: '#eef4fa', rail: '#e1ecf7', accent: '#14568c' },
+  { id: 'lavender', label: '暮光紫', note: '薰衣草紫 · 靛紫', mode: 'light', bg: '#f3f0f8', rail: '#e9e3f3', accent: '#5b3fa8' },
+  { id: 'midnight', label: '午夜蓝', note: '深藏青 · 亮青蓝', mode: 'dark', bg: '#0f172a', rail: '#131d33', accent: '#38bdf8' },
+];
+const THEME_BY_ID = new Map(THEMES.map((t) => [t.id, t]));
+const DEFAULT_THEME = 'system';
+
+const systemPrefersDark = () => window.matchMedia('(prefers-color-scheme: dark)').matches;
+
+/** Concrete theme id: `system` resolves through the OS, anything unknown falls
+ *  back to `system` rather than leaving `data-theme` pointing at no token set. */
+function resolvedTheme(id) {
+  if (id === 'system' || !THEME_BY_ID.has(id)) return systemPrefersDark() ? 'dark' : 'light';
+  return id;
 }
 
-function applyTheme(theme = 'system') {
-  const resolved =
-    theme === 'system'
-      ? window.matchMedia('(prefers-color-scheme: dark)').matches
-        ? 'dark'
-        : 'light'
-      : theme;
+/** True when the theme paints a dark page — drives the native title bar. */
+function isDarkTheme(id) {
+  return (THEME_BY_ID.get(resolvedTheme(id))?.mode || 'light') === 'dark';
+}
+
+const currentThemeChoice = () => document.documentElement.dataset.themeChoice || DEFAULT_THEME;
+
+function applyStoredTheme() {
+  applyTheme(localStorage.getItem('mailmuse.theme') || DEFAULT_THEME, { persist: false });
+}
+
+/**
+ * Write a theme to `<html>`, remember it, and mirror its brightness onto the
+ * native window.
+ *
+ * `data-theme` always receives the *concrete* id so CSS never needs duplicate
+ * `prefers-color-scheme` blocks; the user's choice (including `system`) is kept
+ * in `data-theme-choice`, `localStorage` and, when `save` is set, the settings
+ * file.
+ */
+function applyTheme(id = DEFAULT_THEME, { persist = true, save = false } = {}) {
+  const choice = THEME_BY_ID.has(id) ? id : DEFAULT_THEME;
+  const resolved = resolvedTheme(choice);
+  const dark = isDarkTheme(choice);
+
   document.documentElement.dataset.theme = resolved;
+  document.documentElement.dataset.themeChoice = choice;
+  if (persist) localStorage.setItem('mailmuse.theme', choice);
+
   const btn = $('#btn-theme');
-  if (btn) btn.innerHTML = icon(resolved === 'dark' ? 'sun' : 'moon');
-  localStorage.setItem('mailmuse.theme', theme);
+  if (btn) {
+    btn.innerHTML = icon(dark ? 'sun' : 'moon');
+    btn.title = `主题：${THEME_BY_ID.get(choice)?.label || choice}`;
+  }
+  syncThemeChecks(choice);
+  renderThemePop();
+  syncNativeTheme(dark ? 'dark' : 'light');
+
+  if (save && state.settings?.appearance) {
+    state.settings.appearance.theme = choice;
+    saveSettings({}, { quiet: true }).catch(() => {});
+  }
+  return choice;
+}
+
+/** Keep every theme entry point (topbar popover, settings tab) in sync. */
+function syncThemeChecks(choice) {
+  $$('[data-theme-set]').forEach((el) => {
+    const on = el.dataset.themeSet === choice;
+    el.classList.toggle('active', on);
+    el.setAttribute('aria-checked', on ? 'true' : 'false');
+  });
+}
+
+function renderThemePop() {
+  const pop = $('#theme-pop');
+  if (!pop) return;
+  const choice = currentThemeChoice();
+  pop.innerHTML = `
+    <div class="theme-pop-head"><strong>主题</strong><span>Edge 经典配色 · 选择会记住</span></div>
+    ${THEMES.map(
+      (t) => `<button class="theme-option ${t.id === choice ? 'active' : ''}" data-theme-set="${t.id}"
+        role="menuitemradio" aria-checked="${t.id === choice}" title="${esc(t.label)}">
+        <span class="theme-swatch" style="--sw-bg:linear-gradient(135deg,${t.bg} 55%,${t.rail});--sw-accent:${t.accent}"></span>
+        <span class="label"><b>${esc(t.label)}</b><i>${esc(t.note)}</i></span>
+      </button>`,
+    ).join('')}`;
+}
+
+function toggleThemePop(force) {
+  const pop = $('#theme-pop');
+  if (!pop) return;
+  const open = typeof force === 'boolean' ? force : pop.hidden;
+  if (open) renderThemePop();
+  pop.hidden = !open;
+  $('#btn-theme')?.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+/**
+ * Tell the OS which title bar to draw.
+ *
+ * Windows paints the decoration, so a light theme would otherwise keep a black
+ * bar. Two independent paths, both optional: the webview's own window API
+ * (needs `core:window:allow-set-theme`) and a Rust command that calls
+ * `Window::set_theme` directly. In a plain browser both are absent and the
+ * failure is swallowed on purpose — theming must never break the page.
+ */
+async function syncNativeTheme(mode) {
+  const target = mode === 'dark' ? 'dark' : 'light';
+  try {
+    const win = window.__TAURI__?.window;
+    const current = win?.getCurrentWindow?.() || win?.getCurrent?.();
+    if (current?.setTheme) {
+      await current.setTheme(target);
+      return;
+    }
+  } catch {
+    // Older shell, or the capability was not granted: try the command below.
+  }
+  try {
+    if (window.__TAURI__?.core?.invoke) {
+      await window.__TAURI__.core.invoke('set_window_theme', { theme: target });
+    }
+  } catch {
+    // Browser preview (no native window) — nothing to decorate.
+  }
 }
 
 function applyFontScale(scale) {
@@ -524,7 +642,8 @@ function applyFontScale(scale) {
 }
 
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-  if ((localStorage.getItem('mailmuse.theme') || 'system') === 'system') applyTheme('system');
+  // Only "follow the system" reacts; an explicit palette stays put.
+  if (currentThemeChoice() === 'system') applyTheme('system', { persist: false });
 });
 
 /* ------------------------------------------------------------------ renders */
@@ -728,28 +847,21 @@ function isAiConfigured() {
 function renderThread() {
   const t = state.thread;
   if (!t) return;
-  const first = t.messages[0];
-  const last = t.messages[t.messages.length - 1];
-  const others = [...new Set(t.messages.flatMap((m) => [m.from, ...(m.to || [])]).filter((a) => a.email !== currentAccount()?.email).map((a) => a.name || a.email))];
+  const count = t.messages.length;
+  const labels = [
+    ...(t.labels || []).map((l) => `<span class="tag">${esc(l)}</span>`),
+    ...(state.demo ? ['<span class="tag demo">演示数据</span>'] : []),
+  ];
 
+  // Subject + count only. The sender summary that used to sit here repeated
+  // the first message card's header (avatar, name, "收件人：我") verbatim, so
+  // the conversation now starts straight with the cards.
   $('#thread-head').innerHTML = `
     <div class="thread-title-row">
       <h1 class="thread-title">${esc(t.subject)}</h1>
+      <span class="tag count">${count} 封</span>
     </div>
-    <div class="thread-labels">
-      ${(t.labels || []).map((l) => `<span class="tag">${esc(l)}</span>`).join('')}
-      <span class="tag">${t.messages.length} 封</span>
-      ${state.demo ? '<span class="tag" style="color:var(--star)">演示数据</span>' : ''}
-    </div>
-    <div class="thread-sub">
-      <span class="avatar" style="background:${colorFor(t.participants?.[0]?.email || '')}">${esc(initials(t.participants?.[0]?.name, t.participants?.[0]?.email))}</span>
-      <div class="thread-sub-info">
-        <div class="line"><strong>${esc(others.slice(0, 3).join('、'))}</strong></div>
-        <div class="line"><span class="addr">收件人：我${others.length > 3 ? ` 等 ${others.length} 人` : ''}</span></div>
-      </div>
-      <span class="spacer"></span>
-      <span class="addr">${esc(fmtFull(last?.date))}</span>
-    </div>`;
+    ${labels.length ? `<div class="thread-labels">${labels.join('')}</div>` : ''}`;
 
   $('#thread-messages').innerHTML = t.messages
     .map((m, index) => {
@@ -768,6 +880,7 @@ function renderThread() {
 function messageCard(m, expanded) {
   const fromMe = m.from?.email === currentAccount()?.email;
   const toLine = (m.to || []).map((a) => a.name || a.email).join('、');
+  const snippet = String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 160);
   const body = m.html
     ? `<iframe class="email-frame" sandbox="allow-same-origin" title="邮件正文" data-msg-frame="${esc(m.id)}" srcdoc="${esc(emailDocument(m.html))}"></iframe>`
     : `<div class="email-text">${esc(m.text)}</div>`;
@@ -776,10 +889,11 @@ function messageCard(m, expanded) {
       <span class="avatar" style="background:${colorFor(m.from?.email || '')};width:34px;height:34px;font-size:12.5px">${esc(initials(m.from?.name, m.from?.email))}</span>
       <div class="who">
         <div class="name">${esc(m.from?.name || m.from?.email)}${fromMe ? '（我）' : ''}</div>
-        <div class="meta">发给 ${esc(toLine || '我')} · ${esc(fmtFull(m.date))}</div>
+        <div class="meta">发给 ${esc(toLine || '我')}</div>
       </div>
+      ${expanded || !snippet ? '' : `<span class="snippet">${esc(snippet)}</span>`}
       ${m.attachments?.length ? `<span class="attach-badge">${icon('attach')}</span>` : ''}
-      <span class="date">${esc(fmtDate(m.date))}</span>
+      <span class="date" title="${esc(fmtFull(m.date))}">${esc(fmtDate(m.date))}</span>
     </header>
     <div class="message-body">
       ${body}
@@ -2825,23 +2939,18 @@ function renderComposeSettings(body) {
 
 function renderAppearanceSettings(body) {
   const a = state.settings.appearance;
-  const themes = [
-    ['system', '跟随系统'],
-    ['light', '浅色'],
-    ['dark', '深色'],
-  ];
+  const choice = a.theme || DEFAULT_THEME;
   body.innerHTML = `
     <h3>外观</h3>
-    <p class="sub">布局与 Gmail 一致：左侧文件夹、中间列表、右侧阅读窗格。</p>
+    <p class="sub">布局与 Gmail 一致：左侧文件夹、中间列表、右侧阅读窗格。主题参考 Microsoft Edge 内置配色，点选即生效并记住。</p>
     <h4>主题</h4>
-    <div class="oauth-row">
-      ${themes
-        .map(
-          ([v, l]) => `<button class="oauth-btn" data-theme-set="${v}" style="${a.theme === v ? 'border-color:var(--accent)' : ''}">
-          <span class="logo" style="background:${v === 'dark' ? '#202124' : v === 'light' ? '#f1f3f4;color:#1f1f1f' : 'linear-gradient(135deg,#f1f3f4 50%,#202124 50%)'}">${v === 'dark' ? '🌙' : v === 'light' ? '☀️' : '◐'}</span>
-          <span>${l}</span></button>`,
-        )
-        .join('')}
+    <div class="theme-grid" id="theme-grid">
+      ${THEMES.map(
+        (t) => `<button class="theme-option ${t.id === choice ? 'active' : ''}" data-theme-set="${t.id}" aria-checked="${t.id === choice}">
+          <span class="theme-swatch" style="--sw-bg:linear-gradient(135deg,${t.bg} 55%,${t.rail});--sw-accent:${t.accent}"></span>
+          <span class="label"><b>${esc(t.label)}</b><i>${esc(t.note)}</i></span>
+        </button>`,
+      ).join('')}
     </div>
     <h4>密度</h4>
     <div class="grid-2">
@@ -2925,7 +3034,7 @@ function writableSettings(settings) {
   return out;
 }
 
-async function saveSettings(patch) {
+async function saveSettings(patch, { quiet = false } = {}) {
   const merged = structuredClone({ ...state.settings, ...patch });
   if (patch?.translation?.keys) {
     merged.translation.keys = { ...state.settings.translation.keys, ...patch.translation.keys };
@@ -2940,7 +3049,9 @@ async function saveSettings(patch) {
     const data = await api('/settings', { method: 'PUT', body: writableSettings(merged) });
     state.settings = data;
     renderEngineStatus();
-    toast('设置已保存');
+    // Theme changes fire on every palette click; a toast per click would be
+    // noise, so callers that already show their own feedback opt out.
+    if (!quiet) toast('设置已保存');
     return data;
   } catch (err) {
     toast(err.message, 'error', 5000);
@@ -2957,12 +3068,24 @@ function bindEvents() {
     localStorage.setItem('mailmuse.rail', app.classList.contains('rail-collapsed') ? 'collapsed' : 'expanded');
   });
 
-  $('#btn-theme').addEventListener('click', () => {
-    const current = document.documentElement.dataset.theme;
-    const next = current === 'dark' ? 'light' : 'dark';
-    applyTheme(next);
-    state.settings.appearance.theme = next;
-    saveSettings({}).catch(() => {});
+  // The topbar button opens the palette; the palette itself is delegated below
+  // so a re-render never leaves a dead listener behind.
+  $('#btn-theme').addEventListener('click', (event) => {
+    event.stopPropagation();
+    toggleThemePop();
+  });
+  $('#theme-pop').addEventListener('click', (event) => {
+    const option = event.target.closest('[data-theme-set]');
+    if (!option) return;
+    applyTheme(option.dataset.themeSet, { save: true });
+    toggleThemePop(false);
+  });
+  document.addEventListener('click', (event) => {
+    if (event.target.closest('.theme-wrap')) return;
+    toggleThemePop(false);
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') toggleThemePop(false);
   });
 
   $('#btn-settings').addEventListener('click', () => openSettings('accounts'));
@@ -3053,7 +3176,11 @@ function bindEvents() {
     const head = event.target.closest('.message-head');
     if (head && card) {
       if (!event.target.closest('[data-msg-act]')) {
-        card.classList.toggle('expanded');
+        const open = !card.classList.contains('expanded');
+        card.classList.toggle('expanded', open);
+        // A folded card hides its body with `display:none`, so its frames had
+        // no layout when first measured; re-measure once they are visible.
+        if (open) requestAnimationFrame(() => $$('iframe.email-frame', card).forEach(fitEmailFrame));
         return;
       }
     }
@@ -3170,9 +3297,9 @@ function bindEvents() {
     if (tab) renderSettings(tab.dataset.tab);
     const themeBtn = event.target.closest('[data-theme-set]');
     if (themeBtn) {
-      const theme = themeBtn.dataset.themeSet;
-      applyTheme(theme);
-      state.settings.appearance.theme = theme;
+      // Apply + persist right away: the swatch is a live preview, and the
+      // density/scale fields are saved by the tab's own button.
+      applyTheme(themeBtn.dataset.themeSet, { save: true });
       renderAppearanceSettings($('#settings-body'));
     }
   });

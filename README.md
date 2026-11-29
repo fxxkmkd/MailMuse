@@ -282,6 +282,30 @@ setx MICROSOFT_CLIENT_SECRET "yyy"                        # 可选
 
 ---
 
+## 主题与外观
+
+顶栏最右侧的主题按钮（☀/☾）打开调色盘，设置 → 外观里是同一套选择器，选中即生效并写进 `settings.json` 与 `localStorage`（下次启动先按 localStorage 还原，避免白屏闪烁，随后以后端设置为准）。
+
+| id | 名称 | 明暗 | 底色 / 侧边栏 | 强调色 |
+| --- | --- | --- | --- | --- |
+| `system` | 跟随系统 | 自动 | 按 `prefers-color-scheme` 解析为 light/dark | — |
+| `light` | 经典亮色 | 浅 | `#f5f6f8` / `#eaecef` | 微软蓝 `#0d63af` |
+| `dark` | 经典深色 | 深 | `#1a1a1a` / `#202124` | 暗蓝灰 `#7cb6ef` |
+| `sand` | 柔光米 | 浅 | `#f6f1e6` / `#ede6d8` | 暖琥珀 `#8a4e00` |
+| `sage` | 鼠尾草绿 | 浅 | `#eef3ee` / `#e2eae2` | 深森绿 `#2c6349` |
+| `ocean` | 静谧蓝 | 浅 | `#eef4fa` / `#e1ecf7` | 深海蓝 `#14568c` |
+| `lavender` | 暮光紫 | 浅 | `#f3f0f8` / `#e9e3f3` | 靛紫 `#5b3fa8` |
+| `midnight` | 午夜蓝 | 深 | `#0f172a` / `#131d33` | 亮青蓝 `#38bdf8` |
+
+- **一套令牌，七套取值**：`web/css/app.css` 顶部每个主题只给 `--bg / --surface / --text / --accent / --on-accent …` 赋值，组件规则一律写 `var(--…)`，所以新增主题不会漏掉某个控件。派生色（`--hover`、`--danger-soft`、`--accent-line`）由 `color-mix()` 从基础令牌算出，不必逐套重复。
+- **原生标题栏跟随**：`applyTheme()` 在写 `data-theme` 的同时调用 `window.__TAURI__.window.getCurrentWindow().setTheme('light' | 'dark')`，浅色系主题一律 `light`，深色系一律 `dark`；该能力缺失（浏览器调试、旧外壳）时回退到后端命令 `set_window_theme`（`Window::set_theme`），两边都失败也只吞掉异常，不影响页面。`tauri.conf.json` 里没有写死 `"theme"`，`capabilities/default.json` 额外声明了 `core:window:allow-set-theme`。
+- **对比度**：正文/次要文字/强调色在所有主题下对各自底色均 ≥ 4.5:1（含选中行 `--row-selected`、次要面 `--surface-2`），`--on-accent` 保证强调色按钮上的文字始终可读；复选框的对勾是一枚按主题切换的 SVG 令牌，深色主题下自动换成深色勾。
+- 写信窗口的正文区固定白底深字：那是待发送邮件的排版预览，跟着主题变色会让所见非所得。
+
+新增一套主题：复制一个 `[data-theme="…"]` 块改颜色 → 在 `web/js/app.js` 的 `THEMES` 里加一条（`mode` 决定原生标题栏明暗，`bg/rail/accent` 只用于色板预览）。后端把 `appearance.theme` 当普通字符串存，无需改动。
+
+---
+
 ## AI 的边界（重要）
 
 - 摘要 / 待办 / 草稿只发送**当前打开的线程**（默认最多 40 封，正文截断到约 26k 字符）。
