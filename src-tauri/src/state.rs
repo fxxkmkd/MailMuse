@@ -1,10 +1,11 @@
-//! Process-wide state: settings, storage, HTTP client, pending OAuth handshakes.
+//! Process-wide state: settings, storage, HTTP client.
 //!
 //! In the Tauri build there is no long-lived HTTP server, so `base_url` and the
-//! static `web_dir` are gone. The OAuth redirect URI is now bound to a one-shot
-//! loopback listener that lives only for the duration of a single sign-in (see
-//! `api::oauth_start`). Real-time push to the UI goes through
-//! `AppHandle::emit` instead of an SSE stream, but the internal broadcast
+//! static `web_dir` are gone. The OAuth `state` and PKCE verifier deliberately
+//! live nowhere in here: they are arguments of the one callback task that owns
+//! them (`api::oauth_start`), so a second sign-in — or a stale entry from five
+//! minutes ago — can never invalidate a live one. Real-time push to the UI goes
+//! through `AppHandle::emit` instead of an SSE stream, but the internal broadcast
 //! channel is kept so IDLE watchers and sync tasks can fan out one event to
 //! every interested listener without each holding an `AppHandle`.
 
@@ -16,20 +17,11 @@ use std::time::Instant;
 use crate::settings::SettingsStore;
 use crate::store::Store;
 
-pub struct PendingOauth {
-    pub verifier: String,
-    pub provider: String,
-    /// The loopback URL the one-shot listener is bound to for this handshake.
-    pub redirect_uri: String,
-    pub created_at: i64,
-}
-
 pub struct AppState {
     pub data_dir: PathBuf,
     pub settings: RwLock<SettingsStore>,
     pub store: Store,
     pub http: reqwest::Client,
-    pub pending_oauth: Mutex<HashMap<String, PendingOauth>>,
     pub started_at: Instant,
     /// Internal event bus. IDLE/sync publish here; a forwarder in `lib.rs`
     /// drains it and re-emits onto the Tauri `AppHandle` so the webview gets
@@ -64,7 +56,6 @@ impl AppState {
             settings: RwLock::new(settings),
             store,
             http,
-            pending_oauth: Mutex::new(HashMap::new()),
             started_at: Instant::now(),
             events,
             idle_accounts: Mutex::new(HashSet::new()),

@@ -9,6 +9,7 @@
 //! loopback listener instead of a long-lived HTTP server route.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -21,7 +22,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::mail::{accounts, ews, imap, mime, providers, smtp, sync};
 use crate::model::{Address, Message, Thread};
 use crate::query::SearchQuery;
-use crate::state::{AppState, PendingOauth};
+use crate::state::AppState;
 use crate::threads;
 use crate::translate;
 use crate::util::{new_id, now_iso};
@@ -88,8 +89,11 @@ pub struct OauthStart {
 
 /// Begin an OAuth sign-in. A one-shot loopback listener is bound on a random
 /// 127.0.0.1 port only for the duration of this handshake; the moment the
-/// provider redirects back with a code, the listener is dropped and the port
-/// is released. No port is held while the user is not signing in.
+/// provider redirects back with a code, the listener is dropped and the port is
+/// released. No port is held while the user is not signing in.
+///
+/// No client id has to exist beforehand: `auth::credentials` falls back to the
+/// built-in Thunderbird client, so the button works on a fresh install.
 ///
 /// The browser is opened **from Rust**: the webview's `window.open` is not
 /// reliable under WebView2, and a failed `openUrl` IPC call used to disappear
@@ -100,19 +104,14 @@ pub async fn oauth_start(
     state: tauri::State<'_, Arc<AppState>>,
     body: OauthStart,
 ) -> ApiResult<Value> {
-    // Check the credentials before binding a port, so a missing client id is a
-    // clear message instead of a hang followed by a timeout.
-    let Some(client) = auth::client_for(&body.provider) else {
+    if auth::client_for(&body.provider).is_none() {
         return Err(ApiError::bad(format!("不支持的 OAuth 提供方: {}", body.provider)));
-    };
-    if !auth::configured(&body.provider) {
-        return Err(ApiError::bad(format!(
-            "还没有填写 {} 的 OAuth Client ID：请在「设置 → 账号与协议」的「OAuth 一键登录」里填写并保存后重试",
-            client.label
-        )));
     }
 
-    // Bind first so we know the real port before building the auth URL.
+    // Bind first so the real port can go into the redirect URI, which then has
+    // to be byte-identical in three places: the authorize request, the token
+    // exchange and the listener's own route check. Any drift is
+    // `redirect_uri_mismatch` at the exchange step.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| ApiError::internal(format!("无法绑定本地回调端口: {e}")))?;
@@ -120,34 +119,38 @@ pub async fn oauth_start(
         .local_addr()
         .map_err(|e| ApiError::internal(format!("读取本地端口失败: {e}")))?
         .port();
-    let redirect = format!("http://127.0.0.1:{port}/callback");
+
+    // `localhost`, not `127.0.0.1`: the Thunderbird client ids are registered
+    // with a loopback redirect of `http://localhost`, and both Google and
+    // Microsoft accept *any* port on that host (RFC 8252 §7.3) but reject a
+    // different host. The listener still binds `127.0.0.1`, so nothing is
+    // exposed beyond the loopback interface.
+    let redirect = format!("http://localhost:{port}/callback");
 
     let request = auth::build_auth_request(&body.provider, &redirect, body.login_hint.as_deref())
         .map_err(ApiError::bad)?;
 
-    {
-        let mut pending = state.pending_oauth.lock().unwrap_or_else(|e| e.into_inner());
-        pending.retain(|_, v| crate::util::now_ms() - v.created_at < 10 * 60 * 1000);
-        pending.insert(
-            request.state.clone(),
-            PendingOauth {
-                verifier: request.verifier.clone(),
-                provider: body.provider.clone(),
-                redirect_uri: redirect,
-                created_at: crate::util::now_ms(),
-            },
-        );
-    }
-
-    // Accept exactly one connection, parse the redirect, finish the flow, then
-    // release the port. The browser hands the window back to us through the
-    // emitted event.
-    let state_arc = state.inner().clone();
-    let state_token = request.state.clone();
+    // `state` and the PKCE verifier travel into the callback task as plain
+    // arguments: they belong to this one sign-in. A process-wide map keyed by
+    // state used to hold them, which meant a stale entry (or a second click)
+    // could make a live callback look forged.
+    let callback_state = request.state.clone();
+    let callback_verifier = request.verifier.clone();
     let provider = body.provider.clone();
+    let callback_redirect = redirect.clone();
+    let state_arc = state.inner().clone();
     let app_for_callback = app.clone();
     tokio::spawn(async move {
-        run_oauth_callback(app_for_callback, state_arc, listener, provider, state_token).await;
+        run_oauth_callback(
+            app_for_callback,
+            state_arc,
+            listener,
+            provider,
+            callback_redirect,
+            callback_state,
+            callback_verifier,
+        )
+        .await;
     });
 
     // Open the system browser from the backend. `opener` goes through
@@ -161,127 +164,299 @@ pub async fn oauth_start(
     .await
     .unwrap_or(false);
 
-    Ok(json!({ "url": request.url, "state": request.state, "opened": opened }))
+    Ok(json!({ "url": request.url, "opened": opened, "redirectUri": redirect }))
 }
 
-/// Drain the one-shot listener, exchange the code, emit the result.
+/// How long a sign-in may wait for the browser before the port is released.
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Serve the loopback callback until the real redirect arrives.
+///
+/// The browser does not send exactly one request to a loopback URL: it fires
+/// `/favicon.ico` — and sometimes an empty preconnect — alongside the redirect.
+/// The old code accepted a single connection and treated whatever arrived first
+/// as the callback, so a favicon request (which carries neither `code` nor
+/// `state`) consumed the handshake. That is the whole cause of the two symptoms
+/// reported: an error page reading "授权未完成，请重试", and "state 不匹配".
+/// Stray requests now get `204 No Content` and the loop keeps waiting.
 async fn run_oauth_callback(
     app: tauri::AppHandle,
     state: Arc<AppState>,
     listener: tokio::net::TcpListener,
     provider: String,
+    redirect_uri: String,
     expected_state: String,
+    verifier: String,
 ) {
-    // The provider should redirect within a couple of minutes; give up after 10.
-    let accept = tokio::time::timeout(std::time::Duration::from_secs(600), listener.accept()).await;
-    let (mut stream, _) = match accept {
-        Ok(Ok(conn)) => conn,
-        _ => return,
-    };
-    // Read the request line + headers (we only need the query string).
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut buf = [0u8; 4096];
-    let n = match stream.read(&mut buf).await {
-        Ok(n) if n > 0 => n,
-        _ => return,
-    };
-    let request = String::from_utf8_lossy(&buf[..n]);
-    let path = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
-    let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let deadline = tokio::time::Instant::now() + CALLBACK_TIMEOUT;
+    // Borrowed once, outside the loop: the exchange future must own the code it
+    // receives but may borrow the rest for the lifetime of this task.
+    let app_state: &AppState = &state;
+    let provider_ref = &provider;
+    let verifier_ref = &verifier;
+    let redirect_ref = &redirect_uri;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let Ok(Ok((stream, _))) = tokio::time::timeout(left, listener.accept()).await else {
+            break;
+        };
+        let outcome = handle_callback_connection(stream, &expected_state, |code| async move {
+            finish_sign_in(app_state, provider_ref, &code, verifier_ref, redirect_ref).await
+        })
+        .await;
 
-    // Respond to the browser so it shows a friendly page instead of a hang.
-    let (code, err, err_desc, got_state) = parse_callback_query(query);
-    let (title, body_text, ok) = match (&code, &err) {
-        (Some(_), None) => ("✓ 已连接", "授权成功，正在添加账号…", true),
-        _ => ("连接失败", "授权未完成，请重试", false),
-    };
-    let color = if ok { "#0b57d0" } else { "#b3261e" };
-    let html = format!(
-        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<title>MailMuse 授权</title>
-<style>
-body{{font-family:system-ui,sans-serif;background:#f6f8fc;display:grid;place-items:center;height:100vh;margin:0}}
-.card{{background:#fff;padding:32px 40px;border-radius:20px;box-shadow:0 12px 32px rgba(60,64,67,.16);max-width:420px;text-align:center}}
-h1{{font-size:18px;margin:0 0 12px;color:{color}}}p{{margin:0;color:#444746;line-height:1.6;font-size:14px}}
-</style></head><body><div class="card"><h1>{title}</h1><p>{body_text}</p></div></body></html>"#
-    );
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        html.len(),
-        html
-    );
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
-
-    // Finish the exchange only if the state matches; ignore otherwise.
-    if got_state != expected_state {
-        let _ = app.emit("oauth:complete", json!({ "ok": false, "error": "state 不匹配，请重试" }));
-        return;
+        if let Outcome::Done(result) = outcome {
+            match result {
+                Ok(email) => {
+                    let _ = app.emit("oauth:complete", json!({ "ok": true, "email": email, "provider": provider }));
+                    // New account: pick up IDLE immediately instead of next launch.
+                    crate::mail::idle::ensure(&state);
+                }
+                Err(error) => {
+                    let _ = app.emit("oauth:complete", json!({ "ok": false, "provider": provider, "error": error }));
+                }
+            }
+            return;
+        }
     }
 
-    let result = complete_oauth(&state, code, got_state, err, err_desc).await;
-    let payload = match result {
-        Ok(email) => json!({ "ok": true, "email": email, "provider": provider }),
-        Err(err) => json!({ "ok": false, "error": err }),
-    };
-    let _ = app.emit("oauth:complete", payload);
-    // New account: pick up IDLE immediately.
-    crate::mail::idle::ensure(&state);
+    // Nothing arrived: say why, instead of leaving the UI spinning forever.
+    let label = auth::client_for(&provider).map_or("OAuth", |client| client.label);
+    let _ = app.emit(
+        "oauth:complete",
+        json!({
+            "ok": false,
+            "provider": provider,
+            "error": format!("{label} 授权超时：3 分钟内没有收到浏览器回调。请确认浏览器没有拦截跳转，然后重新点一次登录。"),
+        }),
+    );
 }
 
-fn parse_callback_query(query: &str) -> (Option<String>, Option<String>, Option<String>, String) {
-    let mut code = None;
-    let mut err = None;
-    let mut err_desc = None;
-    let mut state = String::new();
-    for pair in query.split('&') {
-        let (k, v) = match pair.split_once('=') { Some(kv) => kv, None => continue };
-        let val = percent_decode(v);
-        match k {
-            "code" => code = Some(val),
-            "error" => err = Some(val),
-            "error_description" => err_desc = Some(val),
-            "state" => state = val,
+/// What one loopback connection turned out to be.
+#[derive(Debug)]
+enum Outcome {
+    /// Browser noise, a stale sign-in, or an unparseable request: the loop keeps
+    /// listening.
+    KeepWaiting,
+    /// The handshake is over. The browser already has its page; the payload is
+    /// the connected mailbox or the reason it failed.
+    Done(Result<String, String>),
+}
+
+/// One parsed request line from the loopback listener.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Callback {
+    /// Whether the path is the redirect path (`/callback`).
+    route: bool,
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+impl Callback {
+    /// The requests worth acting on: on the redirect path and carrying either a
+    /// code or an error. Everything else — `/favicon.ico`, a bare preconnect to
+    /// `/callback`, the browser's own probes — is noise and must not end the
+    /// handshake.
+    fn on_route(&self) -> bool {
+        self.route && (self.code.is_some() || self.error.is_some())
+    }
+}
+
+/// Parse the request target exactly the way the provider encoded it. Kept pure
+/// so the favicon/route/decoding rules can be tested without a socket.
+fn parse_callback_target(target: &str) -> Option<Callback> {
+    let absolute = target.starts_with("http://") || target.starts_with("https://");
+    let candidate = if absolute { target.to_string() } else { format!("http://localhost{target}") };
+    let url = url::Url::parse(&candidate).ok()?;
+
+    let mut out = Callback { route: url.path().starts_with("/callback"), ..Default::default() };
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "code" => out.code = Some(value.to_string()),
+            "state" => out.state = Some(value.to_string()),
+            "error" => out.error = Some(value.to_string()),
+            "error_description" => out.error_description = Some(value.to_string()),
             _ => {}
         }
     }
-    (code, err, err_desc, state)
+    Some(out)
 }
 
-fn percent_decode(input: &str) -> String {
-    use percent_encoding::percent_decode_str;
-    percent_decode_str(input).decode_utf8_lossy().to_string()
-}
+/// Serve one connection on the loopback port.
+///
+/// `finish` performs the code exchange, so the browser gets a page that names
+/// the real reason a sign-in failed instead of a generic "授权未完成". It is a
+/// parameter rather than a direct call so the socket-level behaviour (what ends
+/// the handshake, what does not) can be tested without `AppState`.
+async fn handle_callback_connection<F, Fut>(
+    mut stream: tokio::net::TcpStream,
+    expected_state: &str,
+    finish: F,
+) -> Outcome
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    use tokio::io::AsyncReadExt;
 
-async fn complete_oauth(
-    state: &AppState,
-    code: Option<String>,
-    state_token: String,
-    error: Option<String>,
-    error_description: Option<String>,
-) -> Result<String, String> {
-    if let Some(err) = error {
-        return Err(format!("{err}: {}", error_description.unwrap_or_default()));
-    }
-    let code = code.ok_or("回调缺少 code 参数")?;
+    // A preconnect can connect and never send a byte; do not let it park the loop.
+    let mut buf = [0u8; 8192];
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await;
+    let n = match read {
+        Ok(Ok(n)) if n > 0 => n,
+        _ => return Outcome::KeepWaiting,
+    };
+    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+    let target = head
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_default()
+        .to_string();
 
-    let pending = {
-        let mut map = state.pending_oauth.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&state_token).ok_or("state 无效或已过期，请重新登录")?
+    // A real URL parser, not `split('&')`: this is where `%2B`, `+`, repeated
+    // keys and an unexpected fragment either decode correctly or silently
+    // produce a state that can never match.
+    let Some(callback) = parse_callback_target(&target) else {
+        let body = page(
+            400,
+            "无法解析的回调",
+            "浏览器发来的地址不是合法的回调 URL，请回到 MailMuse 重新点一次登录。",
+        );
+        respond(&mut stream, 400, &body).await;
+        return Outcome::KeepWaiting;
     };
 
-    let (tokens, profile) = auth::exchange_code(&state.http, &pending.provider, &code, &pending.verifier, &pending.redirect_uri)
-        .await?;
+    // `/favicon.ico`, a speculative preconnect, or any other request the browser
+    // makes on its own. Acknowledge it and keep waiting for the redirect.
+    if !callback.on_route() {
+        respond(&mut stream, 204, "").await;
+        return Outcome::KeepWaiting;
+    }
 
-    let account = accounts::upsert_oauth_account(
-        state,
-        &pending.provider,
-        tokens,
-        profile.clone(),
-        None,
+    let Callback { code, state: got_state, error, error_description, .. } = callback;
+
+    if got_state.as_deref() != Some(expected_state) {
+        // Keep listening: this belongs to another (probably older) sign-in, and
+        // the redirect we are waiting for may still be on its way.
+        let body = page(
+            400,
+            "state 不匹配",
+            "这次回调的 state 与当前登录请求不一致。\n\
+             常见原因：打开了一个旧的授权标签页，或同时点了两次登录。\n\
+             请回到 MailMuse 重新点一次登录 —— 每个授权窗口都有独立的 state 和端口。",
+        );
+        respond(&mut stream, 400, &body).await;
+        return Outcome::KeepWaiting;
+    }
+
+    if let Some(err) = error {
+        let detail = match error_description {
+            Some(description) if !description.is_empty() => format!("{err}：{description}"),
+            _ => err,
+        };
+        let body = page(
+            400,
+            "授权被拒绝",
+            &format!("{detail}\n\n可以回到 MailMuse 重试，或改用 IMAP / POP3 授权码登录。"),
+        );
+        respond(&mut stream, 400, &body).await;
+        return Outcome::Done(Err(detail));
+    }
+
+    let Some(code) = code else {
+        // `error` was set but empty: fall through with a readable message.
+        let message = "授权服务器既没有返回 code，也没有说明原因。请重新登录。".to_string();
+        respond(&mut stream, 400, &page(400, "连接失败", &message)).await;
+        return Outcome::Done(Err(message));
+    };
+
+    // Exchange *before* answering, so the page can state the real reason.
+    match finish(code).await {
+        Ok(email) => {
+            let body = page(200, "授权成功", &format!("{email} 已连接，可以关闭此页面回到 MailMuse。"));
+            respond(&mut stream, 200, &body).await;
+            Outcome::Done(Ok(email))
+        }
+        Err(err) => {
+            let body = page(
+                400,
+                "连接失败",
+                &format!("{err}\n\n可以回到 MailMuse 重试，或改用 IMAP / POP3 授权码登录。"),
+            );
+            respond(&mut stream, 400, &body).await;
+            Outcome::Done(Err(err))
+        }
+    }
+}
+
+/// The page the browser shows. `status` only picks the accent colour and the
+/// icon, so a success and a failure look like different outcomes at a glance.
+fn page(status: u16, title: &str, text: &str) -> String {
+    let ok = (200..300).contains(&status);
+    let color = if ok { "#0b57d0" } else { "#b3261e" };
+    let mark = if ok { "✓" } else { "!" };
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MailMuse 授权</title>
+<style>
+body{{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#f6f8fc;display:grid;place-items:center;min-height:100vh;margin:0;padding:24px}}
+.card{{background:#fff;padding:32px 40px;border-radius:20px;box-shadow:0 12px 32px rgba(60,64,67,.16);max-width:460px;text-align:center}}
+.mark{{width:48px;height:48px;border-radius:50%;background:{color}1a;color:{color};font-size:24px;font-weight:600;display:grid;place-items:center;margin:0 auto 14px}}
+h1{{font-size:18px;margin:0 0 12px;color:{color}}}
+p{{margin:0;color:#444746;line-height:1.7;font-size:14px;white-space:pre-wrap;word-break:break-word}}
+</style></head><body><div class="card"><div class="mark">{mark}</div><h1>{}</h1><p>{}</p></div></body></html>"#,
+        escape_html(title),
+        escape_html(text)
     )
-    .map_err(|e| e.message)?;
+}
 
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+async fn respond(stream: &mut tokio::net::TcpStream, status: u16, body: &str) {
+    use tokio::io::AsyncWriteExt;
+    let reason = match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        _ => "OK",
+    };
+    let response = if body.is_empty() {
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    } else {
+        format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+/// Exchange the code and store the account. Same code path for the first
+/// sign-in and for re-authorising an existing account.
+async fn finish_sign_in(
+    state: &AppState,
+    provider: &str,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+) -> Result<String, String> {
+    let (tokens, profile) = auth::exchange_code(&state.http, provider, code, verifier, redirect_uri).await?;
+    let account = accounts::upsert_oauth_account(state, provider, tokens, profile, None).map_err(|e| e.message)?;
     Ok(account.email)
 }
 
@@ -1350,6 +1525,156 @@ pub async fn stats(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Value> {
         "byFolder": by_folder,
         "totalMessages": state.store.messages.count(),
     }))
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::*;
+
+    /// The regression this whole rewrite is about: the browser asks for
+    /// `/favicon.ico` (and sometimes only a bare `/callback`) on its own, and the
+    /// old single-accept listener treated the first of those as the callback.
+    #[test]
+    fn browser_noise_is_not_the_callback() {
+        for target in ["/favicon.ico", "/callback", "/", "/callback?state=abc"] {
+            let parsed = parse_callback_target(target).expect("parseable target");
+            assert!(!parsed.on_route(), "{target} must not end the handshake");
+        }
+    }
+
+    #[test]
+    fn a_real_redirect_is_decoded_and_kept() {
+        let parsed = parse_callback_target("/callback?code=4%2F0Ab_c-1&state=AbC123&scope=mail").unwrap();
+        assert!(parsed.on_route());
+        assert_eq!(parsed.code.as_deref(), Some("4/0Ab_c-1"));
+        assert_eq!(parsed.state.as_deref(), Some("AbC123"));
+
+        // An absolute request line (proxy-style) parses too.
+        let absolute = parse_callback_target("http://localhost:9/callback?code=x&state=y").unwrap();
+        assert!(absolute.on_route());
+        assert_eq!(absolute.code.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn a_refusal_is_the_callback_and_carries_its_reason() {
+        let parsed =
+            parse_callback_target("/callback?error=access_denied&error_description=User%20denied&state=abc").unwrap();
+        assert!(parsed.on_route());
+        assert_eq!(parsed.error.as_deref(), Some("access_denied"));
+        assert_eq!(parsed.error_description.as_deref(), Some("User denied"));
+        assert_eq!(parsed.state.as_deref(), Some("abc"));
+        assert!(parsed.code.is_none());
+    }
+
+    /// The redirect the authorize request advertises must be the one the
+    /// listener serves — same host, same path, only the port varies.
+    #[test]
+    fn the_advertised_redirect_matches_the_listener_route() {
+        let request = crate::auth::build_auth_request("google", "http://localhost:51234/callback", None).unwrap();
+        assert!(
+            request.url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A51234%2Fcallback"),
+            "unexpected redirect in {}",
+            request.url
+        );
+        assert!(!request.url.contains("127.0.0.1"), "127.0.0.1 is not a registered loopback host");
+        assert!(parse_callback_target("/callback?code=x&state=y").unwrap().on_route());
+    }
+
+    /// Error text lands in the browser page, so it must never be markup.
+    #[test]
+    fn the_result_page_escapes_provider_text() {
+        let html = page(400, "连接失败", "<script>alert(1)</script> & \"quoted\"");
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(html.contains("&amp;"));
+        assert!(html.contains("&quot;"));
+    }
+
+    /// End-to-end over a real socket: a `/favicon.ico` request must be answered
+    /// and then ignored, and only the redirect carrying the right `state` may
+    /// end the handshake. This is the exact sequence that used to break.
+    #[tokio::test]
+    async fn a_favicon_request_does_not_consume_the_callback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let mut outcomes = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.expect("accept");
+                outcomes.push(
+                    handle_callback_connection(stream, "StateAbC123", |code| async move {
+                        Ok(format!("signed-in:{code}"))
+                    })
+                    .await,
+                );
+            }
+            outcomes
+        });
+
+        let responses = [
+            "GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /callback?code=4%2F0Ab&state=StateAbC123 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ];
+        let mut seen = Vec::new();
+        for request in responses {
+            let mut sock = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            sock.write_all(request.as_bytes()).await.expect("write");
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.expect("read");
+            seen.push(String::from_utf8_lossy(&buf[..n]).to_string());
+        }
+
+        assert!(seen[0].starts_with("HTTP/1.1 204"), "favicon must not be a page: {}", &seen[0][..40]);
+        assert!(seen[1].starts_with("HTTP/1.1 200"));
+        assert!(seen[1].contains("signed-in:4/0Ab"), "the code must survive decoding");
+
+        let outcomes = server.await.expect("server");
+        assert!(matches!(outcomes[0], Outcome::KeepWaiting), "favicon kept the handshake open");
+        match &outcomes[1] {
+            Outcome::Done(Ok(email)) => assert_eq!(email, "signed-in:4/0Ab"),
+            other => panic!("expected a completed sign-in, got {other:?}"),
+        }
+    }
+
+    /// A stale window (wrong state) is reported to the browser but must not end
+    /// the sign-in the user is actually waiting for.
+    #[tokio::test]
+    async fn a_stale_state_is_answered_but_keeps_the_listener_open() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.expect("accept");
+                seen.push(handle_callback_connection(stream, "fresh", |code| async move { Ok(code) }).await);
+            }
+            seen
+        });
+
+        let mut stale = String::new();
+        for request in [
+            "GET /callback?code=old&state=stale HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /callback?code=new&state=fresh HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ] {
+            let mut sock = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            sock.write_all(request.as_bytes()).await.expect("write");
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.expect("read");
+            if stale.is_empty() {
+                stale = String::from_utf8_lossy(&buf[..n]).to_string();
+            }
+        }
+
+        assert!(stale.starts_with("HTTP/1.1 400"));
+        assert!(stale.contains("state 不匹配"));
+        let outcomes = server.await.expect("server");
+        assert!(matches!(outcomes[0], Outcome::KeepWaiting));
+        assert!(matches!(outcomes[1], Outcome::Done(Ok(ref code)) if code == "new"));
+    }
 }
 
 #[cfg(test)]

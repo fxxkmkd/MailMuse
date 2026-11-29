@@ -2280,12 +2280,15 @@ function renderSettings(tab) {
 function renderAccountSettings(body) {
   // OAuth 回调：桌面版在发起授权时才绑定一个随机空闲的本地回环端口，启动时
   // 并不存在一个「固定回调地址」可以展示，所以绝不渲染后端给的占位串
-  // （形如 `http://127.0.0.1:/callback`，端口为空），只给用户明确的说明文案。
-  // OAuth 凭据现在保存在 settings.json 里，界面上直接填即可；环境变量只作兜底，
-  // 所以这两个开关要同时看「刚保存的设置」和启动时的 capability。
+  // （形如 `http://localhost:/callback`，端口为空），只给用户明确的说明文案。
+  // 凭据现在有内置兜底（Thunderbird 的公开桌面客户端），所以下面两个按钮
+  // 永远可点：留空就是走内置通道，填了才走用户自己的注册。
   const oauthCfg = state.settings?.oauth || {};
-  const oauthGoogle = Boolean(String(oauthCfg.googleClientId || '').trim()) || Boolean(state.capabilities?.oauthGoogle);
-  const oauthMs = Boolean(String(oauthCfg.microsoftClientId || '').trim()) || Boolean(state.capabilities?.oauthMicrosoft);
+  const oauthProviders = state.oauth?.providers || {};
+  const channelOf = (key) => {
+    const source = oauthProviders[key]?.source || 'builtin';
+    return source === 'settings' ? '自定义 Client ID' : source === 'env' ? '环境变量 Client ID' : '内置通道';
+  };
   const googleSecretSaved = Boolean(oauthCfg.googleClientSecret?.configured);
   const msSecretSaved = Boolean(oauthCfg.microsoftClientSecret?.configured);
   // MAPI 探测改为用户意图驱动（点测试/添加时才探测），启动时不再自动弹窗。
@@ -2321,50 +2324,51 @@ function renderAccountSettings(body) {
       .join('') || '<div class="notice">还没有账号。下面可以用 OAuth 或 IMAP 授权码登录。</div>'}
 
     <h4>OAuth 一键登录</h4>
-    <p class="sub" style="margin-top:0">填入自己申请的 OAuth 客户端 ID 即可启用下方按钮，凭据保存在本机 data/settings.json，不会上传。桌面应用请把客户端类型建成「桌面应用 / 移动应用」，重定向 URI 登记 <code>http://127.0.0.1</code>（回环端口允许变化）。</p>
+    <p class="sub" style="margin-top:0">已内置可用的公开客户端通道（Thunderbird 的桌面端 Client ID），<strong>装好就能直接点下面的按钮登录</strong>，不需要先创建 Google Cloud 项目或 Azure 应用。想把邮件授权记在自己的应用名下时，再填下方的 Client ID 覆盖内置通道；凭据只存在本机 data/settings.json。</p>
     <div class="grid-2">
       <div class="field">
-        <label>Google Client ID</label>
-        <input id="oauth-google-id" placeholder="xxxxx.apps.googleusercontent.com" autocomplete="off" spellcheck="false" value="${esc(oauthCfg.googleClientId || '')}">
+        <label>Google Client ID（高级）</label>
+        <input id="oauth-google-id" placeholder="留空则默认使用内置通道（推荐）" autocomplete="off" spellcheck="false" value="${esc(oauthCfg.googleClientId || '')}">
       </div>
       <div class="field">
         <label>Google Client Secret（可选）</label>
         <input id="oauth-google-secret" type="password" autocomplete="off"
-          placeholder="${googleSecretSaved ? '已保存，留空则不修改' : '桌面应用通常不需要'}">
+          placeholder="${googleSecretSaved ? '已保存，留空则不修改' : '内置通道自动带上；自定义 Web 客户端才需要'}">
       </div>
     </div>
     <div class="grid-2">
       <div class="field">
-        <label>Microsoft Client ID</label>
-        <input id="oauth-ms-id" placeholder="00000000-0000-0000-0000-000000000000" autocomplete="off" spellcheck="false" value="${esc(oauthCfg.microsoftClientId || '')}">
+        <label>Microsoft Client ID（高级）</label>
+        <input id="oauth-ms-id" placeholder="留空则默认使用内置通道（推荐）" autocomplete="off" spellcheck="false" value="${esc(oauthCfg.microsoftClientId || '')}">
       </div>
       <div class="field">
         <label>Microsoft Client Secret（可选）</label>
         <input id="oauth-ms-secret" type="password" autocomplete="off"
-          placeholder="${msSecretSaved ? '已保存，留空则不修改' : '公共客户端可不填'}">
+          placeholder="${msSecretSaved ? '已保存，留空则不修改' : '公共客户端走纯 PKCE，无需填写'}">
       </div>
     </div>
     <div class="row-flex" style="gap:8px;margin:4px 0 16px">
       <button class="btn-secondary" data-acc-action="save-oauth">${icon('check')}保存 OAuth 凭据</button>
-      <span class="sub" style="margin:0">${oauthGoogle ? '✓ Google 已配置' : 'Google 未配置'} · ${oauthMs ? '✓ Microsoft 已配置' : 'Microsoft 未配置'}</span>
+      <span class="sub" style="margin:0">Google：${channelOf('google')} · Microsoft：${channelOf('microsoft')}</span>
     </div>
     <div class="oauth-row">
-      <button class="oauth-btn" data-oauth="google" ${oauthGoogle ? '' : 'disabled'}>
+      <button class="oauth-btn" data-oauth="google">
         <span class="logo" style="background:#ea4335">G</span>
-        <span>使用 Google 登录<span class="small">${oauthGoogle ? 'Gmail / Workspace，OAuth2 + PKCE' : '请先填写上方 Google Client ID'}</span></span>
+        <span>使用 Google 登录<span class="small">Gmail / Workspace · ${channelOf('google')}</span></span>
       </button>
-      <button class="oauth-btn" data-oauth="microsoft" ${oauthMs ? '' : 'disabled'}>
+      <button class="oauth-btn" data-oauth="microsoft">
         <span class="logo" style="background:#0f6cbd">M</span>
-        <span>使用 Microsoft 登录<span class="small">${oauthMs ? 'Outlook / Microsoft 365' : '请先填写上方 Microsoft Client ID'}</span></span>
+        <span>使用 Microsoft 登录<span class="small">Outlook / Microsoft 365 · ${channelOf('microsoft')}</span></span>
       </button>
     </div>
     <div class="field" style="margin-top:12px">
       ${isTauri
         ? `<label>OAuth 回调</label>
-          <div class="help"><code>http://127.0.0.1:&lt;随机空闲端口&gt;/callback</code>（授权时自动监听）：点击上方登录按钮后，应用会临时绑定一个本地回环空闲端口接收回调，完成后立即释放，无需手工配置。
-          授权页面会由应用直接调用系统默认浏览器打开；若没有自动弹出，可复制上面登记的回调说明自行排查默认浏览器设置。</div>`
+          <div class="help"><code>http://localhost:&lt;随机空闲端口&gt;/callback</code>（授权时自动监听）：点击登录后应用临时绑定一个本地回环端口接收回调，结束或 3 分钟超时后立即释放，无需手工配置。
+          自己注册应用时，重定向 URI 只需登记 <code>http://localhost</code>——回环地址的端口允许变化（RFC 8252）。
+          授权页面由应用直接调用系统默认浏览器打开；若没有自动弹出，检查默认浏览器是否拦截了跳转。</div>`
         : `<label>OAuth 回调</label>
-          <div class="help">当前是浏览器演示模式，没有本地后端，OAuth 登录不可用；请通过桌面应用（Tauri）使用，届时回调为 <code>http://127.0.0.1:&lt;随机空闲端口&gt;/callback</code>（授权时自动监听）。</div>`}
+          <div class="help">当前是浏览器演示模式，没有本地后端，OAuth 登录不可用；请通过桌面应用（Tauri）使用，届时回调为 <code>http://localhost:&lt;随机空闲端口&gt;/callback</code>（授权时自动监听）。</div>`}
     </div>
 
     <h4>IMAP / POP3 / EWS 登录</h4>
@@ -3482,20 +3486,10 @@ function onSettingsChange(event) {
 }
 
 async function startOauth(provider) {
-  const label = provider === 'google' ? 'Google' : 'Microsoft';
-  const idField = provider === 'google' ? '#oauth-google-id' : '#oauth-ms-id';
-  const savedId = provider === 'google' ? state.settings?.oauth?.googleClientId : state.settings?.oauth?.microsoftClientId;
-  const enabled = provider === 'google' ? state.capabilities?.oauthGoogle : state.capabilities?.oauthMicrosoft;
-  if (!String(savedId || '').trim() && !enabled) {
-    // Explicit feedback beats a button that looks clickable and does nothing.
-    toast(`请先填写并保存 ${label} Client ID`, 'error', 6000);
-    const field = $(idField);
-    if (field) {
-      openSettings('accounts');
-      field.focus();
-    }
-    return;
-  }
+  // No client-id gate any more: the backend falls back to the built-in
+  // Thunderbird client, so the button works on a fresh install. A missing id is
+  // no longer a reason to refuse — the sign-in either succeeds or the provider
+  // itself explains what it objected to.
   try {
     const data = await api(`/oauth/start?provider=${encodeURIComponent(provider)}`);
     if (!data?.url) throw new Error('后端没有返回授权地址');
@@ -3608,18 +3602,25 @@ async function handleAccountAction(action, id) {
         oauth: { googleClientId, microsoftClientId, googleClientSecret, microsoftClientSecret },
       });
       state.settings = data;
-      // The backend reads the ids from settings immediately, so the capability
-      // flags (and therefore the login buttons) can be updated in place.
-      state.capabilities = {
-        ...state.capabilities,
-        oauthGoogle: Boolean(String(data.oauth?.googleClientId || '').trim()),
-        oauthMicrosoft: Boolean(String(data.oauth?.microsoftClientId || '').trim()),
-      };
+      // The backend reads the ids from settings immediately. Only the *channel
+      // label* has to follow: a cleared field means "use the built-in client",
+      // not "login disabled", so the buttons stay enabled either way.
+      const sourceOf = (id) => (String(id || '').trim() ? 'settings' : 'builtin');
+      if (state.oauth?.providers) {
+        state.oauth = {
+          ...state.oauth,
+          providers: {
+            ...state.oauth.providers,
+            google: { ...state.oauth.providers.google, source: sourceOf(googleClientId) },
+            microsoft: { ...state.oauth.providers.microsoft, source: sourceOf(microsoftClientId) },
+          },
+        };
+      }
       renderAccountSettings($('#settings-body'));
       toast(
         googleClientId || microsoftClientId
-          ? 'OAuth 凭据已保存，现在可以点击下方按钮登录'
-          : '已清空 OAuth 凭据',
+          ? 'OAuth 凭据已保存，登录将使用你自定义的 Client ID'
+          : '已清空自定义凭据，登录回到内置通道',
         'ok',
       );
     } catch (err) {

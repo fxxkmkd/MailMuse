@@ -365,14 +365,19 @@ pub fn upsert_oauth_account(
 /// Human-readable shape of the OAuth redirect. The real port is picked when a
 /// sign-in starts (`api::oauth_start` binds `127.0.0.1:0`), so this is a pattern
 /// for display and documentation, never a URL to register verbatim.
-pub const OAUTH_REDIRECT_PATTERN: &str = "http://127.0.0.1:<随机空闲端口>/callback";
+///
+/// `localhost`, not `127.0.0.1`: the built-in client ids are registered with a
+/// loopback redirect on `http://localhost`, and RFC 8252 lets the port vary but
+/// not the host.
+pub const OAUTH_REDIRECT_PATTERN: &str = "http://localhost:<随机空闲端口>/callback";
 
 pub fn oauth_state_summary(_state: &AppState) -> Value {
     json!({
         "redirectUri": OAUTH_REDIRECT_PATTERN,
         "redirectUriDynamic": true,
+        "registerHint": "http://localhost",
         "providers": auth::availability(),
-        "note": "桌面版使用一次性本地回环端口接收回调，无需常驻端口。"
+        "note": "内置 Thunderbird 公开客户端通道，开箱即可登录；本地回环端口在授权时随机分配，完成后立即释放。"
     })
 }
 

@@ -169,25 +169,33 @@ cargo tauri build
 
 **Gmail / Outlook（OAuth2，推荐）**
 
-OAuth 使用 PKCE + **一次性本地回环端口**：点击「使用 Google / Microsoft 登录」时，应用才临时绑定 `http://127.0.0.1:<随机空闲端口>/callback`，在系统浏览器中完成授权，收到回调后立即释放端口。平时不监听任何端口。
+**装好就能点。** 应用内置了 Thunderbird 的公开桌面端 Client ID（Google 与 Microsoft 各一个），所以**不需要自己申请任何 Key**：点「使用 Google / Microsoft 登录」，在系统浏览器里登完授权页就会自动回到应用。这两个 ID 是公开信息（随 Thunderbird 一起分发），不是本项目的私有凭证。
 
-因此在云端控制台登记重定向 URI 时，**不要填某个具体端口**，而是登记不带端口的回环地址：
+OAuth 走 PKCE + **一次性本地回环端口**：点击登录时应用才临时绑定 `127.0.0.1:<随机端口>`，并对外声明回调 `http://localhost:<同一端口>/callback`，收到回调或 3 分钟超时后立即释放，平时不监听任何端口。
+
+> 为什么是 `localhost` 而不是 `127.0.0.1`：内置的客户端在 Google / Microsoft 那边登记的回环主机是 `http://localhost`。回环地址**端口可以变、主机不能变**（RFC 8252 §7.3），所以声明里的端口每次都不同，主机和路径必须固定。
+
+浏览器并不会只发一个请求过来——它还会顺手要 `/favicon.ico`，有时还有一个不发数据的分片预连接。回调监听器因此**循环收连接**：凡是不带 `code`/`error` 的请求一律回 `204` 并继续等，只有落在 `/callback`、state 也对得上的那一个才算登录完成；旧实现只 accept 一次，第一个杂请求就把握手吃掉了，于是页面显示「授权未完成，请重试」或者「state 不匹配」。
+
+**想用自己的应用名义授权**（例如企业内部要求）：在 **设置 → 账号与协议 → OAuth 一键登录** 里填 Client ID 即可覆盖内置通道，留空就回到内置。自定义通道走纯 PKCE；只有你自己填了 Client Secret 才会随令牌请求发送，内置通道的 secret 不会串到自定义 ID 上。
+
+自己注册时的登记方式：
 
 | 提供方 | OAuth 客户端类型 | 重定向 URI |
 | --- | --- | --- |
-| Google | 「桌面应用」 | `http://127.0.0.1`（回环端口允许变化） |
-| Microsoft | 「移动和桌面应用」→ 「公共客户端」 | `http://127.0.0.1`（不要带端口） |
+| Google | 「桌面应用」 | `http://localhost`（回环端口允许变化） |
+| Microsoft | 「移动和桌面应用」→「公共客户端」 | `http://localhost`（不要带端口） |
 
-1. Google Cloud Console → APIs & Services → Credentials → OAuth client ID → 类型选「桌面应用」，重定向 URI 填 `http://127.0.0.1`；启用 Gmail API，作用域用 `https://mail.google.com/`。
-2. Azure AD → App registrations → 「移动和桌面应用」平台，重定向 URI 填 `http://127.0.0.1`；API 权限授予 `IMAP.AccessAsUser.All`、`SMTP.Send`、`Mail.ReadWrite`。
-3. 打开 **设置 → 账号与协议 → OAuth 一键登录**，把上一步拿到的 Client ID 填进对应输入框（Microsoft Client Secret 选填），点「保存 OAuth 凭据」。凭据写进本机 `data/settings.json`，保存后登录按钮立即解锁，**不需要重启应用**。
+1. Google Cloud Console → APIs & Services → Credentials → OAuth client ID → 类型选「桌面应用」，重定向 URI 填 `http://localhost`；启用 Gmail API，作用域用 `https://mail.google.com/`。
+2. Azure AD → App registrations →「移动和桌面应用」平台，重定向 URI 填 `http://localhost`；API 权限授予 `IMAP.AccessAsUser.All`、`SMTP.Send`、`Mail.ReadWrite`。
+3. 填进设置页对应输入框，点「保存 OAuth 凭据」——立即生效，不需要重启。
 4. 点击「使用 Google / Microsoft 登录」，应用会**由 Rust 端直接调系统默认浏览器**打开授权页；授权完成后账号列表自动刷新。
 
-> 老办法仍然可用：把 `GOOGLE_CLIENT_ID` / `MICROSOFT_CLIENT_ID` 设为用户级环境变量（`setx`）后重启应用。设置界面里填的值优先，环境变量只作兜底。
+> 环境变量仍然可用（`GOOGLE_CLIENT_ID` / `MICROSOFT_CLIENT_ID`，以及可选的 secret），优先级是「设置界面 > 环境变量 > 内置通道」。
 
 ```powershell
-setx GOOGLE_CLIENT_ID "xxx.apps.googleusercontent.com"   # 可选，兜底
-setx MICROSOFT_CLIENT_ID "xxx"                           # 可选，兜底
+setx GOOGLE_CLIENT_ID "xxx.apps.googleusercontent.com"   # 可选，覆盖内置通道
+setx MICROSOFT_CLIENT_ID "xxx"                           # 可选，覆盖内置通道
 setx MICROSOFT_CLIENT_SECRET "yyy"                        # 可选
 ```
 
@@ -284,7 +292,7 @@ setx MICROSOFT_CLIENT_SECRET "yyy"                        # 可选
 
 ## 已知限制
 
-- **OAuth 客户端标识需要自己申请**（Google Cloud / Azure AD），填在设置界面里（环境变量仍可兜底）；不填的话登录按钮保持禁用并给出提示。
+- **OAuth 默认走内置通道**（Thunderbird 的公开桌面端 Client ID），开箱即可登录；想署在自己应用名下时可在设置里填自己的 Client ID，环境变量仍作兜底。内置通道属于第三方注册，Google / Microsoft 哪天轮换它就只能改用自定义 ID——这也是保留覆盖入口的原因。
 - **MAPI/HTTP 仍未实现**。它是 Outlook Anywhere 用的二进制 RPC（`MS-OXCMAPIHTTP`），没有经过审计的 Rust 实现。已有的 MAPI 支持是 **Simple MAPI**（`mapi32.dll`），靠本机 Outlook 配置文件工作，只覆盖收件箱；要文件夹级访问请走 EWS。
 - **MAPI 的身份是「当前登录的 Windows 用户」**，程序里无法切换配置文件，多账号需要装多个 Outlook 配置文件或在 EWS 里单独配。
 - **IDLE 只在 IMAP 上生效**。POP3 天生没有推送，EWS 也没做 `StreamingSubscription`，这两类账号仍然是打开时同步 + 手动刷新。
