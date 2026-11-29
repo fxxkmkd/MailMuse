@@ -301,7 +301,7 @@ pub async fn oauth_complete_manual(
         )));
     }
 
-    let Callback { code, state: got_state, error, error_description, recovered } = callback;
+    let Callback { code, state: got_state, error, error_description, recovered, .. } = callback;
 
     // Same rule as the listener: a recovered callback has no `state` to compare
     // (the mangler cut it off), but a *present* one must still match.
@@ -1072,7 +1072,7 @@ where
         return Outcome::KeepWaiting;
     }
 
-    let Callback { code, state: got_state, error, error_description, recovered } = callback;
+    let Callback { code, state: got_state, error, error_description, recovered, .. } = callback;
 
     // A recovered callback lost its `state` to the mangler, so there is nothing
     // to compare — the recovery signature itself is the identity check. A
