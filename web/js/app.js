@@ -2487,6 +2487,12 @@ function renderAccountSettings(body) {
         链接里的 state 必须对应刚才那次登录（3 分钟内有效）；过期了请重新点一次登录。</div>
       </div>
     </details>
+    <h4>网络代理</h4>
+    <p class="sub" style="margin-top:0">应用自己发出的请求（OAuth 换令牌、AI、翻译）默认自动跟随系统代理；<strong>浏览器能打开授权页但应用一直失败</strong>，多半是代理没有跟上。手动填写立即生效，无需重启。</p>
+    <div class="row-flex" style="gap:8px;margin:4px 0 16px">
+      <input id="network-proxy" placeholder="http://127.0.0.1:7890 或 socks5h://127.0.0.1:7891，留空跟随系统" autocomplete="off" spellcheck="false" value="${esc(state.settings?.network?.proxy || '')}">
+      <button class="btn-secondary" data-acc-action="save-network">${icon('check')}保存代理</button>
+    </div>
     <div class="field" style="margin-top:12px">
       ${isTauri
         ? `<label>OAuth 回调</label>
@@ -3683,6 +3689,14 @@ async function completeManualOauth() {
 async function handleAccountAction(action, id) {
   if (action === 'oauth-manual') {
     completeManualOauth();
+    return;
+  }
+  if (action === 'save-network') {
+    const proxy = $('#network-proxy')?.value.trim() || '';
+    try {
+      await saveSettings({ network: { proxy } }, { quiet: true });
+      toast(proxy ? `代理已生效：${proxy}` : '已改为自动跟随系统代理', 'ok', 5200);
+    } catch { /* saveSettings 已经提示过原因 */ }
     return;
   }
   if (action === 'discover') {

@@ -38,7 +38,7 @@ pub async fn sync_account(state: Arc<AppState>, account_id: &str, limit: Option<
 
     let (remote, total, mailbox) = match transport.as_str() {
         "ews" => {
-            let items = ews::find_items(&state.http, &account, &cred, "inbox", limit).await?;
+            let items = ews::find_items(&state.http(), &account, &cred, "inbox", limit).await?;
             // EWS GetItem is one SOAP call per batch: cap the bodies we pull to
             // a sane per-request ceiling instead of the old hard-coded 25, but
             // still avoid asking the server for hundreds of full MIME blobs in
@@ -51,7 +51,7 @@ pub async fn sync_account(state: Arc<AppState>, account_id: &str, limit: Option<
                 .take(EWS_BODY_BATCH)
                 .collect();
             let mut bodies: HashMap<String, ews::EwsItem> = HashMap::new();
-            if let Ok(full) = ews::get_items(&state.http, &account, &cred, &ids).await {
+            if let Ok(full) = ews::get_items(&state.http(), &account, &cred, &ids).await {
                 for item in full {
                     bodies.insert(item.item_id.clone(), item);
                 }

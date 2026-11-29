@@ -268,7 +268,7 @@ pub async fn credential(state: &AppState, account: &Account) -> ApiResult<Creden
         .or_else(|| providers::provider_by_id(&account.provider_id).oauth)
         .ok_or_else(|| ApiError::bad("该账号缺少 OAuth 提供方信息"))?;
 
-    match auth::refresh(&state.http, &provider, &refresh_token).await {
+    match auth::refresh(&state.http(), &provider, &refresh_token).await {
         Ok(fresh) => {
             let mut updated = account.clone();
             updated.oauth = Some(OauthTokens {

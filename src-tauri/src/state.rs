@@ -26,7 +26,11 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub settings: RwLock<SettingsStore>,
     pub store: Store,
-    pub http: reqwest::Client,
+    /// The shared HTTP client, rebuilt in place when the proxy setting
+    /// changes. `reqwest::Client` is an `Arc` internally, so [`Self::http`]
+    /// hands out cheap clones and every caller sees the current proxy without
+    /// holding a lock across an await.
+    pub http_client: RwLock<reqwest::Client>,
     pub started_at: Instant,
     /// Internal event bus. IDLE/sync publish here; a forwarder in `lib.rs`
     /// drains it and re-emits onto the Tauri `AppHandle` so the webview gets
@@ -157,27 +161,62 @@ impl PendingOauth {
 impl AppState {
     pub fn new(data_dir: PathBuf) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&data_dir)?;
+        crate::trace::init(&data_dir);
         let settings = SettingsStore::load(&data_dir);
         // Publish the OAuth client ids saved in settings before anything can
         // start a sign-in or refresh a token.
         crate::auth::apply_settings(&settings.get().oauth);
         let store = Store::open(data_dir.clone());
-        let http = reqwest::Client::builder()
-            .user_agent("MailMuse/0.1 (+https://github.com/your-org/mailmuse)")
-            .timeout(std::time::Duration::from_secs(120))
-            .build()?;
+        let proxy = crate::proxy::resolve(&settings.get().network.proxy);
+        crate::trace::log(&format!(
+            "startup | http client proxy: {}",
+            proxy.as_deref().unwrap_or("direct (none detected)")
+        ));
+        let http = build_http(proxy.as_deref())?;
         let (events, _) = tokio::sync::broadcast::channel(128);
         Ok(Self {
             data_dir,
             settings: RwLock::new(settings),
             store,
-            http,
+            http_client: RwLock::new(http),
             started_at: Instant::now(),
             events,
             idle_accounts: Mutex::new(HashSet::new()),
             refresh_locks: Mutex::new(HashMap::new()),
             pending_oauth: Mutex::new(None),
         })
+    }
+
+    /// The HTTP client to issue requests with.
+    ///
+    /// Cloning is the intended access pattern: the client is an `Arc` shell
+    /// around a connection pool, so a clone costs one atomic increment and
+    /// keeps no lock alive.
+    pub fn http(&self) -> reqwest::Client {
+        self.http_client.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Re-resolve the proxy from the just-saved settings and swap the client
+    /// in place, so a corrected proxy takes effect without a restart.
+    pub fn reload_http(&self) {
+        let proxy = {
+            let guard = self.settings.read().unwrap_or_else(|e| e.into_inner());
+            crate::proxy::resolve(&guard.get().network.proxy)
+        };
+        match build_http(proxy.as_deref()) {
+            Ok(client) => {
+                *self.http_client.write().unwrap_or_else(|e| e.into_inner()) = client;
+                crate::trace::log(&format!(
+                    "settings | http client rebuilt, proxy: {}",
+                    proxy.as_deref().unwrap_or("direct (none detected)")
+                ));
+            }
+            Err(err) => {
+                // Keep the old client: a bad proxy URL must not take the
+                // working direct route away from every other feature.
+                crate::trace::log(&format!("settings | http rebuild failed: {err}"));
+            }
+        }
     }
 
     /// Remember a new sign-in, replacing whatever was waiting before.
@@ -214,4 +253,22 @@ impl AppState {
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
+}
+
+/// Build the shared HTTP client, routing through `proxy_url` when one was
+/// resolved.
+///
+/// A proxy failure here must not be silent: `Proxy::all` rejects malformed
+/// URLs at build time, which is exactly when `reload_http` can keep the old
+/// client instead of losing every outbound request to a typo.
+fn build_http(proxy_url: Option<&str>) -> anyhow::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent("MailMuse/0.1 (+https://github.com/fxxkmkd/MailMuse)")
+        .timeout(std::time::Duration::from_secs(120));
+    if let Some(url) = proxy_url {
+        builder = builder.proxy(
+            reqwest::Proxy::all(url).map_err(|e| anyhow::anyhow!("代理地址不可用 ({url}): {e}"))?,
+        );
+    }
+    Ok(builder.build()?)
 }

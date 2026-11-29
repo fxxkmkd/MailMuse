@@ -207,6 +207,15 @@ pub async fn oauth_start(
     .await
     .unwrap_or(false);
 
+    crate::trace::log(&format!(
+        "start | provider={} port={} opened={} url={}",
+        body.provider,
+        port,
+        opened,
+        // The authorize URL carries no secret: the client id is public and
+        // the verifier is in `pending`, never in the query string.
+        request.url
+    ));
     Ok(json!({ "url": request.url, "opened": opened, "redirectUri": redirect }))
 }
 
@@ -297,6 +306,7 @@ pub async fn oauth_complete_manual(
             "这次登录已经由浏览器的自动回调完成了，不需要再粘贴。账号列表随即会自动刷新。",
         ));
     }
+    crate::trace::log("manual | paste box claimed the sign-in, exchanging the code");
 
     match finish_sign_in(&state, &pending.provider, &code, &pending.verifier, &pending.redirect_uri).await {
         Ok(email) => {
@@ -514,7 +524,8 @@ async fn run_oauth_callback(
             }
             Next::TimedOut => break,
             Next::Accepted(Err(_)) => break,
-            Next::Accepted(Ok((stream, _))) => {
+            Next::Accepted(Ok((stream, peer))) => {
+                crate::trace::log(&format!("listen | connection from {peer}"));
                 let app_for_conn = app.clone();
                 let state_for_conn = state.clone();
                 let pending_for_conn = pending.clone();
@@ -533,6 +544,7 @@ async fn run_oauth_callback(
                             async move {
                                 // A paste may have won the race between `accept` and this call.
                                 if !pending.claim(SignInPath::Loopback) {
+                                    crate::trace::log("exchange | skipped: the paste box claimed this sign-in first");
                                     return Err("这次登录已经完成，账号列表随即会刷新。".to_string());
                                 }
                                 finish_sign_in(
@@ -556,6 +568,17 @@ async fn run_oauth_callback(
                 // Whoever claimed the exchange reports it. When the paste box
                 // claimed first it has already emitted, and a second event would
                 // turn a success into an error toast a moment later.
+                crate::trace::log(&format!(
+                    "listen | handshake done via {} → {}",
+                    match pending.owner() {
+                        Some(SignInPath::Manual) => "paste box",
+                        _ => "loopback",
+                    },
+                    match &result {
+                        Ok(email) => format!("ok {email}"),
+                        Err(err) => format!("FAILED: {err}"),
+                    }
+                ));
                 if pending.owner() != Some(SignInPath::Manual) {
                     match result {
                         Ok(email) => {
@@ -590,6 +613,7 @@ async fn run_oauth_callback(
     if pending.owner() == Some(SignInPath::Manual) {
         return;
     }
+    crate::trace::log("listen | TIMED OUT with no usable callback");
 
     // Nothing arrived: say why, instead of leaving the UI spinning forever.
     let label = auth::client_for(&pending.provider).map_or("OAuth", |client| client.label);
@@ -873,6 +897,7 @@ where
         line
     };
     let Some(request_line) = request_line else {
+        crate::trace::log("conn | no request line (preconnect or dropped socket)");
         return Outcome::KeepWaiting; // preconnect, or a socket that died early
     };
 
@@ -895,12 +920,26 @@ where
     }
 
     let callback = parse_request_target(target);
+    crate::trace::log(&format!(
+        "conn | {} {} code={} state={}",
+        method,
+        callback.path,
+        callback.code.as_deref().map_or_else(|| "none".to_string(), |c| crate::trace::peek(c)),
+        callback
+            .state
+            .as_deref()
+            .map_or_else(|| "none".to_string(), |s| crate::trace::peek(s)),
+    ));
 
     // `/favicon.ico`, the other provider's path, `GET / HTTP/1.1` on Google's
     // listener: a request the browser makes on its own. Acknowledge it (nothing
     // to render) and keep the handshake open. This is the *only* branch allowed
     // to answer 204.
     if !callback.route_matches(expected.path) {
+        crate::trace::log(&format!(
+            "conn | off-route (expected {}), answering 204 and waiting",
+            expected.path
+        ));
         respond(&mut stream, 204, "").await;
         return Outcome::KeepWaiting;
     }
@@ -925,6 +964,7 @@ where
     if got_state.as_deref() != Some(expected.state) {
         // Keep listening: this belongs to another (probably older) sign-in, and
         // the redirect we are waiting for may still be on its way.
+        crate::trace::log("conn | state MISMATCH, keeping the listener open");
         let body = page(
             400,
             "state 不匹配",
@@ -1077,9 +1117,42 @@ async fn finish_sign_in(
     verifier: &str,
     redirect_uri: &str,
 ) -> Result<String, String> {
-    let (tokens, profile) = auth::exchange_code(&state.http, provider, code, verifier, redirect_uri).await?;
-    let account = accounts::upsert_oauth_account(state, provider, tokens, profile, None).map_err(|e| e.message)?;
+    crate::trace::log(&format!(
+        "exchange | provider={} code={} redirect={redirect_uri}",
+        provider,
+        crate::trace::peek(code)
+    ));
+    let (tokens, profile) = match auth::exchange_code(&state.http(), provider, code, verifier, redirect_uri).await
+    {
+        Ok(result) => {
+            crate::trace::log(&format!(
+                "exchange | ok scope={} refresh_token={}",
+                tokens_scope_hint(&result.0),
+                result.0.refresh_token.as_deref().map_or("none", |_| "present")
+            ));
+            result
+        }
+        Err(err) => {
+            crate::trace::log(&format!("exchange | FAILED: {err}"));
+            return Err(err);
+        }
+    };
+    let account =
+        accounts::upsert_oauth_account(state, provider, tokens, profile, None).map_err(|e| {
+            crate::trace::log(&format!("account | upsert FAILED: {}", e.message));
+            e.message
+        })?;
+    crate::trace::log(&format!("account | ok email={}", account.email));
     Ok(account.email)
+}
+
+/// The scopes the provider granted, for the trace only.
+fn tokens_scope_hint(tokens: &crate::model::OauthTokens) -> String {
+    if tokens.scope.is_empty() {
+        "none reported".to_string()
+    } else {
+        tokens.scope.clone()
+    }
 }
 
 /* --------------------------------------------------------------- accounts */
@@ -1140,7 +1213,7 @@ pub async fn test_account(
             .await
             .map_err(|e| ApiError::upstream(e.to_string()))?
             .map(|line| vec![line]),
-        "ews" => ews::test(&state.http, &account, &cred).await.map(|_| vec!["EWS: Inbox".to_string()]),
+        "ews" => ews::test(&state.http(), &account, &cred).await.map(|_| vec!["EWS: Inbox".to_string()]),
         "pop3" => {
             let acc = account.clone();
             tokio::task::spawn_blocking(move || crate::mail::pop3::test(&acc, &cred))
@@ -1573,7 +1646,7 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
             .await
             .map_err(|e| ApiError::upstream(e.to_string()))?
     } else if transport == "ews" {
-        ews::send(&state.http, &account, &cred, &outgoing)
+        ews::send(&state.http(), &account, &cred, &outgoing)
             .await
             .map(|_| "EWS: 已提交发送".to_string())
     } else {
@@ -1911,7 +1984,12 @@ pub async fn put_settings(
     // The OAuth client id/secret just entered must be usable without a restart,
     // including by the token-refresh path that never sees `AppState`.
     crate::auth::apply_settings(&guard.get().oauth);
-    Ok(guard.public_view())
+    let view = guard.public_view();
+    drop(guard);
+    // Same for the proxy: a corrected address takes effect on the next
+    // request, no restart required.
+    state.reload_http();
+    Ok(view)
 }
 
 /* ---------------------------------------------------------------------- ai */
@@ -2094,7 +2172,7 @@ pub async fn ai_models(
             None => guard.active_model(),
         }
     };
-    let models = ai_providers::list_models(&state.http, &cfg, &provider).await;
+    let models = ai_providers::list_models(&state.http(), &cfg, &provider).await;
     Ok(json!({ "provider": provider, "models": models }))
 }
 

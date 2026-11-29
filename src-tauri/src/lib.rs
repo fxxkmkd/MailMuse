@@ -15,12 +15,14 @@ mod blob;
 mod error;
 mod mail;
 mod model;
+mod proxy;
 mod query;
 mod settings;
 mod state;
 mod store;
 mod threads;
 mod translate;
+mod trace;
 mod util;
 
 use std::path::PathBuf;

@@ -87,7 +87,18 @@ pub(crate) fn open(acc: &Account, cred: &Credential) -> Result<Session, String> 
         // to opt in per account for this.
         .danger_skip_tls_verify(acc.imap.insecure)
         .connect()
-        .map_err(|e| format!("连接 {}:{} 失败: {e}", acc.imap.host, acc.imap.port))?;
+        .map_err(|e| {
+            // Gmail's IMAP endpoints are unreachable directly from some
+            // networks; the OAuth part succeeding while the mailbox connect
+            // fails is a network shape, not a credential problem.
+            let hint = if acc.imap.host.to_ascii_lowercase().contains("gmail") {
+                "。Gmail 的 imap.gmail.com 需要可直连的网络（或全局/TUN 模式代理），\
+                 仅浏览器代理时无法收取邮件"
+            } else {
+                ""
+            };
+            format!("连接 {}:{} 失败: {e}{}", acc.imap.host, acc.imap.port, hint)
+        })?;
 
     let user = if acc.username.is_empty() { acc.email.clone() } else { acc.username.clone() };
 

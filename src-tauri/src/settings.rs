@@ -247,6 +247,21 @@ impl Default for ComposeSettings {
     }
 }
 
+/// Network overrides for every HTTP client the app builds.
+///
+/// `proxy` accepts `http(s)://host:port`, `socks5(h)://host:port` or a bare
+/// `host:port` (`proxy::parse` for the exact grammar). Empty means
+/// "auto-detect": the OS-configured proxy first, then the conventional
+/// environment variables. This matters because the browser opens the OAuth
+/// consent page through the system proxy while an app without proxy support
+/// connects directly — and Google's endpoints are unreachable directly from
+/// some networks, which used to look like a broken sign-in.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NetworkSettings {
+    pub proxy: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -257,6 +272,7 @@ pub struct Settings {
     pub sync: SyncSettings,
     pub oauth: OauthSettings,
     pub compose: ComposeSettings,
+    pub network: NetworkSettings,
 }
 
 /* --------------------------------------------------------------- persistence */

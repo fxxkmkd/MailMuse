@@ -245,7 +245,7 @@ async fn translate_chunk(
                 ("q".into(), text.to_string()),
             ];
             let res = state
-                .http
+                .http()
                 .post("https://translate.googleapis.com/translate_a/single")
                 .header("content-type", "application/x-www-form-urlencoded;charset=UTF-8")
                 .form(&params)
@@ -275,7 +275,7 @@ async fn translate_chunk(
             let url = format!("https://translation.googleapis.com/language/translate/v2?key={key}");
             let body = json!({ "q": [text], "target": target, "format": "text" });
             let data = state
-                .http
+                .http()
                 .post(&url)
                 .json(&body)
                 .send()
@@ -303,7 +303,7 @@ async fn translate_chunk(
             };
             let url = format!("https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&to={to}");
             let mut req = state
-                .http
+                .http()
                 .post(&url)
                 .header("Ocp-Apim-Subscription-Key", key)
                 .json(&json!([{ "Text": text }]));
@@ -336,7 +336,7 @@ async fn translate_chunk(
                 other => other.to_uppercase(),
             };
             let data = state
-                .http
+                .http()
                 .post(format!("{base}/v2/translate"))
                 .header("Authorization", format!("DeepL-Auth-Key {key}"))
                 .json(&json!({ "text": [text], "target_lang": target_lang }))
@@ -360,7 +360,7 @@ async fn translate_chunk(
             };
             let simple_target = target.split('-').next().unwrap_or("en");
             let data = state
-                .http
+                .http()
                 .post(format!("{base}/translate"))
                 .json(&json!({ "q": text, "source": "auto", "target": simple_target, "format": "text" }))
                 .send()
@@ -382,7 +382,7 @@ async fn translate_chunk(
             )
             .max_tokens((text.chars().count() as u32 * 2).min(4000))
             .temperature(0.1);
-            let out = providers::chat(&state.http, &cfg, &provider_name, &req).await?;
+            let out = providers::chat(&state.http(), &cfg, &provider_name, &req).await?;
             Ok((None, out.trim().to_string()))
         }
     }

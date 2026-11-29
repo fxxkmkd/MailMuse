@@ -114,7 +114,7 @@ async fn ask(state: &AppState, system: &str, user: &str, max_tokens: u32, temper
         .max_tokens(max_tokens)
         .temperature(temperature);
     let req = if json_mode { req.json() } else { req };
-    providers::chat(&state.http, &cfg, &provider, &req).await
+    providers::chat(&state.http(), &cfg, &provider, &req).await
 }
 
 fn parse_json(text: &str, what: &str) -> ApiResult<Value> {
@@ -414,7 +414,7 @@ pub async fn ping(state: &AppState) -> ApiResult<Value> {
     let req = ChatRequest::new("You are a health check. Reply with the single word: pong", "ping")
         .max_tokens(20)
         .temperature(0.0);
-    let reply = providers::chat(&state.http, &cfg, &provider, &req).await?;
+    let reply = providers::chat(&state.http(), &cfg, &provider, &req).await?;
     Ok(json!({
         "ok": true,
         "provider": provider,

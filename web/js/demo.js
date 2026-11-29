@@ -770,6 +770,7 @@ export const DEMO = {
                 : settings.oauth.microsoftClientSecret,
             };
           }
+          if (body.network) settings.network = { ...settings.network, ...body.network };
           return settings;
         }
         return settings;
