@@ -105,11 +105,34 @@ jobs:
       # Same pattern: `--lib` builds lib -> lib-test strictly one after the
       # other (and runs the unit tests), then `--all-targets` adds the bin and
       # integration tests with the assets already on disk.
+      #
+      # A failing test is re-emitted as a workflow annotation for the same
+      # reason the lint step does it: the job log needs admin rights, so
+      # otherwise a red build tells an outside contributor nothing at all.
+      # `test result: FAILED`, the `---- <name> stdout ----` blocks and the
+      # panic lines are what actually identify the broken assertion.
       - name: Test
         shell: bash
         run: |
-          cargo test --manifest-path src-tauri/Cargo.toml --lib
-          cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+          run_tests () {
+            local log="${RUNNER_TEMP:-/tmp}/test-$1.log"
+            cargo test --manifest-path src-tauri/Cargo.toml "$2" >"$log" 2>&1
+            local rc=$?
+            if [ "$rc" -eq 0 ]; then
+              return 0
+            fi
+            printf '::error::cargo test %s failed (exit %s)\n' "$2" "$rc"
+            grep -E '^(test .* FAILED|failures:|error(\[|:))|^---- |^thread .* panicked at |^ *left:|^ *right:|^ *assertion' \
+              "$log" 2>/dev/null | head -n 40 >"$log.diag"
+            while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done <"$log.diag"
+            echo "=== test output (last 150 lines) ==="
+            tail -n 150 "$log"
+            return 1
+          }
+          run_tests lib --lib || exit 1
+          run_tests all --all-targets || exit 1
 
       - name: Frontend syntax check (no build step, plain ES modules)
         shell: bash
