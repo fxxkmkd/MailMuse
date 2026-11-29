@@ -10,3 +10,4 @@ pub mod providers;
 pub mod scheduler;
 pub mod smtp;
 pub mod sync;
+pub mod transport;

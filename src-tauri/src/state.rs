@@ -167,12 +167,18 @@ impl AppState {
         // start a sign-in or refresh a token.
         crate::auth::apply_settings(&settings.get().oauth);
         let store = Store::open(data_dir.clone());
-        let proxy = crate::proxy::resolve(&settings.get().network.proxy);
+        let proxy = crate::proxy::resolve(&settings.get().network);
+        // Publish for the blocking mail transports (spawn_blocking threads
+        // never see AppState) and log what the HTTP clients will use.
+        crate::proxy::publish(proxy.clone());
         crate::trace::log(&format!(
             "startup | http client proxy: {}",
-            proxy.as_deref().unwrap_or("direct (none detected)")
+            proxy
+                .as_ref()
+                .map(|p| p.describe())
+                .unwrap_or_else(|| "direct (none detected)".into())
         ));
-        let http = build_http(proxy.as_deref())?;
+        let http = build_http(proxy.as_ref())?;
         let (events, _) = tokio::sync::broadcast::channel(128);
         Ok(Self {
             data_dir,
@@ -193,22 +199,32 @@ impl AppState {
     /// around a connection pool, so a clone costs one atomic increment and
     /// keeps no lock alive.
     pub fn http(&self) -> reqwest::Client {
-        self.http_client.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.http_client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
-    /// Re-resolve the proxy from the just-saved settings and swap the client
-    /// in place, so a corrected proxy takes effect without a restart.
+    /// Re-resolve the proxy from the just-saved settings and swap the HTTP
+    /// client in place, so a corrected proxy takes effect without a restart.
+    /// The same spec is published for the raw-TCP mail transports.
     pub fn reload_http(&self) {
         let proxy = {
             let guard = self.settings.read().unwrap_or_else(|e| e.into_inner());
-            crate::proxy::resolve(&guard.get().network.proxy)
+            crate::proxy::resolve(&guard.get().network)
         };
-        match build_http(proxy.as_deref()) {
+        // Transports first: even if the HTTP client rebuild fails (malformed
+        // custom URL), the dial path must agree with what was just saved.
+        crate::proxy::publish(proxy.clone());
+        match build_http(proxy.as_ref()) {
             Ok(client) => {
                 *self.http_client.write().unwrap_or_else(|e| e.into_inner()) = client;
                 crate::trace::log(&format!(
                     "settings | http client rebuilt, proxy: {}",
-                    proxy.as_deref().unwrap_or("direct (none detected)")
+                    proxy
+                        .as_ref()
+                        .map(|p| p.describe())
+                        .unwrap_or_else(|| "direct (none detected)".into())
                 ));
             }
             Err(err) => {
@@ -230,7 +246,10 @@ impl AppState {
 
     /// The sign-in waiting for a code right now, if any.
     pub fn current_oauth(&self) -> Option<Arc<PendingOauth>> {
-        self.pending_oauth.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.pending_oauth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Forget `pending` — but only if it is still the current sign-in.
@@ -239,7 +258,10 @@ impl AppState {
     /// must not clear the slot a fresh sign-in just filled.
     pub fn end_oauth(&self, pending: &Arc<PendingOauth>) {
         let mut slot = self.pending_oauth.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, pending)) {
+        if slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, pending))
+        {
             *slot = None;
         }
     }
@@ -255,19 +277,29 @@ impl AppState {
     }
 }
 
-/// Build the shared HTTP client, routing through `proxy_url` when one was
+/// Build the shared HTTP client, routing through `proxy` when one was
 /// resolved.
+///
+/// Keep-alive is left at reqwest's defaults (per-host pool, connections stay
+/// warm) on purpose: OAuth refreshes and AI calls arrive in bursts, and reusing
+/// the same exit connection is what keeps providers from seeing the client
+/// "change IP" mid-session behind a load-balanced proxy.
 ///
 /// A proxy failure here must not be silent: `Proxy::all` rejects malformed
 /// URLs at build time, which is exactly when `reload_http` can keep the old
 /// client instead of losing every outbound request to a typo.
-fn build_http(proxy_url: Option<&str>) -> anyhow::Result<reqwest::Client> {
+fn build_http(proxy: Option<&crate::proxy::ProxySpec>) -> anyhow::Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
-        .user_agent("MailMuse/0.1 (+https://github.com/fxxkmkd/MailMuse)")
-        .timeout(std::time::Duration::from_secs(120));
-    if let Some(url) = proxy_url {
+        .user_agent(format!(
+            "MailMuse/{} (+https://github.com/fxxkmkd/MailMuse)",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .timeout(std::time::Duration::from_secs(120))
+        .connect_timeout(std::time::Duration::from_secs(30));
+    if let Some(spec) = proxy {
         builder = builder.proxy(
-            reqwest::Proxy::all(url).map_err(|e| anyhow::anyhow!("代理地址不可用 ({url}): {e}"))?,
+            reqwest::Proxy::all(spec.url())
+                .map_err(|e| anyhow::anyhow!("代理地址不可用 ({}): {e}", spec.describe()))?,
         );
     }
     Ok(builder.build()?)

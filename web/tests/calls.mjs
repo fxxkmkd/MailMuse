@@ -156,6 +156,17 @@ export const calls = [
         },
         // Default signature + format-bar preference edited on the 写信 page.
         compose: { signature: '— Ada', formatBar: true },
+        // Network proxy: mode (system/direct/custom) + structured endpoint.
+        // Every key must survive the round-trip — a dropped key is how the
+        // first proxy UI looked saved while never applying.
+        network: {
+          mode: 'custom',
+          protocol: 'socks5h',
+          host: '127.0.0.1',
+          port: 7891,
+          username: 'proxy-user',
+          password: 'proxy-pass',
+        },
       },
     },
   ],

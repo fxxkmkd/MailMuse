@@ -560,6 +560,10 @@ const settings = {
   voice: { language: 'zh-CN', rate: 1, pitch: 1, autoSpeak: false, dictationLanguage: 'zh-CN' },
   sync: { initialLimit: 120, markReadOnOpen: true, fetchHtml: true },
   compose: { signature: '', formatBar: true },
+  // Same shape as the Rust `public_view` network block (mode/protocol/host/
+  // port/username/password). Demo mode never dials a proxy but the settings
+  // form must round-trip the block without errors.
+  network: { mode: 'system', protocol: 'http', host: '', port: 0, username: '', password: '' },
   // Same shape as the Rust `public_view`: the client id is returned verbatim so
   // the settings form can show it, the secret is only reported as configured.
   oauth: {

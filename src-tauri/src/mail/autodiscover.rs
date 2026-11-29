@@ -169,8 +169,18 @@ pub async fn discover(email: &str) -> Result<Value, String> {
     // finishes first — running them in series made the cheap level pay for the
     // expensive one's timeout.
     let mut cheap: JoinSet<Cheap> = JoinSet::new();
-    cheap.spawn(autoconfig_stage(client, domain.clone(), email.clone(), deadline));
-    cheap.spawn(srv_stage(client, domain.clone(), email.clone(), deadline));
+    cheap.spawn(autoconfig_stage(
+        client.clone(),
+        domain.clone(),
+        email.clone(),
+        deadline,
+    ));
+    cheap.spawn(srv_stage(
+        client.clone(),
+        domain.clone(),
+        email.clone(),
+        deadline,
+    ));
 
     // Level 4's four highest-value guesses start on a timer instead of waiting
     // for both cheap levels: a plain self-hosted domain publishes neither an
@@ -288,7 +298,10 @@ struct Report {
 
 enum Cheap {
     Autoconfig(Vec<Server>),
-    Srv { servers: Vec<Server>, autodiscover_host: Option<String> },
+    Srv {
+        servers: Vec<Server>,
+        autodiscover_host: Option<String>,
+    },
 }
 
 impl Report {
@@ -306,7 +319,10 @@ impl Report {
                 );
                 self.servers.extend(servers);
             }
-            Cheap::Srv { servers, autodiscover_host } => {
+            Cheap::Srv {
+                servers,
+                autodiscover_host,
+            } => {
                 self.autodiscover_host = autodiscover_host;
                 self.set_level(
                     2,
@@ -380,15 +396,24 @@ impl Report {
                 Some(url) => (true, url.to_string()),
                 None if ews_ran => (
                     false,
-                    "autodiscover.<domain> 没有给出 EwsUrl，也没有 _autodiscover._tcp 记录".to_string(),
+                    "autodiscover.<domain> 没有给出 EwsUrl，也没有 _autodiscover._tcp 记录"
+                        .to_string(),
                 ),
                 None => (false, SKIPPED.to_string()),
             };
-            self.set_level(3, json!({ "level": 3, "title": level_title(3), "ok": ok, "detail": detail }));
+            self.set_level(
+                3,
+                json!({ "level": 3, "title": level_title(3), "ok": ok, "detail": detail }),
+            );
         }
 
         if self.levels.get(3).and_then(Option::as_ref).is_none() {
-            let guessed: Vec<Server> = self.servers.iter().filter(|s| s.source == "guess").cloned().collect();
+            let guessed: Vec<Server> = self
+                .servers
+                .iter()
+                .filter(|s| s.source == "guess")
+                .cloned()
+                .collect();
             let value = if !guessed.is_empty() {
                 level_json(4, level_title(4), &guessed, "")
             } else {
@@ -425,11 +450,15 @@ impl Report {
         // SMTP alone is not a usable mailbox, so it never becomes the default
         // protocol — it only fills in the outgoing server.
 
-        let source = imap
-            .as_ref()
-            .or(pop3.as_ref())
-            .map(|s| s.source)
-            .unwrap_or(if self.ews.is_some() { "exchange" } else { "none" });
+        let source =
+            imap.as_ref()
+                .or(pop3.as_ref())
+                .map(|s| s.source)
+                .unwrap_or(if self.ews.is_some() {
+                    "exchange"
+                } else {
+                    "none"
+                });
 
         let have_mail = imap.is_some() || pop3.is_some();
         let mut levels: Vec<Value> = Vec::with_capacity(4);
@@ -476,7 +505,9 @@ fn level_title(level: u8) -> &'static str {
 }
 
 fn remaining(deadline: Instant) -> Option<Duration> {
-    deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
 }
 
 fn level_json(level: u8, title: &str, found: &[Server], empty_detail: &str) -> Value {
@@ -485,7 +516,15 @@ fn level_json(level: u8, title: &str, found: &[Server], empty_detail: &str) -> V
     } else {
         found
             .iter()
-            .map(|s| format!("{} {}:{}（{}）", s.protocol.to_uppercase(), s.host, s.port, s.socket))
+            .map(|s| {
+                format!(
+                    "{} {}:{}（{}）",
+                    s.protocol.to_uppercase(),
+                    s.host,
+                    s.port,
+                    s.socket
+                )
+            })
             .collect::<Vec<_>>()
             .join("，")
     };
@@ -510,30 +549,57 @@ fn best(servers: &[Server], protocol: &str) -> Option<Server> {
 /// and a 120 s ceiling), and keeping it alive for the whole process means a
 /// second click reuses the warm TLS session to the DoH resolvers — which is
 /// precisely the click that used to fail.
-fn http() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .user_agent("MailMuse/0.2 (+https://github.com/fxxkmkd/MailMuse)")
-                .connect_timeout(HTTP_CONNECT_TIMEOUT)
-                .timeout(HTTP_TIMEOUT)
-                .pool_idle_timeout(Duration::from_secs(90))
-                .build()
-                .map_err(|e| format!("创建探测用 HTTP 客户端失败: {e}"))
-        })
-        .as_ref()
-        .map_err(Clone::clone)
+///
+/// It still follows the app's proxy setting: the client is cached keyed by the
+/// resolved proxy description, so a settings change swaps the client on the
+/// next discovery run instead of pinning a stale route forever. The returned
+/// value is an owned `reqwest::Client` — an `Arc` shell, so the clone is one
+/// atomic increment and every task can hold it without lifetimes.
+fn http() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::Mutex<Option<(String, Result<reqwest::Client, String>)>> =
+        std::sync::Mutex::new(None);
+
+    let key = crate::proxy::current()
+        .map(|p| p.describe())
+        .unwrap_or_else(|| "direct".into());
+    let mut cache = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached, client)) = cache.as_ref() {
+        if *cached == key {
+            return client.clone();
+        }
+    }
+    let mut builder = reqwest::Client::builder()
+        .user_agent(format!(
+            "MailMuse/{} (+https://github.com/fxxkmkd/MailMuse)",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_TIMEOUT)
+        .pool_idle_timeout(Duration::from_secs(90));
+    if let Some(spec) = crate::proxy::current().as_ref() {
+        builder = builder
+            .proxy(reqwest::Proxy::all(spec.url()).map_err(|e| format!("代理地址不可用: {e}"))?);
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("创建探测用 HTTP 客户端失败: {e}"));
+    *cache = Some((key, client.clone()));
+    client
 }
 
 /* ------------------------------------------------------------ level 1 */
 
-async fn autoconfig_stage(client: &'static reqwest::Client, domain: String, email: String, deadline: Instant) -> Cheap {
+async fn autoconfig_stage(
+    client: reqwest::Client,
+    domain: String,
+    email: String,
+    deadline: Instant,
+) -> Cheap {
     Cheap::Autoconfig(autoconfig(client, &domain, &email, deadline).await)
 }
 
 async fn autoconfig(
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
     domain: &str,
     email: &str,
     deadline: Instant,
@@ -541,7 +607,9 @@ async fn autoconfig(
     let encoded = urlencode(email);
     let urls = [
         format!("https://autoconfig.{domain}/mail/config-v1.1.xml?emailaddress={encoded}"),
-        format!("https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml?emailaddress={encoded}"),
+        format!(
+            "https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml?emailaddress={encoded}"
+        ),
         format!("https://autoconfig.thunderbird.net/v1.1/{domain}"),
     ];
 
@@ -549,7 +617,9 @@ async fn autoconfig(
     // win over the shared ISPDB copy. The caller aborts this task as soon as a
     // mailbox is known, so a hanging first URL no longer costs the whole run.
     for url in urls {
-        let Some(left) = remaining(deadline) else { return Vec::new() };
+        let Some(left) = remaining(deadline) else {
+            return Vec::new();
+        };
         let Ok(response) = client
             .get(&url)
             .header("accept", "application/xml,text/xml,*/*")
@@ -565,7 +635,9 @@ async fn autoconfig(
         if response.content_length().unwrap_or(0) > MAX_XML as u64 {
             continue;
         }
-        let Ok(bytes) = response.bytes().await else { continue };
+        let Ok(bytes) = response.bytes().await else {
+            continue;
+        };
         if bytes.len() > MAX_XML {
             continue;
         }
@@ -599,7 +671,9 @@ fn urlencode(value: &str) -> String {
     value
         .bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'@' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'@' => {
+                (b as char).to_string()
+            }
             _ => format!("%{b:02X}"),
         })
         .collect()
@@ -631,8 +705,13 @@ fn parse_autoconfig(xml: &str) -> Vec<Server> {
             // (`incomingServer`, `socketType`) arrive here flattened.
             Ok(Event::Start(event)) => match local_name(event.name().as_ref()).as_str() {
                 "incomingserver" | "outgoingserver" => {
-                    let kind = attr(&event, "type").unwrap_or_default().to_ascii_lowercase();
-                    current = Some(Pending { kind, ..Default::default() });
+                    let kind = attr(&event, "type")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    current = Some(Pending {
+                        kind,
+                        ..Default::default()
+                    });
                     field.clear();
                 }
                 name @ ("hostname" | "port" | "sockettype" | "username") => {
@@ -642,7 +721,10 @@ fn parse_autoconfig(xml: &str) -> Vec<Server> {
             },
             Ok(Event::Text(text)) => {
                 if let Some(pending) = current.as_mut() {
-                    let value = text.unescape().map(|v| v.trim().to_string()).unwrap_or_default();
+                    let value = text
+                        .unescape()
+                        .map(|v| v.trim().to_string())
+                        .unwrap_or_default();
                     match field.as_str() {
                         "hostname" => pending.host = value,
                         "port" => pending.port = value.parse().unwrap_or(0),
@@ -764,7 +846,7 @@ const SRV_NAMES: [&str; 7] = [
 ];
 
 async fn srv_stage(
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
     domain: String,
     email: String,
     deadline: Instant,
@@ -772,7 +854,8 @@ async fn srv_stage(
     let mut lookups: JoinSet<(usize, Vec<(u16, String)>)> = JoinSet::new();
     for (index, prefix) in SRV_NAMES.iter().enumerate() {
         let name = format!("{prefix}.{domain}");
-        lookups.spawn(async move { (index, srv(client, &name, deadline).await) });
+        let lookup_client = client.clone();
+        lookups.spawn(async move { (index, srv(lookup_client, &name, deadline).await) });
     }
 
     let mut answers: Vec<Vec<(u16, String)>> = vec![Vec::new(); SRV_NAMES.len()];
@@ -783,7 +866,10 @@ async fn srv_stage(
             }
         }
     }
-    let autodiscover_host = answers.last().and_then(|records| records.first()).map(|(_, host)| host.clone());
+    let autodiscover_host = answers
+        .last()
+        .and_then(|records| records.first())
+        .map(|(_, host)| host.clone());
 
     let mut list: Vec<Server> = Vec::new();
     for (index, protocol, socket) in [
@@ -810,7 +896,10 @@ async fn srv_stage(
         }
     }
 
-    Cheap::Srv { servers: verify_targets(list, deadline).await, autodiscover_host }
+    Cheap::Srv {
+        servers: verify_targets(list, deadline).await,
+        autodiscover_host,
+    }
 }
 
 /// DNS SRV lookup over DoH, racing Alibaba against Cloudflare.
@@ -820,11 +909,12 @@ async fn srv_stage(
 /// answers with records first wins and the other is aborted. An answer that
 /// says "no record" is honoured too — otherwise six of the seven names (the ones
 /// a domain does not publish) would each wait out the slower resolver.
-async fn srv(client: &'static reqwest::Client, name: &str, deadline: Instant) -> Vec<(u16, String)> {
+async fn srv(client: reqwest::Client, name: &str, deadline: Instant) -> Vec<(u16, String)> {
     let mut racers: JoinSet<Option<Vec<(u16, String)>>> = JoinSet::new();
     for endpoint in DOH_ENDPOINTS {
         let name = name.to_string();
-        racers.spawn(async move { srv_via(client, endpoint, &name, deadline).await });
+        let racer_client = client.clone();
+        racers.spawn(async move { srv_via(racer_client, endpoint, &name, deadline).await });
     }
 
     let mut grace: Option<tokio::time::Instant> = None;
@@ -859,7 +949,7 @@ async fn srv(client: &'static reqwest::Client, name: &str, deadline: Instant) ->
 /// One resolver, one SRV question. `Some` means the resolver answered (the list
 /// may be empty — that is a real "no record"), `None` means it never did.
 async fn srv_via(
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
     endpoint: &str,
     name: &str,
     deadline: Instant,
@@ -889,17 +979,26 @@ fn parse_srv_answers(body: &Value) -> Option<Vec<(u16, String)>> {
     }
 
     let mut out = Vec::new();
-    for answer in body.get("Answer").and_then(|a| a.as_array()).into_iter().flatten() {
+    for answer in body
+        .get("Answer")
+        .and_then(|a| a.as_array())
+        .into_iter()
+        .flatten()
+    {
         // 33 = SRV. CNAME chains can also appear in Answer.
         if answer.get("type").and_then(|t| t.as_u64()) != Some(33) {
             continue;
         }
-        let Some(data) = answer.get("data").and_then(|d| d.as_str()) else { continue };
+        let Some(data) = answer.get("data").and_then(|d| d.as_str()) else {
+            continue;
+        };
         let parts: Vec<&str> = data.split_whitespace().collect();
         if parts.len() < 4 {
             continue;
         }
-        let Ok(port) = parts[2].parse::<u16>() else { continue };
+        let Ok(port) = parts[2].parse::<u16>() else {
+            continue;
+        };
         let target = parts[3].trim_end_matches('.').to_string();
         // RFC 2782: a single "." means "this service is not offered here".
         if port == 0 || target.is_empty() || target == "." {
@@ -971,7 +1070,7 @@ fn autodiscover_body(email: &str) -> String {
 }
 
 async fn ews_stage(
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
     domain: String,
     srv_host: Option<String>,
     email: String,
@@ -981,7 +1080,7 @@ async fn ews_stage(
 }
 
 async fn ews_autodiscover(
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
     domain: &str,
     srv_host: Option<&str>,
     email: &str,
@@ -1039,7 +1138,10 @@ fn parse_ews_url(xml: &str) -> Option<String> {
                 inside = local_name(event.name().as_ref()) == "ewsurl";
             }
             Ok(Event::Text(text)) if inside => {
-                let value = text.unescape().map(|v| v.trim().to_string()).unwrap_or_default();
+                let value = text
+                    .unescape()
+                    .map(|v| v.trim().to_string())
+                    .unwrap_or_default();
                 if value.starts_with("http") {
                     return Some(value);
                 }
@@ -1114,7 +1216,9 @@ const GUESSES: &[(&str, u16, &str, bool)] = &[
 fn guess_plan(domain: &str, wants: Wants, mode: GuessMode) -> Vec<Endpoint> {
     GUESSES
         .iter()
-        .filter(|(_, _, protocol, core)| wants.wants(protocol) && (mode == GuessMode::Full || *core))
+        .filter(|(_, _, protocol, core)| {
+            wants.wants(protocol) && (mode == GuessMode::Full || *core)
+        })
         .map(|(prefix, port, want, core)| Endpoint {
             host: format!("{prefix}.{domain}"),
             port: *port,
@@ -1144,7 +1248,8 @@ async fn guess_stage(plan: Vec<Endpoint>, deadline: Instant) -> Vec<Server> {
             // silently drops the rest of the burst.
             tokio::time::sleep(Duration::from_millis(jitter_ms(index))).await;
             let _permit = permits.acquire().await.ok()?;
-            let probe = probe_with_budget(&endpoint.host, endpoint.port, endpoint.retry, deadline).await?;
+            let probe =
+                probe_with_budget(&endpoint.host, endpoint.port, endpoint.retry, deadline).await?;
             if probe.protocol != endpoint.want {
                 return None;
             }
@@ -1161,7 +1266,11 @@ async fn guess_stage(plan: Vec<Endpoint>, deadline: Instant) -> Vec<Server> {
     }
 
     let mut out: Vec<Server> = Vec::new();
-    let mut have = Wants { imap: false, pop3: false, smtp: false };
+    let mut have = Wants {
+        imap: false,
+        pop3: false,
+        smtp: false,
+    };
     while let Some(joined) = set.join_next().await {
         let Ok(Some(server)) = joined else { continue };
         match server.protocol {
@@ -1243,8 +1352,17 @@ async fn probe_endpoint(host: &str, port: u16, retry: bool) -> Result<Probe, Pro
 }
 
 async fn probe_once(host: &str, port: u16) -> Result<Probe, ProbeError> {
-    let addrs = resolve(host, port).await?;
+    let proxy = crate::proxy::current();
     let host = host.to_string();
+    // With a proxy configured, the probe goes through the same tunnel the
+    // real session will use — and for SOCKS5h the hostname travels to the
+    // proxy instead of being resolved (possibly poisoned) locally.
+    if let Some(spec) = proxy {
+        return tokio::task::spawn_blocking(move || probe_via_transport(&host, port, &spec))
+            .await
+            .map_err(|_| ProbeError::Transient)?;
+    }
+    let addrs = resolve(&host, port).await?;
     // A handshake blocks, so it belongs on the blocking pool — three at a time,
     // which is what the semaphore upstream allows.
     tokio::task::spawn_blocking(move || probe_addrs(&host, &addrs))
@@ -1318,7 +1436,27 @@ fn tls_connector() -> Option<&'static native_tls::TlsConnector> {
 /// One host, both ways round: an implicit TLS handshake first, then a plaintext
 /// greeting. Certificate mistakes are ignored on purpose (see `tls_connector`).
 fn probe_addrs(host: &str, addrs: &[SocketAddr]) -> Result<Probe, ProbeError> {
-    let stream = connect_any(addrs)?;
+    probe_socket(host, || connect_any(addrs))
+}
+
+/// Same probing shape, over a transport tunnel (proxy configured).
+fn probe_via_transport(
+    host: &str,
+    port: u16,
+    spec: &crate::proxy::ProxySpec,
+) -> Result<Probe, ProbeError> {
+    probe_socket(host, || {
+        crate::mail::transport::dial(host, port, Some(spec)).map_err(|_| ProbeError::Transient)
+    })
+}
+
+/// Shared probe body: implicit TLS first, plaintext greeting second. `dial`
+/// may be called twice (the TLS attempt consumes the stream either way).
+fn probe_socket(
+    host: &str,
+    dial: impl Fn() -> Result<TcpStream, ProbeError>,
+) -> Result<Probe, ProbeError> {
+    let stream = dial()?;
     let _ = stream.set_read_timeout(Some(TLS_TIMEOUT));
     let _ = stream.set_write_timeout(Some(TLS_TIMEOUT));
 
@@ -1329,7 +1467,11 @@ fn probe_addrs(host: &str, addrs: &[SocketAddr]) -> Result<Probe, ProbeError> {
                 let _ = tls.get_ref().set_read_timeout(Some(BANNER_TIMEOUT));
                 let banner = read_greeting(&mut tls)?;
                 return match classify(&banner) {
-                    Some(protocol) => Ok(Probe { protocol, tls: true, starttls: false }),
+                    Some(protocol) => Ok(Probe {
+                        protocol,
+                        tls: true,
+                        starttls: false,
+                    }),
                     None => Err(ProbeError::Silent),
                 };
             }
@@ -1345,13 +1487,18 @@ fn probe_addrs(host: &str, addrs: &[SocketAddr]) -> Result<Probe, ProbeError> {
         }
     }
 
-    let mut stream = connect_any(addrs)?;
+    let mut stream = dial()?;
     let _ = stream.set_read_timeout(Some(BANNER_TIMEOUT));
     let _ = stream.set_write_timeout(Some(BANNER_TIMEOUT));
     let banner = read_greeting(&mut stream)?;
     let protocol = classify(&banner).ok_or(ProbeError::Silent)?;
-    let starttls = advertises_starttls(&mut stream, protocol) || banner.to_ascii_uppercase().contains("STARTTLS");
-    Ok(Probe { protocol, tls: false, starttls })
+    let starttls = advertises_starttls(&mut stream, protocol)
+        || banner.to_ascii_uppercase().contains("STARTTLS");
+    Ok(Probe {
+        protocol,
+        tls: false,
+        starttls,
+    })
 }
 
 fn read_greeting<S: Read>(stream: &mut S) -> Result<String, ProbeError> {
@@ -1421,7 +1568,13 @@ mod tests {
   </emailProvider>
 </clientConfig>"#;
 
-    fn server(protocol: &'static str, host: &str, port: u16, socket: &'static str, source: &'static str) -> Server {
+    fn server(
+        protocol: &'static str,
+        host: &str,
+        port: u16,
+        socket: &'static str,
+        source: &'static str,
+    ) -> Server {
         Server {
             protocol,
             host: host.to_string(),
@@ -1433,7 +1586,11 @@ mod tests {
         }
     }
 
-    const ALL: Wants = Wants { imap: true, pop3: true, smtp: true };
+    const ALL: Wants = Wants {
+        imap: true,
+        pop3: true,
+        smtp: true,
+    };
 
     #[test]
     fn autoconfig_document_yields_all_three_servers() {
@@ -1473,7 +1630,10 @@ mod tests {
 
     #[test]
     fn banners_map_to_protocols() {
-        assert_eq!(classify("* OK [CAPABILITY IMAP4rev1] ready\r\n"), Some("imap"));
+        assert_eq!(
+            classify("* OK [CAPABILITY IMAP4rev1] ready\r\n"),
+            Some("imap")
+        );
         assert_eq!(classify("+OK Dovecot ready.\r\n"), Some("pop3"));
         assert_eq!(classify("220 mail.example.com ESMTP\r\n"), Some("smtp"));
         assert_eq!(classify("HTTP/1.1 400 Bad Request"), None);
@@ -1526,7 +1686,8 @@ mod tests {
         assert!(hosts.contains(&"smtp.example.com"));
         // The retry is reserved for `mail.<domain>` on 993/465/587/995.
         for endpoint in &plan {
-            let core = endpoint.host == "mail.example.com" && matches!(endpoint.port, 993 | 995 | 465 | 587);
+            let core = endpoint.host == "mail.example.com"
+                && matches!(endpoint.port, 993 | 995 | 465 | 587);
             assert_eq!(endpoint.retry, core, "{}:{}", endpoint.host, endpoint.port);
         }
         assert!(plan.iter().any(|e| e.port == 143 && !e.retry));
@@ -1534,7 +1695,11 @@ mod tests {
 
     #[test]
     fn plans_skip_protocols_that_are_already_known() {
-        let wants = Wants { imap: false, pop3: false, smtp: true };
+        let wants = Wants {
+            imap: false,
+            pop3: false,
+            smtp: true,
+        };
         let plan = guess_plan("example.com", wants, GuessMode::Full);
         assert!(!plan.is_empty());
         assert!(plan.iter().all(|e| e.want == "smtp"));
@@ -1543,10 +1708,21 @@ mod tests {
     #[test]
     fn jitter_is_staggered_and_inside_the_window() {
         let values: Vec<u64> = (0..11).map(jitter_ms).collect();
-        assert!(values.iter().all(|ms| (JITTER_MIN_MS..=JITTER_MAX_MS).contains(ms)), "{values:?}");
+        assert!(
+            values
+                .iter()
+                .all(|ms| (JITTER_MIN_MS..=JITTER_MAX_MS).contains(ms)),
+            "{values:?}"
+        );
         // Neighbouring probes must not share a start time.
-        assert!(values[0] != values[1] && values[1] != values[2], "{values:?}");
-        assert!(values.windows(2).filter(|pair| pair[0] != pair[1]).count() >= 8, "{values:?}");
+        assert!(
+            values[0] != values[1] && values[1] != values[2],
+            "{values:?}"
+        );
+        assert!(
+            values.windows(2).filter(|pair| pair[0] != pair[1]).count() >= 8,
+            "{values:?}"
+        );
     }
 
     #[test]
@@ -1562,21 +1738,37 @@ mod tests {
     #[test]
     fn io_errors_map_onto_the_retry_policy() {
         use std::io::{Error, ErrorKind};
-        assert_eq!(classify_io(&Error::from(ErrorKind::ConnectionRefused)), ProbeError::Refused);
-        assert_eq!(classify_io(&Error::from(ErrorKind::TimedOut)), ProbeError::Timeout);
-        assert_eq!(classify_io(&Error::from(ErrorKind::WouldBlock)), ProbeError::Timeout);
-        assert_eq!(classify_io(&Error::from(ErrorKind::ConnectionReset)), ProbeError::Transient);
+        assert_eq!(
+            classify_io(&Error::from(ErrorKind::ConnectionRefused)),
+            ProbeError::Refused
+        );
+        assert_eq!(
+            classify_io(&Error::from(ErrorKind::TimedOut)),
+            ProbeError::Timeout
+        );
+        assert_eq!(
+            classify_io(&Error::from(ErrorKind::WouldBlock)),
+            ProbeError::Timeout
+        );
+        assert_eq!(
+            classify_io(&Error::from(ErrorKind::ConnectionReset)),
+            ProbeError::Transient
+        );
     }
 
     #[test]
     fn a_mailbox_plus_smtp_is_enough_to_stop() {
         let mut report = Report::default();
-        report.servers.push(server("imap", "imap.example.com", 993, "ssl", "srv"));
+        report
+            .servers
+            .push(server("imap", "imap.example.com", 993, "ssl", "srv"));
         assert!(!report.ready());
         // POP3 is no longer worth hunting once IMAP answered.
         let wants = report.wants();
         assert!(!wants.imap && !wants.pop3 && wants.smtp);
-        report.servers.push(server("smtp", "smtp.example.com", 587, "starttls", "srv"));
+        report
+            .servers
+            .push(server("smtp", "smtp.example.com", 587, "starttls", "srv"));
         assert!(report.ready());
         assert!(!report.wants().smtp);
     }
@@ -1584,12 +1776,20 @@ mod tests {
     #[test]
     fn a_skipped_level_says_so_instead_of_claiming_a_timeout() {
         let mut report = Report::default();
-        report.servers.push(server("imap", "imap.example.com", 993, "ssl", "autoconfig"));
+        report
+            .servers
+            .push(server("imap", "imap.example.com", 993, "ssl", "autoconfig"));
         report.settle_levels(false, false);
         let levels = &report.levels;
         assert_eq!(levels.len(), 4);
-        assert_eq!(levels[2].as_ref().unwrap()["detail"], "已在前面的级别找到收信服务器，跳过");
-        assert_eq!(levels[3].as_ref().unwrap()["detail"], "已在前面的级别找到收信服务器，跳过");
+        assert_eq!(
+            levels[2].as_ref().unwrap()["detail"],
+            "已在前面的级别找到收信服务器，跳过"
+        );
+        assert_eq!(
+            levels[3].as_ref().unwrap()["detail"],
+            "已在前面的级别找到收信服务器，跳过"
+        );
     }
 
     #[test]
@@ -1602,7 +1802,10 @@ mod tests {
 
         let level = report.levels[3].as_ref().unwrap();
         assert_eq!(level["ok"], true);
-        assert!(level["detail"].as_str().unwrap().contains("mail.example.com:993"));
+        assert!(level["detail"]
+            .as_str()
+            .unwrap()
+            .contains("mail.example.com:993"));
         // No EWS answer, and it was actually asked.
         let ews = report.levels[2].as_ref().unwrap();
         assert_eq!(ews["ok"], false);
@@ -1612,8 +1815,16 @@ mod tests {
     #[test]
     fn the_payload_carries_everything_the_ui_reads() {
         let mut report = Report::default();
-        report.servers.push(server("imap", "imap.example.com", 993, "ssl", "autoconfig"));
-        report.servers.push(server("smtp", "smtp.example.com", 587, "starttls", "autoconfig"));
+        report
+            .servers
+            .push(server("imap", "imap.example.com", 993, "ssl", "autoconfig"));
+        report.servers.push(server(
+            "smtp",
+            "smtp.example.com",
+            587,
+            "starttls",
+            "autoconfig",
+        ));
         report.settle_levels(true, true);
         let value = report.finish("ada@example.com", "example.com", Instant::now());
 
@@ -1642,7 +1853,10 @@ mod tests {
             <EwsUrl>https://mail.example.com/EWS/Exchange.asmx</EwsUrl>
           </Protocol></Account></Response>
         </Autodiscover>"#;
-        assert_eq!(parse_ews_url(xml).unwrap(), "https://mail.example.com/EWS/Exchange.asmx");
+        assert_eq!(
+            parse_ews_url(xml).unwrap(),
+            "https://mail.example.com/EWS/Exchange.asmx"
+        );
         assert!(parse_ews_url("<Autodiscover/>").is_none());
     }
 
@@ -1666,7 +1880,9 @@ mod tests {
         assert_eq!(DOH_ENDPOINTS.len(), 2);
         assert!(DOH_ENDPOINTS[0].starts_with("https://dns.alidns.com/"));
         assert!(
-            !DOH_ENDPOINTS.iter().any(|endpoint| endpoint.contains("dns.google")),
+            !DOH_ENDPOINTS
+                .iter()
+                .any(|endpoint| endpoint.contains("dns.google")),
             "dns.google is unreachable from mainland networks"
         );
     }
@@ -1732,9 +1948,14 @@ mod tests {
         let name = "_imaps._tcp.gmail.com";
         let started = Instant::now();
         let records = srv(client, name, Instant::now() + BUDGET).await;
-        println!("{name} → {records:?} in {} ms", started.elapsed().as_millis());
+        println!(
+            "{name} → {records:?} in {} ms",
+            started.elapsed().as_millis()
+        );
         assert!(!records.is_empty(), "level 2 came back empty");
-        assert!(records.iter().any(|(port, host)| *port == 993 && host.contains("imap")));
+        assert!(records
+            .iter()
+            .any(|(port, host)| *port == 993 && host.contains("imap")));
     }
 
     /// End-to-end against real servers. Ignored by default because it needs
@@ -1753,7 +1974,9 @@ mod tests {
             ("example.com", false),
         ] {
             let started = Instant::now();
-            let value = discover(&format!("postmaster@{domain}")).await.expect("discovery runs");
+            let value = discover(&format!("postmaster@{domain}"))
+                .await
+                .expect("discovery runs");
             let elapsed = started.elapsed();
             println!(
                 "{domain} → {} in {} ms\n{}",
@@ -1762,9 +1985,16 @@ mod tests {
                 serde_json::to_string_pretty(&value).unwrap_or_default()
             );
 
-            let found = value["imap"].is_object() || value["pop3"].is_object() || value["ews"].is_object();
-            assert_eq!(found, want_mailbox, "{domain}: unexpected mailbox detection");
-            assert!(elapsed < BUDGET + Duration::from_secs(1), "{domain}: overran the budget");
+            let found =
+                value["imap"].is_object() || value["pop3"].is_object() || value["ews"].is_object();
+            assert_eq!(
+                found, want_mailbox,
+                "{domain}: unexpected mailbox detection"
+            );
+            assert!(
+                elapsed < BUDGET + Duration::from_secs(1),
+                "{domain}: overran the budget"
+            );
 
             if want_mailbox {
                 assert!(

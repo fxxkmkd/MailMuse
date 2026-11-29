@@ -2413,6 +2413,10 @@ function renderAccountSettings(body) {
     : state.capabilities?.mapiChecked
       ? { cls: 'off', text: 'MAPI（未检测到 Outlook）', warn: true }
       : { cls: '', text: 'MAPI（未检测，点「测试连接」探测）', warn: false };
+  // Older settings may not carry the structured network block yet (v0.2.19 and
+  // earlier only had a single proxy string on the backend, and the public view
+  // omitted the field entirely — which is why the input always came back empty).
+  const net = state.settings?.network || { mode: 'system', protocol: 'http', host: '', port: 0, username: '', password: '' };
   body.innerHTML = `
     <h3>账号与协议</h3>
     <p class="sub">密码与令牌只保存在本机的 data/settings.json（权限 0600），不经过任何中转服务器。</p>
@@ -2488,10 +2492,29 @@ function renderAccountSettings(body) {
       </div>
     </details>
     <h4>网络代理</h4>
-    <p class="sub" style="margin-top:0">应用自己发出的请求（OAuth 换令牌、AI、翻译）默认自动跟随系统代理；<strong>浏览器能打开授权页但应用一直失败</strong>，多半是代理没有跟上。手动填写立即生效，无需重启。</p>
-    <div class="row-flex" style="gap:8px;margin:4px 0 16px">
-      <input id="network-proxy" placeholder="http://127.0.0.1:7890 或 socks5h://127.0.0.1:7891，留空跟随系统" autocomplete="off" spellcheck="false" value="${esc(state.settings?.network?.proxy || '')}">
-      <button class="btn-secondary" data-acc-action="save-network">${icon('check')}保存代理</button>
+    <p class="sub" style="margin-top:0">应用发出的全部连接（OAuth 换令牌、IMAP/POP3/SMTP 收发、AI、翻译）共用这里的代理。<strong>浏览器能打开授权页但应用一直失败</strong>，多半是代理没有跟上。保存立即生效，无需重启。</p>
+    <div class="row-flex" style="gap:8px;margin:4px 0 8px">
+      <select id="network-mode" style="max-width:180px">
+        <option value="system" ${net.mode === 'system' ? 'selected' : ''}>跟随系统代理</option>
+        <option value="direct" ${net.mode === 'direct' ? 'selected' : ''}>直连（不走代理）</option>
+        <option value="custom" ${net.mode === 'custom' ? 'selected' : ''}>自定义代理</option>
+      </select>
+      <button class="btn-secondary" data-acc-action="save-network">${icon('check')}保存网络设置</button>
+    </div>
+    <div id="network-custom" ${net.mode === 'custom' ? '' : 'hidden'} style="margin:8px 0 16px">
+      <div class="row-flex" style="gap:8px;margin:4px 0">
+        <select id="network-protocol" style="max-width:120px">
+          <option value="http" ${net.protocol === 'http' ? 'selected' : ''}>http</option>
+          <option value="socks5h" ${net.protocol === 'socks5h' ? 'selected' : ''}>socks5h</option>
+        </select>
+        <input id="network-host" placeholder="代理主机，如 127.0.0.1" autocomplete="off" spellcheck="false" value="${esc(net.host)}">
+        <input id="network-port" placeholder="端口" type="number" min="1" max="65535" style="max-width:100px" value="${net.port ? esc(String(net.port)) : ''}">
+      </div>
+      <div class="row-flex" style="gap:8px;margin:4px 0">
+        <input id="network-user" placeholder="账号（可选）" autocomplete="off" spellcheck="false" value="${esc(net.username)}">
+        <input id="network-pass" type="password" placeholder="密码（可选）" autocomplete="off" value="${esc(net.password)}">
+      </div>
+      <div class="help">socks5h 表示由代理服务器远程解析域名（推荐）；http 模式通过 CONNECT 建立隧道。收发邮件走同一代理隧道，TLS 证书始终按原始域名校验。</div>
     </div>
     <div class="field" style="margin-top:12px">
       ${isTauri
@@ -3635,6 +3658,11 @@ function onSettingsChange(event) {
     state.settings.compose = { ...(state.settings.compose || {}), formatBar: event.target.checked };
     saveSettings({ compose: state.settings.compose }).catch(() => {});
   }
+  if (id === 'network-mode') {
+    // 自定义代理的输入框只在「自定义」模式下出现。
+    const custom = $('#network-custom');
+    if (custom) custom.hidden = event.target.value !== 'custom';
+  }
 }
 
 async function startOauth(provider) {
@@ -3692,10 +3720,25 @@ async function handleAccountAction(action, id) {
     return;
   }
   if (action === 'save-network') {
-    const proxy = $('#network-proxy')?.value.trim() || '';
+    const mode = $('#network-mode')?.value || 'system';
+    const network = { mode, protocol: 'http', host: '', port: 0, username: '', password: '' };
+    if (mode === 'custom') {
+      network.protocol = $('#network-protocol')?.value || 'http';
+      network.host = $('#network-host')?.value.trim() || '';
+      network.port = parseInt($('#network-port')?.value, 10) || 0;
+      network.username = $('#network-user')?.value.trim() || '';
+      network.password = $('#network-pass')?.value || '';
+      if (!network.host || !network.port) {
+        toast('自定义代理需要填写主机和端口', 'error');
+        return;
+      }
+    }
     try {
-      await saveSettings({ network: { proxy } }, { quiet: true });
-      toast(proxy ? `代理已生效：${proxy}` : '已改为自动跟随系统代理', 'ok', 5200);
+      await saveSettings({ network }, { quiet: true });
+      const label = mode === 'direct' ? '已切换为直连'
+        : mode === 'custom' ? `代理已生效：${network.protocol}://${network.host}:${network.port}`
+        : '已改为自动跟随系统代理';
+      toast(label, 'ok', 5200);
     } catch { /* saveSettings 已经提示过原因 */ }
     return;
   }

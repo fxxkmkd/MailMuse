@@ -1,6 +1,6 @@
 [package]
 name = "mailmuse"
-version = "0.2.19"
+version = "0.2.20"
 description = "Local-first, open-source mail client with bring-your-own-model AI"
 authors = ["MailMuse"]
 edition = "2021"
@@ -45,7 +45,6 @@ url = "2"
 percent-encoding = "2"
 imap = "3.0.0-alpha.15"
 native-tls = "0.2"
-lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "native-tls", "hostname"] }
 mailparse = "0.15"
 # GBK / GB18030 / Big5 decoding. `mailparse` falls back to ASCII for any charset
 # the `charset` crate does not know, which is exactly the GB2312/GBK case that

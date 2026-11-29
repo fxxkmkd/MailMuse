@@ -45,25 +45,19 @@ fn mode_for(acc: &Account) -> Mode {
 }
 
 fn tls_stream(acc: &Account, stream: TcpStream) -> Result<TlsStream<TcpStream>, String> {
-    let mut builder = native_tls::TlsConnector::builder();
-    if acc.pop3.insecure {
-        // Private CA / self-signed certificate: only when the user opted in.
-        builder.danger_accept_invalid_certs(true);
-        builder.danger_accept_invalid_hostnames(true);
-    }
-    builder
-        .build()
-        .map_err(|e| format!("TLS 初始化失败: {e}"))?
-        .connect(acc.pop3.host.as_str(), stream)
-        .map_err(|e| format!("POP3 TLS 握手失败: {e}"))
+    // SNI stays the original domain; the tunnel (if any) carried only bytes.
+    crate::mail::transport::tls(acc.pop3.host.as_str(), acc.pop3.insecure, stream)
 }
 
 fn tcp(acc: &Account) -> Result<TcpStream, String> {
-    let stream = TcpStream::connect((acc.pop3.host.as_str(), acc.pop3.port))
-        .map_err(|e| format!("连接 {}:{} 失败: {e}", acc.pop3.host, acc.pop3.port))?;
-    // Without a read timeout a server that hangs mid-response (or a network
-    // black hole) blocks the spawn_blocking thread forever, and the request
-    // never returns to the user. 30s is generous for a single POP3 round-trip.
+    let stream = crate::mail::transport::dial(
+        acc.pop3.host.as_str(),
+        acc.pop3.port,
+        crate::proxy::current().as_ref(),
+    )
+    .map_err(|e| format!("连接 {}:{} 失败: {e}", acc.pop3.host, acc.pop3.port))?;
+    // 30s per round-trip; `transport::dial` already applied its default
+    // timeouts, tightened here for POP3's one-shot session shape.
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
     Ok(stream)
@@ -117,7 +111,9 @@ fn read_line_bytes(conn: &mut dyn Stream) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     loop {
         let mut one = [0u8; 1];
-        let read = conn.read(&mut one).map_err(|e| format!("POP3 读取失败: {e}"))?;
+        let read = conn
+            .read(&mut one)
+            .map_err(|e| format!("POP3 读取失败: {e}"))?;
         if read == 0 {
             return Err("POP3 连接被服务器关闭".into());
         }
@@ -144,7 +140,11 @@ fn read_multiline_bytes(conn: &mut dyn Stream) -> Result<Vec<Vec<u8>>, String> {
         }
         // RFC 1939 dot-stuffing: a leading `..` in a line represents a single
         // `.` in the original. Strip exactly one leading dot.
-        let unescaped = if line.starts_with(b"..") { &line[1..] } else { &line[..] };
+        let unescaped = if line.starts_with(b"..") {
+            &line[1..]
+        } else {
+            &line[..]
+        };
         lines.push(unescaped.to_vec());
     }
     Ok(lines)
@@ -154,7 +154,9 @@ fn expect_ok<S: Read + ?Sized>(conn: &mut S, what: &str) -> Result<String, Strin
     let mut buf = Vec::new();
     loop {
         let mut one = [0u8; 1];
-        let read = conn.read(&mut one).map_err(|e| format!("POP3 读取失败: {e}"))?;
+        let read = conn
+            .read(&mut one)
+            .map_err(|e| format!("POP3 读取失败: {e}"))?;
         if read == 0 {
             return Err(format!("{what} 失败: 连接被服务器关闭"));
         }
@@ -183,7 +185,11 @@ fn hash_uidl(uidl: &str) -> u32 {
     hash
 }
 
-pub fn fetch_recent(acc: &Account, cred: &Credential, limit: u32) -> Result<Vec<RemoteMessage>, String> {
+pub fn fetch_recent(
+    acc: &Account,
+    cred: &Credential,
+    limit: u32,
+) -> Result<Vec<RemoteMessage>, String> {
     let password = match cred {
         Credential::Password(p) => p.clone(),
         Credential::OAuth(_) => return Err("POP3 仅支持密码/授权码登录，请改用 IMAP".into()),
@@ -191,7 +197,11 @@ pub fn fetch_recent(acc: &Account, cred: &Credential, limit: u32) -> Result<Vec<
 
     let mut conn = connect(acc)?;
 
-    let user = if acc.username.is_empty() { acc.email.clone() } else { acc.username.clone() };
+    let user = if acc.username.is_empty() {
+        acc.email.clone()
+    } else {
+        acc.username.clone()
+    };
     send(&mut *conn, &format!("USER {user}"))?;
     expect_ok(&mut *conn, "POP3 USER")?;
     send(&mut *conn, &format!("PASS {password}"))?;
@@ -229,7 +239,11 @@ pub fn fetch_recent(acc: &Account, cred: &Credential, limit: u32) -> Result<Vec<
             bytes.extend_from_slice(&line);
             bytes.extend_from_slice(b"\r\n");
         }
-        out.push(RemoteMessage { uid: *uid, flags: Flags::default(), parsed: mime::parse(&bytes) });
+        out.push(RemoteMessage {
+            uid: *uid,
+            flags: Flags::default(),
+            parsed: mime::parse(&bytes),
+        });
     }
 
     let _ = send(&mut *conn, "QUIT");
@@ -242,7 +256,11 @@ pub fn test(acc: &Account, cred: &Credential) -> Result<(), String> {
         Credential::OAuth(_) => return Err("POP3 仅支持密码登录".into()),
     };
     let mut conn = connect(acc)?;
-    let user = if acc.username.is_empty() { acc.email.clone() } else { acc.username.clone() };
+    let user = if acc.username.is_empty() {
+        acc.email.clone()
+    } else {
+        acc.username.clone()
+    };
     send(&mut *conn, &format!("USER {user}"))?;
     expect_ok(&mut *conn, "POP3 USER")?;
     send(&mut *conn, &format!("PASS {password}"))?;

@@ -206,7 +206,12 @@ pub struct SyncSettings {
 
 impl Default for SyncSettings {
     fn default() -> Self {
-        Self { initial_limit: 120, mark_read_on_open: true, fetch_html: true, idle: true }
+        Self {
+            initial_limit: 120,
+            mark_read_on_open: true,
+            fetch_html: true,
+            idle: true,
+        }
     }
 }
 
@@ -243,23 +248,60 @@ pub struct ComposeSettings {
 
 impl Default for ComposeSettings {
     fn default() -> Self {
-        Self { signature: String::new(), format_bar: true }
+        Self {
+            signature: String::new(),
+            format_bar: true,
+        }
     }
 }
 
-/// Network overrides for every HTTP client the app builds.
+/// Network overrides for every outbound connection the app makes — the HTTP
+/// clients (OAuth token exchange, AI, translation, EWS) *and* the raw-TCP mail
+/// transports (IMAP, POP3, SMTP) through `mail/transport.rs`.
 ///
-/// `proxy` accepts `http(s)://host:port`, `socks5(h)://host:port` or a bare
-/// `host:port` (`proxy::parse` for the exact grammar). Empty means
-/// "auto-detect": the OS-configured proxy first, then the conventional
-/// environment variables. This matters because the browser opens the OAuth
-/// consent page through the system proxy while an app without proxy support
-/// connects directly — and Google's endpoints are unreachable directly from
-/// some networks, which used to look like a broken sign-in.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Three modes: `system` (default) auto-detects the OS proxy, then the
+/// conventional environment variables; `direct` never proxies; `custom` uses
+/// the fields entered in the settings UI. This matters because the browser
+/// opens the OAuth consent page through the system proxy while an app without
+/// proxy support connects directly — and Google's endpoints are unreachable
+/// directly from some networks, which used to look like a broken sign-in.
+///
+/// The proxy password is echoed back to the UI verbatim: hiding it behind the
+/// `{configured, hint}` mask is exactly what broke the first proxy UI — the
+/// form round-trips the whole settings object on every save, so a masked value
+/// would silently wipe the saved password on an unrelated change. It lives in
+/// `settings.json` (0600 on unix) next to the OAuth secrets.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct NetworkSettings {
+    /// `system` | `direct` | `custom`.
+    pub mode: String,
+    /// Custom mode: `http` (CONNECT) or `socks5h` (remote DNS). Any other
+    /// value is treated as `http` by `proxy::custom_spec`.
+    pub protocol: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    /// Legacy single-string form (v0.2.16–0.2.19). Newer settings leave it
+    /// empty; [`SettingsStore::load`] migrates a non-empty one into the
+    /// structured fields above, and `proxy::parse` still understands it for
+    /// environment variables.
     pub proxy: String,
+}
+
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        Self {
+            mode: "system".into(),
+            protocol: "http".into(),
+            host: String::new(),
+            port: 0,
+            username: String::new(),
+            password: String::new(),
+            proxy: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -289,7 +331,10 @@ impl SettingsStore {
             .ok()
             .and_then(|raw| serde_json::from_str::<Settings>(&raw).ok())
             .unwrap_or_default();
-        Self { path, current }
+        Self {
+            path,
+            current: migrate_network(current),
+        }
     }
 
     pub fn get(&self) -> &Settings {
@@ -385,22 +430,21 @@ impl SettingsStore {
 
     pub fn public_view(&self) -> Value {
         let s = &self.current;
-        let providers: BTreeMap<String, Value> = s
-            .ai
-            .providers
-            .iter()
-            .map(|(name, cfg)| {
-                (
-                    name.clone(),
-                    json!({
-                        "baseUrl": cfg.base_url,
-                        "model": cfg.model,
-                        "keyConfigured": !cfg.api_key.is_empty(),
-                        "keyHint": mask(&cfg.api_key),
-                    }),
-                )
-            })
-            .collect();
+        let providers: BTreeMap<String, Value> =
+            s.ai.providers
+                .iter()
+                .map(|(name, cfg)| {
+                    (
+                        name.clone(),
+                        json!({
+                            "baseUrl": cfg.base_url,
+                            "model": cfg.model,
+                            "keyConfigured": !cfg.api_key.is_empty(),
+                            "keyHint": mask(&cfg.api_key),
+                        }),
+                    )
+                })
+                .collect();
 
         json!({
             "appearance": s.appearance,
@@ -436,6 +480,17 @@ impl SettingsStore {
                 "signature": s.compose.signature,
                 "formatBar": s.compose.format_bar,
             },
+            // Verbatim, password included: the settings form round-trips the
+            // whole object on every save, and a masked value here would wipe
+            // the saved password on an unrelated change (see the struct docs).
+            "network": {
+                "mode": s.network.mode,
+                "protocol": s.network.protocol,
+                "host": s.network.host,
+                "port": s.network.port,
+                "username": s.network.username,
+                "password": s.network.password,
+            },
         })
     }
 
@@ -450,6 +505,42 @@ impl SettingsStore {
             .unwrap_or_default();
         (name, cfg)
     }
+}
+
+/// Upgrade a v1 `network.proxy` string into the structured fields.
+///
+/// The single-string form shipped in v0.2.16–0.2.19; a settings.json written
+/// by one of those versions must keep working after the update. Detection
+/// cannot rely on an empty `mode` — serde's `#[serde(default)]` fills a
+/// missing mode with "system" — so the trigger is a non-empty legacy string
+/// with no structured host, which a v2 file never has.
+fn migrate_network(mut settings: Settings) -> Settings {
+    let net = &mut settings.network;
+    if net.proxy.trim().is_empty() || !net.host.trim().is_empty() {
+        return settings;
+    }
+    match crate::proxy::parse(&net.proxy) {
+        Some(spec) => {
+            net.mode = "custom".into();
+            net.protocol = match spec.kind {
+                crate::proxy::ProxyKind::Http => "http".into(),
+                crate::proxy::ProxyKind::Socks5 => "socks5h".into(),
+            };
+            net.host = spec.host;
+            net.port = spec.port;
+            if let Some((user, pass)) = spec.auth {
+                net.username = user;
+                net.password = pass;
+            }
+        }
+        None => {
+            // Garbage string: fall back to auto-detect rather than carrying
+            // it forward as a "custom" endpoint that never connects.
+            net.mode = "system".into();
+        }
+    }
+    net.proxy.clear();
+    settings
 }
 
 fn mask(secret: &str) -> Option<String> {
@@ -469,4 +560,107 @@ fn mask(secret: &str) -> Option<String> {
 
 fn secret(value: &str) -> Value {
     json!({ "configured": !value.is_empty(), "hint": mask(value) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn network_defaults_to_follow_the_system() {
+        let net = NetworkSettings::default();
+        assert_eq!(net.mode, "system");
+        assert_eq!(net.protocol, "http");
+        assert_eq!(net.port, 0);
+    }
+
+    #[test]
+    fn legacy_proxy_string_migrates_into_the_structured_fields() {
+        let mut settings: Settings = serde_json::from_value(json!({
+            "network": { "proxy": "socks5h://user:pw@proxy.lan:1080" }
+        }))
+        .expect("v1 settings");
+        // serde's `default` fills the missing mode — the trigger is the
+        // legacy string, not an empty mode.
+        assert_eq!(settings.network.mode, "system");
+        assert_eq!(settings.network.host, "");
+        settings = migrate_network(settings);
+
+        assert_eq!(settings.network.mode, "custom");
+        assert_eq!(settings.network.protocol, "socks5h");
+        assert_eq!(settings.network.host, "proxy.lan");
+        assert_eq!(settings.network.port, 1080);
+        assert_eq!(settings.network.username, "user");
+        assert_eq!(settings.network.password, "pw");
+        assert_eq!(
+            settings.network.proxy, "",
+            "the legacy field is cleared once migrated"
+        );
+    }
+
+    #[test]
+    fn garbage_legacy_proxy_falls_back_to_system() {
+        let settings: Settings = serde_json::from_value(json!({
+            "network": { "proxy": "ftp://nonsense" }
+        }))
+        .expect("v1 settings");
+        let settings = migrate_network(settings);
+        assert_eq!(settings.network.mode, "system");
+    }
+
+    #[test]
+    fn migration_never_touches_structured_settings() {
+        let settings: Settings = serde_json::from_value(json!({
+            "network": {
+                "mode": "custom",
+                "protocol": "http",
+                "host": "p.lan",
+                "port": 3128,
+                "username": "",
+                "password": "",
+                "proxy": "stale-but-ignored"
+            }
+        }))
+        .expect("v2 settings");
+        let migrated = migrate_network(settings);
+        assert_eq!(migrated.network.host, "p.lan");
+        assert_eq!(migrated.network.port, 3128);
+    }
+
+    #[test]
+    fn public_view_exposes_the_network_block() {
+        let mut store = SettingsStore {
+            path: std::path::PathBuf::from("unused.json"),
+            current: Settings::default(),
+        };
+        store.current.network = NetworkSettings {
+            mode: "custom".into(),
+            protocol: "socks5h".into(),
+            host: "127.0.0.1".into(),
+            port: 7891,
+            username: String::new(),
+            password: "pw".into(),
+            proxy: String::new(),
+        };
+        let view = store.public_view();
+        let network = view
+            .get("network")
+            .expect("network must reach the UI, or every save wipes it");
+        assert_eq!(network["mode"], "custom");
+        assert_eq!(network["host"], "127.0.0.1");
+        assert_eq!(network["port"], 7891);
+    }
+
+    #[test]
+    fn round_trip_preserves_the_password() {
+        let raw = json!({
+            "network": { "mode": "custom", "protocol": "http", "host": "p.lan",
+                         "port": 3128, "username": "u", "password": "s3cret" }
+        });
+        let settings: Settings = serde_json::from_value(raw).expect("deserialise");
+        let back = serde_json::to_value(&settings).expect("serialise");
+        assert_eq!(back["network"]["password"], "s3cret");
+        assert_eq!(back["network"]["mode"], "custom");
+    }
 }

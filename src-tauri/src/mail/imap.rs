@@ -3,11 +3,19 @@
 //! One session per operation keeps the flow readable: connect → authenticate →
 //! optional ID → select → fetch. Servers like 163/126 reject clients that never
 //! send `ID`, so we always send it and ignore failures.
+//!
+//! The socket comes from [`transport::dial`] (proxy tunnel or direct), which
+//! means the `imap` crate's own `ClientBuilder` cannot be used — it dials
+//! `TcpStream::connect` internally with no way to inject a stream. The small
+//! builder flow it would perform (greeting → optional STARTTLS upgrade →
+//! login) is reproduced here on top of the public `imap::Client` API.
 
 use imap::types::Flag;
+use std::io::{ErrorKind, Read, Write};
 
 use crate::mail::mime;
 use crate::mail::providers;
+use crate::mail::transport;
 use crate::model::{Account, Flags};
 
 pub enum Credential {
@@ -31,83 +39,195 @@ impl imap::Authenticator for XOauth2 {
 /// covers TLS, STARTTLS and plaintext sessions.
 type Session = imap::Session<imap::Connection>;
 
-/// Decide how to encrypt the connection *before* handing the socket over.
+/// One short read separates implicit TLS from a plaintext server that speaks
+/// first (`* OK …`).
 ///
-/// The usual convention is enough for the standard ports: 993 is implicit TLS,
-/// 143 starts in clear text and upgrades with STARTTLS. In-house servers on odd
-/// ports (1143, 1993…) break it, and guessing wrong is not a harmless error:
-/// asking for STARTTLS on an implicit-TLS port leaves both sides waiting — the
-/// client for a greeting, the server for a ClientHello — so the session hangs
-/// instead of failing.
-///
-/// The tell is the greeting. A plaintext IMAP server always speaks first
-/// (`* OK …`), while a TLS server waits for the client, so "silence on connect"
-/// is exactly what implicit TLS looks like from the outside. One short read
-/// separates the two.
-fn connection_mode(host: &str, port: u16, insecure: bool) -> imap::ConnectionMode {
-    use std::io::{ErrorKind, Read};
+/// Runs on a **throwaway** connection: the peek consumes bytes, so the real
+/// session must be dialed afterwards with its greeting intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Tls,
+    /// Plaintext now; upgrade with STARTTLS when the server offers it. An
+    /// account with `insecure` still upgrades — the flag skips certificate
+    /// verification, it does not mean "no TLS".
+    StartTls,
+}
 
-    // Conventions worth trusting without a probe.
-    if port == 993 {
-        return imap::ConnectionMode::Tls;
-    }
-    let clear = if insecure { imap::ConnectionMode::Auto } else { imap::ConnectionMode::AutoTls };
-    if port == 143 {
-        return clear;
-    }
-
-    let Ok(mut stream) = std::net::TcpStream::connect((host, port)) else {
-        // Nothing to learn; let the real connect produce the error the user sees.
-        return clear;
-    };
+fn probe_mode(_insecure: bool, stream: &mut std::net::TcpStream) -> Mode {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(1500)));
     let mut first = [0u8; 1];
     match stream.read(&mut first) {
         // A greeting in clear text: the server is not speaking TLS yet.
-        Ok(1) if first[0] == b'*' || first[0] == b'+' => clear,
-        // Anything else readable is still not a TLS record header.
-        Ok(_) => clear,
-        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-            imap::ConnectionMode::Tls
+        Ok(_) => Mode::StartTls,
+        // Silence: a TLS server waiting for the ClientHello.
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Mode::Tls,
+        // Broken probe: let the real session surface the error; STARTTLS is
+        // the safer default either way.
+        Err(_) => Mode::StartTls,
+    }
+}
+
+/// Dial (through the proxy when one is published), negotiate encryption, and
+/// return an unauthenticated client with the greeting consumed.
+fn connect(acc: &Account) -> Result<imap::Client<imap::Connection>, String> {
+    if acc.imap.host.is_empty() {
+        return Err("该账号没有配置 IMAP 服务器地址".into());
+    }
+    let host = acc.imap.host.as_str();
+    let port = acc.imap.port;
+    let proxy = crate::proxy::current();
+    let dial_err = |e: String| {
+        // Gmail's IMAP endpoints are unreachable directly from some networks;
+        // the OAuth part succeeding while the mailbox connect fails is a
+        // network shape, not a credential problem.
+        let hint = if host.to_ascii_lowercase().contains("gmail") {
+            "。Gmail 的 imap.gmail.com 需要可直连的网络、全局/TUN 模式代理，\
+             或在「设置 → 账号与协议 → 网络代理」里填写可用代理"
+        } else {
+            ""
+        };
+        format!("{e}{hint}")
+    };
+
+    // Standard ports carry the convention without a probe; odd ports need one
+    // short peek on a throwaway connection (asking for STARTTLS on an
+    // implicit-TLS port leaves both sides waiting — the client for a greeting,
+    // the server for a ClientHello — so guessing wrong hangs instead of
+    // failing).
+    let mode = match port {
+        993 => Mode::Tls,
+        143 => Mode::StartTls,
+        _ => {
+            let mut probe = transport::dial(host, port, proxy.as_ref()).map_err(&dial_err)?;
+            let mode = probe_mode(acc.imap.insecure, &mut probe);
+            drop(probe);
+            mode
         }
-        Err(_) => clear,
+    };
+
+    let mut stream = transport::dial(host, port, proxy.as_ref()).map_err(dial_err)?;
+
+    let client = match mode {
+        Mode::Tls => {
+            let tls = transport::tls(host, acc.imap.insecure, stream)?;
+            let mut client = imap::Client::new(Box::new(tls) as imap::Connection);
+            client
+                .read_greeting()
+                .map_err(|e| format!("读取 {host} 欢迎语失败: {e}"))?;
+            client
+        }
+        Mode::StartTls => {
+            // The `imap` crate exposes no command runner on an
+            // unauthenticated `Client` (its own builder does the STARTTLS
+            // dance through pub(crate) methods), so the pre-TLS exchange is
+            // walked manually here: greeting → CAPABILITY → STARTTLS. After
+            // the upgrade the authenticated flow continues through the crate
+            // as usual.
+            let greeting = imap_read_line(&mut stream)?;
+            if !greeting.starts_with("* ") && !greeting.starts_with("+ ") {
+                return Err(format!("{host} 的欢迎语无法识别: {greeting}"));
+            }
+            let caps = imap_exchange(&mut stream, "MM1", "CAPABILITY")?;
+            let has_starttls = caps.iter().any(|l| {
+                l.split_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case("STARTTLS"))
+            });
+            if !has_starttls && !acc.imap.insecure {
+                return Err(format!(
+                    "{host} 没有提供 STARTTLS。若它是内网/本机中继，请在账号里开启「跳过 TLS 验证」；\
+                     否则请改用 993 端口（隐式 TLS）"
+                ));
+            }
+
+            if has_starttls {
+                imap_exchange(&mut stream, "MM2", "STARTTLS")?;
+                let tls = transport::tls(host, acc.imap.insecure, stream)?;
+                // The greeting and the pre-TLS exchange were consumed above;
+                // the crate must not try to read a (nonexistent) second one.
+                let mut client = imap::Client::new(Box::new(tls) as imap::Connection);
+                client.greeting_read = true;
+                client
+            } else {
+                // Insecure account on a server without STARTTLS: continue in
+                // the clear (Auto mode semantics — the flag skips
+                // verification, not encryption, but there is nothing to
+                // negotiate here).
+                let mut client = imap::Client::new(Box::new(stream) as imap::Connection);
+                client.greeting_read = true;
+                client
+            }
+        }
+    };
+    Ok(client)
+}
+
+/// Read one CRLF-terminated protocol line (greeting, tagged replies).
+fn imap_read_line(stream: &mut std::net::TcpStream) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let mut one = [0u8; 1];
+    loop {
+        let read = stream
+            .read(&mut one)
+            .map_err(|e| format!("读取服务器响应失败: {e}"))?;
+        if read == 0 {
+            return Err("连接被服务器关闭".into());
+        }
+        if one[0] == b'\n' {
+            break;
+        }
+        buf.push(one[0]);
+    }
+    while buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    String::from_utf8(buf).map_err(|_| "服务器响应不是合法的 UTF-8".to_string())
+}
+
+/// Send one tagged command and collect the untagged response lines until the
+/// tagged completion. `NO`/`BAD` completions become errors.
+fn imap_exchange(
+    stream: &mut std::net::TcpStream,
+    tag: &str,
+    command: &str,
+) -> Result<Vec<String>, String> {
+    stream
+        .write_all(format!("{tag} {command}\r\n").as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("发送 {command} 失败: {e}"))?;
+    let mut untagged = Vec::new();
+    loop {
+        let line = imap_read_line(stream)?;
+        if let Some(rest) = line.strip_prefix(tag) {
+            if rest.trim_start().starts_with("OK") {
+                return Ok(untagged);
+            }
+            return Err(format!("{command} 被服务器拒绝: {line}"));
+        }
+        untagged.push(line);
     }
 }
 
 pub(crate) fn open(acc: &Account, cred: &Credential) -> Result<Session, String> {
-    if acc.imap.host.is_empty() {
-        return Err("该账号没有配置 IMAP 服务器地址".into());
-    }
+    let client = connect(acc)?;
 
-    let mode = connection_mode(acc.imap.host.as_str(), acc.imap.port, acc.imap.insecure);
-
-    let client = imap::ClientBuilder::new(acc.imap.host.as_str(), acc.imap.port)
-        .mode(mode)
-        // Self-signed certificates on in-house servers are common; the user has
-        // to opt in per account for this.
-        .danger_skip_tls_verify(acc.imap.insecure)
-        .connect()
-        .map_err(|e| {
-            // Gmail's IMAP endpoints are unreachable directly from some
-            // networks; the OAuth part succeeding while the mailbox connect
-            // fails is a network shape, not a credential problem.
-            let hint = if acc.imap.host.to_ascii_lowercase().contains("gmail") {
-                "。Gmail 的 imap.gmail.com 需要可直连的网络（或全局/TUN 模式代理），\
-                 仅浏览器代理时无法收取邮件"
-            } else {
-                ""
-            };
-            format!("连接 {}:{} 失败: {e}{}", acc.imap.host, acc.imap.port, hint)
-        })?;
-
-    let user = if acc.username.is_empty() { acc.email.clone() } else { acc.username.clone() };
+    let user = if acc.username.is_empty() {
+        acc.email.clone()
+    } else {
+        acc.username.clone()
+    };
 
     let session = match cred {
         Credential::Password(password) => client
             .login(user, password)
             .map_err(|(e, _)| format!("登录被拒绝（163/QQ 等需使用授权码）: {e}"))?,
         Credential::OAuth(token) => client
-            .authenticate("XOAUTH2", &XOauth2 { user, token: token.clone() })
+            .authenticate(
+                "XOAUTH2",
+                &XOauth2 {
+                    user,
+                    token: token.clone(),
+                },
+            )
             .map_err(|(e, _)| format_xoauth2_error(&e))?,
     };
 
@@ -162,7 +282,9 @@ pub fn fetch_recent(
     let mut session = open(acc, cred)?;
     send_id(&mut session);
 
-    let mailbox_info = session.select(mailbox).map_err(|e| format!("打开文件夹 {mailbox} 失败: {e}"))?;
+    let mailbox_info = session
+        .select(mailbox)
+        .map_err(|e| format!("打开文件夹 {mailbox} 失败: {e}"))?;
     let total = mailbox_info.exists;
     if total == 0 {
         let _ = session.logout();
@@ -196,7 +318,11 @@ pub fn fetch_recent(
             }
         }
 
-        out.push(RemoteMessage { uid, flags, parsed: mime::parse(body) });
+        out.push(RemoteMessage {
+            uid,
+            flags,
+            parsed: mime::parse(body),
+        });
     }
 
     let _ = session.logout();
@@ -247,29 +373,46 @@ pub fn resolve_folder_on(session: &mut Session, role: &str) -> Result<String, St
         }
     }
     for alias in providers::folder_aliases(role) {
-        if let Some(found) = folders
-            .iter()
-            .find(|f| f.to_ascii_lowercase().ends_with(&alias.to_ascii_lowercase()))
-        {
+        if let Some(found) = folders.iter().find(|f| {
+            f.to_ascii_lowercase()
+                .ends_with(&alias.to_ascii_lowercase())
+        }) {
             return Ok(found.clone());
         }
     }
     Err(format!("服务器上没有找到 {role} 文件夹"))
 }
 
-pub fn store_flags(acc: &Account, cred: &Credential, mailbox: &str, uid: u32, add: &[&str], remove: &[&str]) -> Result<(), String> {
+pub fn store_flags(
+    acc: &Account,
+    cred: &Credential,
+    mailbox: &str,
+    uid: u32,
+    add: &[&str],
+    remove: &[&str],
+) -> Result<(), String> {
     let mut session = open(acc, cred)?;
     send_id(&mut session);
-    session.select(mailbox).map_err(|e| format!("打开文件夹失败: {e}"))?;
+    session
+        .select(mailbox)
+        .map_err(|e| format!("打开文件夹失败: {e}"))?;
 
     if !add.is_empty() {
-        let items = add.iter().map(|f| format!("\\{f}")).collect::<Vec<_>>().join(" ");
+        let items = add
+            .iter()
+            .map(|f| format!("\\{f}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         session
             .uid_store(uid.to_string(), format!("+FLAGS ({items})"))
             .map_err(|e| format!("设置标记失败: {e}"))?;
     }
     if !remove.is_empty() {
-        let items = remove.iter().map(|f| format!("\\{f}")).collect::<Vec<_>>().join(" ");
+        let items = remove
+            .iter()
+            .map(|f| format!("\\{f}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         session
             .uid_store(uid.to_string(), format!("-FLAGS ({items})"))
             .map_err(|e| format!("移除标记失败: {e}"))?;
@@ -279,10 +422,18 @@ pub fn store_flags(acc: &Account, cred: &Credential, mailbox: &str, uid: u32, ad
 }
 
 #[allow(dead_code)]
-pub fn copy_message(acc: &Account, cred: &Credential, mailbox: &str, uid: u32, target: &str) -> Result<(), String> {
+pub fn copy_message(
+    acc: &Account,
+    cred: &Credential,
+    mailbox: &str,
+    uid: u32,
+    target: &str,
+) -> Result<(), String> {
     let mut session = open(acc, cred)?;
     send_id(&mut session);
-    session.select(mailbox).map_err(|e| format!("打开文件夹失败: {e}"))?;
+    session
+        .select(mailbox)
+        .map_err(|e| format!("打开文件夹失败: {e}"))?;
     session
         .uid_copy(uid.to_string(), target)
         .map_err(|e| format!("复制到 {target} 失败: {e}"))?;
@@ -291,10 +442,18 @@ pub fn copy_message(acc: &Account, cred: &Credential, mailbox: &str, uid: u32, t
 }
 
 /// MOVE when the server advertises it, COPY + \Deleted otherwise.
-pub fn move_message(acc: &Account, cred: &Credential, mailbox: &str, uid: u32, target: &str) -> Result<(), String> {
+pub fn move_message(
+    acc: &Account,
+    cred: &Credential,
+    mailbox: &str,
+    uid: u32,
+    target: &str,
+) -> Result<(), String> {
     let mut session = open(acc, cred)?;
     send_id(&mut session);
-    session.select(mailbox).map_err(|e| format!("打开文件夹失败: {e}"))?;
+    session
+        .select(mailbox)
+        .map_err(|e| format!("打开文件夹失败: {e}"))?;
 
     // Try MOVE first; servers without the extension fall back to COPY + \Deleted.
     if session.uid_mv(uid.to_string(), target).is_err() {
@@ -326,25 +485,37 @@ pub fn append_to_sent(acc: &Account, cred: &Credential, raw: &[u8]) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::thread;
 
     #[test]
-    fn port_993_is_implicit_tls() {
-        assert_eq!(connection_mode("127.0.0.1", 993, false), imap::ConnectionMode::Tls);
-        assert_eq!(connection_mode("127.0.0.1", 993, true), imap::ConnectionMode::Tls);
+    fn a_greeting_on_an_odd_port_means_starttls() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let _ = sock.write_all(b"* OK IMAP4rev1 ready\r\n");
+            // Hold the connection open until the assert side has read.
+            thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        assert_eq!(probe_mode(false, &mut stream), Mode::StartTls);
     }
 
     #[test]
-    fn port_143_starts_in_clear_text() {
-        assert_eq!(connection_mode("127.0.0.1", 143, false), imap::ConnectionMode::AutoTls);
-        assert_eq!(connection_mode("127.0.0.1", 143, true), imap::ConnectionMode::Auto);
-    }
-
-    #[test]
-    fn unreachable_host_still_yields_a_mode() {
-        // Port 1 is closed, so the probe fails; the caller must still get a mode
-        // instead of an error constructed in the wrong place.
-        assert_eq!(connection_mode("127.0.0.1", 1, false), imap::ConnectionMode::AutoTls);
-        assert_eq!(connection_mode("127.0.0.1", 1, true), imap::ConnectionMode::Auto);
+    fn silence_on_an_odd_port_means_implicit_tls() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        // Nobody speaks: the 1.5 s peek times out, which is what an implicit
+        // TLS server looks like from the outside.
+        let _guard = thread::spawn(move || {
+            let (sock, _) = listener.accept().expect("accept");
+            thread::sleep(std::time::Duration::from_millis(2000));
+            drop(sock);
+        });
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        assert_eq!(probe_mode(false, &mut stream), Mode::Tls);
     }
 
     #[test]
