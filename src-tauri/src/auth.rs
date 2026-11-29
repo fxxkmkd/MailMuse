@@ -63,13 +63,30 @@ pub struct OauthClient {
     pub extra_auth: &'static [(&'static str, &'static str)],
 }
 
+/// Thunderbird's own authorize request sends **only** `login_hint` on top of
+/// the mandatory parameters — no `access_type`, no `prompt`, no
+/// `include_granted_scopes` (see `OAuth2.sys.mjs` / `OAuth2Module.sys.mjs` in
+/// comm-central). We copy that flow but deliberately keep two extra params:
+///
+/// - `access_type=offline` asks for a refresh token at all. Thunderbird can
+///   live without one because it re-runs the whole authorization on
+///   `invalid_grant`; this app has no such retry, so an account without a
+///   refresh token would die after an hour.
+/// - `prompt=consent` forces Google to mint a *new* refresh token on every
+///   sign-in. Google skips it for repeat grants of the same client, and this
+///   client is Thunderbird's — anyone who ever added Gmail to Thunderbird has
+///   an existing grant, so without `prompt=consent` the token response can
+///   come back with no refresh token at all.
+///
+/// `include_granted_scopes` is deprecated by Google, serves no purpose here
+/// and is what Thunderbird does not send, so it goes.
 pub const GOOGLE: OauthClient = OauthClient {
     key: "google",
     label: "Google",
     auth_url: "https://accounts.google.com/o/oauth2/v2/auth",
     token_url: "https://oauth2.googleapis.com/token",
     scopes: &["openid", "email", "profile", "https://mail.google.com/"],
-    extra_auth: &[("access_type", "offline"), ("prompt", "consent"), ("include_granted_scopes", "true")],
+    extra_auth: &[("access_type", "offline"), ("prompt", "consent")],
 };
 
 pub const MICROSOFT: OauthClient = OauthClient {
