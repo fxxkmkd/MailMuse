@@ -66,27 +66,41 @@ pub struct OauthClient {
 /// Thunderbird's own authorize request sends **only** `login_hint` on top of
 /// the mandatory parameters — no `access_type`, no `prompt`, no
 /// `include_granted_scopes` (see `OAuth2.sys.mjs` / `OAuth2Module.sys.mjs` in
-/// comm-central). We copy that flow but deliberately keep two extra params:
+/// comm-central). We copy that flow but deliberately keep one extra param:
 ///
 /// - `access_type=offline` asks for a refresh token at all. Thunderbird can
 ///   live without one because it re-runs the whole authorization on
 ///   `invalid_grant`; this app has no such retry, so an account without a
-///   refresh token would die after an hour.
-/// - `prompt=consent` forces Google to mint a *new* refresh token on every
-///   sign-in. Google skips it for repeat grants of the same client, and this
-///   client is Thunderbird's — anyone who ever added Gmail to Thunderbird has
-///   an existing grant, so without `prompt=consent` the token response can
-///   come back with no refresh token at all.
+///   refresh token would die after an hour. aerc reuses this same Thunderbird
+///   client with `access_type=offline` and still gets the Gmail scope, so the
+///   parameter does not interfere with the consent.
+///
+/// The remaining differences from Thunderbird used to include
+/// `prompt=consent` and the v2 authorize endpoint. Both are gone now, and the
+/// field report that motivated the change is the reason: with
+/// `prompt=consent` on `/o/oauth2/v2/auth`, Google **silently dropped the
+/// restricted `https://mail.google.com/` scope** — the exchange succeeded, the
+/// redirect reported only the userinfo scopes, and Gmail's IMAP then rejected
+/// the token with `AUTHENTICATIONFAILED`. Thunderbird and aerc both request
+/// the Gmail scope through `/o/oauth2/auth` without `prompt` and both get it
+/// granted, so the request below matches that proven shape: the legacy
+/// endpoint, the scope list with `https://mail.google.com/` first, and no
+/// `prompt`.
 ///
 /// `include_granted_scopes` is deprecated by Google, serves no purpose here
 /// and is what Thunderbird does not send, so it goes.
 pub const GOOGLE: OauthClient = OauthClient {
     key: "google",
     label: "Google",
-    auth_url: "https://accounts.google.com/o/oauth2/v2/auth",
+    auth_url: "https://accounts.google.com/o/oauth2/auth",
     token_url: "https://oauth2.googleapis.com/token",
-    scopes: &["openid", "email", "profile", "https://mail.google.com/"],
-    extra_auth: &[("access_type", "offline"), ("prompt", "consent")],
+    scopes: &[
+        "https://mail.google.com/",
+        "openid",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/userinfo.profile",
+    ],
+    extra_auth: &[("access_type", "offline")],
 };
 
 pub const MICROSOFT: OauthClient = OauthClient {
@@ -455,6 +469,25 @@ mod tests {
         // The redirect must survive encoding and reach the provider unchanged.
         assert!(request.url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A4567%2Fcallback"));
         assert!(request.url.contains("code_challenge_method=S256"));
+    }
+
+    /// v0.2.19's field report: with `prompt=consent` on the v2 endpoint, Google
+    /// granted the userinfo scopes but silently dropped the restricted Gmail
+    /// scope, so the account could sign in yet never read mail. Thunderbird and
+    /// aerc both get the Gmail scope granted from this same client through the
+    /// legacy endpoint without `prompt` — this pins that proven shape.
+    #[test]
+    fn google_authorize_matches_the_shape_that_gets_the_gmail_scope_granted() {
+        assert!(GOOGLE.auth_url.starts_with("https://accounts.google.com/o/oauth2/auth"));
+        assert_eq!(GOOGLE.scopes.first(), Some(&"https://mail.google.com/"));
+        assert!(GOOGLE.scopes.contains(&"openid"));
+        assert!(GOOGLE.scopes.iter().any(|s| s.ends_with("/auth/userinfo.email")));
+        assert!(
+            GOOGLE.extra_auth.iter().all(|(k, _)| *k != "prompt"),
+            "prompt must stay out of the request: it is the only remaining suspect for the silent scope drop"
+        );
+        let request = build_auth_request("google", "http://localhost:4567/callback", None).expect("built-in client");
+        assert!(!request.url.contains("prompt="));
     }
 
     #[test]

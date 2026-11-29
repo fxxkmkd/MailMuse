@@ -200,6 +200,8 @@ OAuth 走 PKCE + **一次性本地回环端口**：点击登录时应用才临�
 
 **授权日志**。每次登录的每一步（绑定端口、收到连接、路由判定、换令牌、账号入库、超时）都会追加写入数据目录下的 `oauth.log`（超过 512 KiB 自动轮转；`code`/`state` 只保留前几位，不构成重放风险）。反馈「登录卡住」时带上这个文件，就能直接定位卡在哪一步。
 
+**Google 只授基本信息、Gmail 权限被静默丢弃**。授权 URL 申请了 `https://mail.google.com/`，但 Google 有时会只回授 userinfo 组——登录成功、账号也建了，收信时才报 `XOAUTH2 认证失败: AUTHENTICATIONFAILED Invalid credentials`。实测中 `prompt=consent` 加新版授权端点会触发这种降级，因此应用对齐了 Thunderbird / aerc 验证过的请求形态（旧版端点 `/o/oauth2/auth`、Gmail scope 排第一、不带 `prompt`），并在换令牌后校验实际授予的 scope：缺 Gmail 权限就直接报错并说明原因，不再保存一个注定收不了信的账号。旧版本存过这种账号的，删除后重新登录即可。
+
 **想用自己的应用名义授权**（例如企业内部要求）：在 **设置 → 账号与协议 → OAuth 一键登录** 里填 Client ID 即可覆盖内置通道，留空就回到内置。自定义通道走纯 PKCE；只有你自己填了 Client Secret 才会随令牌请求发送，内置通道的 secret 不会串到自定义 ID 上。
 
 自己注册时的登记方式：

@@ -119,12 +119,21 @@ fn format_xoauth2_error(err: &imap::Error) -> String {
 }
 
 fn format_xoauth2_message(detail: &str) -> String {
-    if detail.to_ascii_lowercase().contains("user is authenticated but not connected") {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("user is authenticated but not connected") {
         return format!(
             "XOAUTH2 认证失败（{detail}）：微软已验证令牌，但拒绝建立 IMAP 会话。\
              请检查：① 登录 outlook.live.com 网页版「设置 → 邮件 → 转发和 IMAP」，确认已开启「允许设备和应用使用 IMAP」（若已开启，建议先关闭保存、等待几分钟后重新开启）；\
              ② 检查微软账号安全中心的「最近活动」是否有登录拦截；\
              ③ 关闭其他同时连接该邮箱的客户端以减少并发连接。"
+        );
+    }
+    if lower.contains("authenticationfailed") && lower.contains("invalid credentials") {
+        return format!(
+            "XOAUTH2 认证失败（{detail}）：Gmail 拒绝了这个令牌。最常见原因是登录时 \
+             Google 没有授予「Gmail 邮箱访问」权限（令牌里只有基本信息权限，读不了邮件）。\
+             请在账号列表删除这个 Gmail 账号，重新点「使用 Google 登录」，\
+             并在 Google 同意页确认勾选了「读取、撰写、发送和永久删除您的所有电子邮件」。"
         );
     }
     format!("XOAUTH2 认证失败: {detail}")

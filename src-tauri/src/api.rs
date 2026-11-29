@@ -1272,6 +1272,7 @@ async fn finish_sign_in(
             return Err(err);
         }
     };
+    ensure_mail_scope(provider, &tokens)?;
     let account =
         accounts::upsert_oauth_account(state, provider, tokens, profile, None).map_err(|e| {
             crate::trace::log(&format!("account | upsert FAILED: {}", e.message));
@@ -1288,6 +1289,33 @@ fn tokens_scope_hint(tokens: &crate::model::OauthTokens) -> String {
     } else {
         tokens.scope.clone()
     }
+}
+
+/// Refuse an account whose token cannot read mail.
+///
+/// Google reports the scopes it actually granted on both the redirect and the
+/// token response, and it *can* silently drop a requested restricted scope
+/// (the field report behind the request-shape change: `prompt=consent` on the
+/// v2 endpoint made it grant only the userinfo scopes). An account built on
+/// such a token signs in fine and then dies on the first IMAP login with an
+/// opaque `AUTHENTICATIONFAILED`, so the failure is surfaced here, where the
+/// granted scopes are still in hand.
+fn ensure_mail_scope(provider: &str, tokens: &crate::model::OauthTokens) -> Result<(), String> {
+    if provider != "google" || tokens.scope.is_empty() {
+        return Ok(());
+    }
+    if tokens.scope.split(' ').any(|s| s == "https://mail.google.com/") {
+        return Ok(());
+    }
+    let msg = format!(
+        "Google 只授予了「{}」，没有授予 Gmail 邮箱访问权限（https://mail.google.com/），\
+         这个账号登录成功也无法收发邮件，因此没有保存。请：① 删除账号列表里的同名账号（如有）；\
+         ② 重新点「使用 Google 登录」，在 Google 同意页勾选「读取、撰写、发送和永久删除您的所有电子邮件」并继续；\
+         ③ 如果同意页里根本没有这一项，说明该 Google 账号的组织策略或应用验证状态阻止了授权，只能换用应用专用密码或其他客户端。",
+        tokens.scope
+    );
+    crate::trace::log(&format!("exchange | scope LACKS mail.google.com, refusing account: {}", tokens.scope));
+    Err(msg)
 }
 
 /* --------------------------------------------------------------- accounts */
