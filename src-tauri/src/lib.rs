@@ -15,6 +15,7 @@ mod blob;
 mod error;
 mod mail;
 mod model;
+mod paths;
 mod proxy;
 mod query;
 mod settings;
@@ -25,7 +26,6 @@ mod trace;
 mod translate;
 mod util;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -37,53 +37,6 @@ use tauri::{
 };
 
 use crate::state::AppState;
-
-/// Resolve where the mailbox database lives.
-///
-/// `portable.txt` next to the exe keeps everything on the same stick. An
-/// installed copy uses `%APPDATA%\MailMuse` so upgrading never deletes mail.
-/// In a source tree (`cargo run`) data/ in the working directory is used.
-fn env_path(key: &str) -> Option<PathBuf> {
-    std::env::var(key)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from)
-}
-
-fn exe_dir() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-}
-
-fn roaming_dir() -> Option<PathBuf> {
-    if let Some(dir) = env_path("APPDATA") {
-        return Some(dir);
-    }
-    if let Some(dir) = env_path("XDG_DATA_HOME") {
-        return Some(dir);
-    }
-    env_path("HOME").map(|home| home.join(".local").join("share"))
-}
-
-fn pick_data_dir(exe_dir: Option<&std::path::Path>, roaming: Option<&std::path::Path>) -> PathBuf {
-    if let Some(dir) = exe_dir {
-        if dir.join("portable.txt").is_file() {
-            return dir.join("data");
-        }
-    }
-    if let Some(roaming) = roaming {
-        return roaming.join("MailMuse");
-    }
-    PathBuf::from("data")
-}
-
-fn resolve_data_dir() -> PathBuf {
-    if let Some(dir) = env_path("MAILMUSE_DATA_DIR") {
-        return dir;
-    }
-    pick_data_dir(exe_dir().as_deref(), roaming_dir().as_deref())
-}
 
 /// Tray menu item identifiers.
 const TRAY_SHOW: &str = "tray_show";
@@ -115,7 +68,7 @@ extern "C" {}
 /// (the process exits instead of faulting). That is exactly how a
 /// "double-click, nothing happens" report looks, so keep a file trail.
 fn install_panic_log() {
-    let dir = resolve_data_dir();
+    let dir = crate::paths::resolve_data_dir();
     let _ = std::fs::create_dir_all(&dir);
     std::panic::set_hook(Box::new(move |info| {
         let since = std::time::SystemTime::now()
@@ -157,7 +110,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let data_dir = resolve_data_dir();
+            let data_dir = crate::paths::resolve_data_dir();
             let state = Arc::new(AppState::new(data_dir)?);
             app.manage(state.clone());
 

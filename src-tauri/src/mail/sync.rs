@@ -249,6 +249,112 @@ pub(crate) async fn ingest_remote(
     })
 }
 
+/// How long an on-demand folder fetch is considered fresh. Long enough that
+/// clicking 垃圾邮件 repeatedly, or typing in the search box while it is open,
+/// does not hammer the server; short enough that a new spam message shows up
+/// without a restart.
+const FOLDER_SYNC_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Pull a non-inbox folder the first time someone opens it.
+///
+/// The background pipeline (IDLE + adaptive poll) only ever pushes INBOX — that
+/// is what keeps it cheap. Every other row in the sidebar (垃圾邮件 / 已发送 /
+/// 草稿 / 已删除 / 归档, plus custom folders) therefore has no local copy
+/// until it is asked for, which is exactly why those views used to be empty
+/// even though the web UI showed mail in them.
+///
+/// `folder` is either a canonical role (`spam`) or a raw server folder name
+/// (a custom label). Roles are resolved against the server's own LIST output
+/// inside a single IMAP session; anything else is selected as-is. Throttled per
+/// account+folder by [`AppState::claim_folder_sync`], and serialised with the
+/// background sync through the same per-account lock.
+pub async fn sync_folder(
+    state: Arc<AppState>,
+    account_id: &str,
+    folder: &str,
+) -> ApiResult<Option<SyncReport>> {
+    let account = accounts::get(&state, account_id)?;
+    // POP3/EWS/MAPI expose a single inbox; there is no folder to open.
+    if account.usable_transport() != "imap" {
+        return Ok(None);
+    }
+    let key = format!("{account_id}\u{1}{folder}");
+    if !state.claim_folder_sync(&key, FOLDER_SYNC_TTL) {
+        return Ok(None);
+    }
+
+    let lock = state.sync_lock(account_id);
+    let _guard = lock.lock().await;
+
+    let result = sync_folder_locked(state.clone(), account, folder).await;
+    if result.is_err() {
+        // Let the next click retry instead of waiting out the window.
+        state.release_folder_sync(&key);
+    }
+    result.map(Some)
+}
+
+async fn sync_folder_locked(
+    state: Arc<AppState>,
+    account: crate::model::Account,
+    folder: &str,
+) -> ApiResult<SyncReport> {
+    let limit = state
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get()
+        .sync
+        .initial_limit;
+    let cred = accounts::credential(&state, &account).await?;
+    let acc = account.clone();
+    let wanted = folder.to_string();
+    // `fetch_folder` resolves a role or a decoded folder name against the
+    // server's own LIST output and returns the wire name to persist.
+    let (remote, total, mailbox) = tokio::task::spawn_blocking(move || {
+        imap::fetch_folder(&acc, &cred, &wanted, limit)
+    })
+    .await
+    .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
+    .map_err(ApiError::upstream)?;
+
+    let fetched = remote.len();
+    let persisted_role = providers::role_for_folder(&mailbox);
+    let state_for_persist = state.clone();
+    let account_id = account.id.clone();
+    let mailbox_for_persist = mailbox.clone();
+    let role_for_persist = persisted_role.clone();
+    let new_messages = tokio::task::spawn_blocking(move || {
+        persist(
+            &state_for_persist,
+            &account_id,
+            &mailbox_for_persist,
+            &role_for_persist,
+            remote
+                .into_iter()
+                .map(|m| (m.uid, m.flags, m.parsed))
+                .collect(),
+        )
+    })
+    .await
+    .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))?;
+
+    let mut updated = account.clone();
+    updated.last_sync_at = Some(now_iso());
+    updated.status = "ok".into();
+    updated.status_message.clear();
+    let _ = state.store.accounts.put(updated);
+
+    Ok(SyncReport {
+        account_id: account.id,
+        mailbox,
+        transport: "imap".into(),
+        fetched,
+        total,
+        new_messages,
+    })
+}
+
 /// FNV-1a 32-bit hash of an opaque server id, used as a stable `uid` for
 /// transports that do not expose a numeric one (EWS). The same id always
 /// hashes to the same u32, so the local row id `{account}::{mailbox}::{uid}`

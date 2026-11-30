@@ -282,13 +282,46 @@ pub fn fetch_recent(
 ) -> Result<(Vec<RemoteMessage>, u32), String> {
     let mut session = open(acc, cred)?;
     send_id(&mut session);
+    let out = fetch_from(&mut session, mailbox, limit);
+    let _ = session.logout();
+    out
+}
 
+/// Fetch a system folder by role — or any folder by its decoded name — in one
+/// session: LIST once, resolve, then select and pull.
+///
+/// Returns the **wire** name (`[Gmail]/&V4NXPpCuTvY-`), which is what the
+/// caller must persist: `Message.mailbox` is later fed back into `SELECT` /
+/// `UID STORE` / `UID COPY`, and those commands speak modified UTF-7.
+pub fn fetch_folder(
+    acc: &Account,
+    cred: &Credential,
+    wanted: &str,
+    limit: u32,
+) -> Result<(Vec<RemoteMessage>, u32, String), String> {
+    let mut session = open(acc, cred)?;
+    send_id(&mut session);
+    let out = folder_pairs(&mut session).and_then(|pairs| {
+        let (wire, _) = match_folder(&pairs, wanted)
+            .cloned()
+            .ok_or_else(|| format!("服务器上没有找到 {wanted} 文件夹"))?;
+        fetch_from(&mut session, &wire, limit).map(|(rows, total)| (rows, total, wire))
+    });
+    let _ = session.logout();
+    out
+}
+
+/// Select `mailbox` and pull the last `limit` full messages from it.
+fn fetch_from(
+    session: &mut Session,
+    mailbox: &str,
+    limit: u32,
+) -> Result<(Vec<RemoteMessage>, u32), String> {
     let mailbox_info = session
         .select(mailbox)
         .map_err(|e| format!("打开文件夹 {mailbox} 失败: {e}"))?;
     let total = mailbox_info.exists;
     if total == 0 {
-        let _ = session.logout();
         return Ok((Vec::new(), 0));
     }
 
@@ -303,10 +336,7 @@ pub fn fetch_recent(
         .fetch(range, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
         .map_err(|e| format!("拉取邮件失败: {e}"))?;
 
-    let out = parse_fetches(fetches.iter());
-
-    let _ = session.logout();
-    Ok((out, total))
+    Ok((parse_fetches(fetches.iter()), total))
 }
 
 /// Fetch only the messages with a UID greater than `after_uid`.
@@ -420,37 +450,72 @@ pub fn test(acc: &Account, cred: &Credential) -> Result<Vec<String>, String> {
     Ok(folders)
 }
 
+/// `(wire name, decoded name)` for every folder on the server.
+///
+/// The two differ for anything non-ASCII: the wire name is RFC 3501 modified
+/// UTF-7 (`&g0l6Pw-`), which is what `SELECT` / `UID COPY` / `APPEND` must
+/// send, while the decoded form (`草稿`) is what the user reads.
+fn folder_pairs(session: &mut Session) -> Result<Vec<(String, String)>, String> {
+    let list = session
+        .list(None, Some("*"))
+        .map_err(|e| format!("读取文件夹列表失败: {e}"))?;
+    Ok(list
+        .iter()
+        .map(|n| {
+            let wire = n.name().to_string();
+            let decoded = providers::decode_modified_utf7(&wire);
+            (wire, decoded)
+        })
+        .filter(|(_, decoded)| !decoded.is_empty())
+        .collect())
+}
+
+/// Match a role (`spam`) or a decoded folder name against the LIST output.
+///
+/// Aliases are matched on the decoded form, so 垃圾邮件 finds a folder the
+/// server reports as `&V4NXPpCuTvY-`. A raw name — a custom label clicked in
+/// the tree — matches either form.
+fn match_folder<'a>(pairs: &'a [(String, String)], wanted: &str) -> Option<&'a (String, String)> {
+    let role = providers::role_for_folder(wanted);
+    let aliases = providers::folder_aliases(&role);
+    if !aliases.is_empty() {
+        for alias in &aliases {
+            if let Some(pair) = pairs.iter().find(|(_, d)| d.eq_ignore_ascii_case(alias)) {
+                return Some(pair);
+            }
+        }
+        for alias in &aliases {
+            if let Some(pair) = pairs
+                .iter()
+                .find(|(_, d)| d.to_lowercase().ends_with(&alias.to_lowercase()))
+            {
+                return Some(pair);
+            }
+        }
+    }
+    pairs
+        .iter()
+        .find(|(wire, decoded)| decoded.eq_ignore_ascii_case(wanted) || wire.eq_ignore_ascii_case(wanted))
+}
+
 /// Resolve a role ("sent", "trash"…) to a folder that exists on this server.
+///
+/// Returns the **wire** name: callers hand it straight to `SELECT` / `COPY`,
+/// and those commands speak modified UTF-7 — a decoded `草稿` would be rejected.
 pub fn resolve_folder(acc: &Account, cred: &Credential, role: &str) -> Result<String, String> {
-    resolve_folder_on(&mut open(acc, cred)?, role)
+    let mut session = open(acc, cred)?;
+    let out = resolve_folder_on(&mut session, role).map(|(wire, _)| wire);
+    let _ = session.logout();
+    out
 }
 
 /// Same as [`resolve_folder`] but reuses an already authenticated session so
-/// callers that are about to write do not pay for a second login. Alias
-/// matching runs against the decoded names, so localized aliases (已发送 …)
-/// find folders the server reports as `&XfJSIJZkTva-`-style sequences.
-pub fn resolve_folder_on(session: &mut Session, role: &str) -> Result<String, String> {
-    let folders = session
-        .list(None, Some("*"))
-        .map_err(|e| format!("读取文件夹列表失败: {e}"))?
-        .iter()
-        .map(|n| providers::decode_modified_utf7(n.name()))
-        .filter(|n| !n.is_empty())
-        .collect::<Vec<_>>();
-    for alias in providers::folder_aliases(role) {
-        if let Some(found) = folders.iter().find(|f| f.eq_ignore_ascii_case(alias)) {
-            return Ok(found.clone());
-        }
-    }
-    for alias in providers::folder_aliases(role) {
-        if let Some(found) = folders.iter().find(|f| {
-            f.to_ascii_lowercase()
-                .ends_with(&alias.to_ascii_lowercase())
-        }) {
-            return Ok(found.clone());
-        }
-    }
-    Err(format!("服务器上没有找到 {role} 文件夹"))
+/// callers that are about to write do not pay for a second login.
+pub fn resolve_folder_on(session: &mut Session, role: &str) -> Result<(String, String), String> {
+    let pairs = folder_pairs(session)?;
+    match_folder(&pairs, role)
+        .cloned()
+        .ok_or_else(|| format!("服务器上没有找到 {role} 文件夹"))
 }
 
 pub fn store_flags(
@@ -543,7 +608,10 @@ pub fn move_message(
 pub fn append_to_sent(acc: &Account, cred: &Credential, raw: &[u8]) -> Result<(), String> {
     let mut session = open(acc, cred)?;
     send_id(&mut session);
-    let folder = resolve_folder_on(&mut session, "sent").unwrap_or_else(|_| "Sent".to_string());
+    // APPEND needs the wire name, same as SELECT.
+    let folder = resolve_folder_on(&mut session, "sent")
+        .map(|(wire, _)| wire)
+        .unwrap_or_else(|_| "Sent".to_string());
     session
         .append(folder.as_str(), raw)
         .finish()
@@ -595,5 +663,39 @@ mod tests {
         assert!(msg.contains("outlook.live.com"));
         let generic = format_xoauth2_message("Invalid credentials");
         assert_eq!(generic, "XOAUTH2 认证失败: Invalid credentials");
+    }
+
+    /// The sidebar sends a role or a *decoded* label; IMAP commands need the
+    /// wire name. This is the mapping that used to be missing, so 垃圾邮件
+    /// opened an empty list and moving to a Chinese folder failed outright.
+    #[test]
+    fn resolves_roles_and_decoded_names_to_wire_names() {
+        let pairs = vec![
+            (
+                "[Gmail]/&V4NXPpCuTvY-".to_string(),
+                "[Gmail]/垃圾邮件".to_string(),
+            ),
+            (
+                "[Gmail]/&XfJSIJZkkK5O9g-".to_string(),
+                "[Gmail]/已删除邮件".to_string(),
+            ),
+            ("Sent".to_string(), "Sent".to_string()),
+            ("&g0l6Pw-".to_string(), "草稿".to_string()),
+        ];
+        let wire = |wanted: &str| match_folder(&pairs, wanted).map(|(wire, _)| wire.clone());
+
+        // Role names.
+        assert_eq!(wire("spam").as_deref(), Some("[Gmail]/&V4NXPpCuTvY-"));
+        assert_eq!(wire("sent").as_deref(), Some("Sent"));
+        assert_eq!(wire("drafts").as_deref(), Some("&g0l6Pw-"));
+        // Decoded labels, exactly as the tree passes them back.
+        assert_eq!(
+            wire("[Gmail]/垃圾邮件").as_deref(),
+            Some("[Gmail]/&V4NXPpCuTvY-")
+        );
+        assert_eq!(wire("已删除").as_deref(), Some("[Gmail]/&XfJSIJZkkK5O9g-"));
+        // A name the server does not have resolves to nothing (caller falls
+        // back to an error instead of selecting a made-up mailbox).
+        assert!(wire("不存在的文件夹").is_none());
     }
 }

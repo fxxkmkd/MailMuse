@@ -57,6 +57,12 @@ pub struct AppState {
     /// When the last mail was sent. For three minutes afterwards the poller
     /// keeps the fast cadence: replies tend to come in a burst.
     pub last_send_at: Mutex<Option<Instant>>,
+    /// When each non-inbox folder (key `account\u{1}folder`) was last pulled on
+    /// demand. The background pipeline only pushes INBOX; the sidebar's
+    /// 垃圾邮件/已发送/… rows are fetched the first time someone opens them,
+    /// and the timestamp keeps a burst of list queries (search keystrokes,
+    /// badge refreshes) down to one IMAP round-trip per window.
+    folder_sync: Mutex<HashMap<String, Instant>>,
     /// The sign-in currently waiting for a code — at most one.
     pending_oauth: Mutex<Option<Arc<PendingOauth>>>,
 }
@@ -204,6 +210,7 @@ impl AppState {
             sync_locks: Mutex::new(HashMap::new()),
             foreground: std::sync::atomic::AtomicBool::new(true),
             last_send_at: Mutex::new(None),
+            folder_sync: Mutex::new(HashMap::new()),
             pending_oauth: Mutex::new(None),
         })
     }
@@ -310,6 +317,31 @@ impl AppState {
         }
         let sent_at = self.last_send_at.lock().unwrap_or_else(|e| e.into_inner());
         matches!(*sent_at, Some(at) if at.elapsed() < Duration::from_secs(3 * 60))
+    }
+
+    /// Reserve the on-demand fetch of one folder. `true` means this caller
+    /// performs it; `false` means another one already did within `ttl` (or is
+    /// in flight right now). The timestamp is written before the network call
+    /// on purpose: a click that fans out into several list queries must not
+    /// turn into several IMAP logins.
+    pub fn claim_folder_sync(&self, key: &str, ttl: Duration) -> bool {
+        let mut map = self.folder_sync.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = map.get(key) {
+            if at.elapsed() < ttl {
+                return false;
+            }
+        }
+        map.insert(key.to_string(), Instant::now());
+        true
+    }
+
+    /// Drop a reservation whose fetch failed, so the next click retries
+    /// instead of waiting out the throttle window.
+    pub fn release_folder_sync(&self, key: &str) {
+        self.folder_sync
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
     }
 }
 

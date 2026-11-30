@@ -532,6 +532,12 @@ const state = {
   threads: [],
   total: 0,
   unread: 0,
+  /** Monotonic id of the newest list request. Responses are applied only when
+   *  they are still the latest: a sync event and a folder click fire together,
+   *  and the *older* query landing last would otherwise repaint the list from
+   *  a snapshot taken before the new mail was indexed — the "only 所有收件箱
+   *  updates, the account view stays stale until I sync by hand" report. */
+  listSeq: 0,
   activeId: null,
   thread: null,
   /** Row selection (thread ids) driven by the toolbar select-all checkbox. */
@@ -684,10 +690,13 @@ function startEvents() {
         refreshUnreadCounts();
 
         // Only reload the list when the event actually belongs to what the
-        // user is looking at: the unified view, or that account's view.
-        if (state.accountId === null || state.accountId === payload.accountId) {
-          loadThreads({ silent: true });
-        }
+        // user is looking at: the unified view, that account's view, or an
+        // event that does not name an account at all (older publishers).
+        // `loadThreads` itself discards a stale answer, so this pair can never
+        // leave the account view showing a pre-sync snapshot.
+        const belongsHere =
+          state.accountId === null || !payload.accountId || state.accountId === payload.accountId;
+        if (belongsHere) loadThreads({ silent: true });
         setLiveBadge(true);
       })
       .then((unlisten) => {
@@ -1069,6 +1078,7 @@ function renderEngineStatus() {
 }
 
 async function loadThreads({ silent = false } = {}) {
+  const seq = ++state.listSeq;
   if (!silent) $('#thread-list').innerHTML = skeleton(4);
   state.loadingThreads = true;
   try {
@@ -1091,6 +1101,9 @@ async function loadThreads({ silent = false } = {}) {
         limit: 60,
       },
     });
+    // Drop a stale answer: a newer query (another folder/account, or a second
+    // sync event) was issued while this one was on the wire.
+    if (seq !== state.listSeq) return;
     state.threads = data.threads || [];
     state.total = data.total ?? state.threads.length;
     state.unread = data.unread ?? 0;
@@ -1105,10 +1118,11 @@ async function loadThreads({ silent = false } = {}) {
     renderViews();
     renderAccountTree();
   } catch (err) {
+    if (seq !== state.listSeq) return;
     toast(err.message, 'error');
     $('#thread-list').innerHTML = '';
   } finally {
-    state.loadingThreads = false;
+    if (seq === state.listSeq) state.loadingThreads = false;
   }
 }
 
@@ -1170,7 +1184,7 @@ function renderList() {
         </div>
         <div class="row-main">
           <div class="row-line1">
-            ${unread ? '<i class="unread-dot" title="未读"></i>' : ''}
+            ${unread ? '<i class="unread-dot" title="未读"></i>' : '<i class="unread-dot ghost" aria-hidden="true"></i>'}
             <span class="sender">${esc(sender)}${esc(others)}</span>
             ${t.messageCount > 1 ? `<span class="thread-count">${t.messageCount}</span>` : ''}
           </div>
@@ -3723,10 +3737,14 @@ function bindEvents() {
   $('#account-tree').addEventListener('click', async (event) => {
     const folderBtn = event.target.closest('.acc-folder');
     if (folderBtn) {
+      // Not silent: a folder the background pipeline never touched (垃圾邮件 /
+      // 已发送 / custom labels) is pulled on demand by the backend, so this
+      // first click can take a second — show the skeleton instead of leaving
+      // the previous folder's rows on screen.
       selectAccount(
         folderBtn.dataset.accFolder,
         folderBtn.dataset.folder || folderBtn.dataset.folderName,
-        { silent: true },
+        { silent: false },
       );
       return;
     }
@@ -4045,10 +4063,41 @@ function onGlobalKey(event) {
   if (event.key === '#' && state.activeId) moveThread(state.activeId, 'trash');
 }
 
-async function refreshBootstrap() {
+/** Drop an account from every piece of UI state the moment the backend has
+ *  deleted it: the settings cards, the sidebar tree, its unread badge, its
+ *  cached folder list, and any open view that belonged to it. Without this the
+ *  deleted row kept rendering from the stale `state.accounts` snapshot and the
+ *  next click on its trash icon asked the backend for an id that no longer
+ *  existed ("账号不存在"). */
+function forgetAccount(id) {
+  state.accounts = state.accounts.filter((a) => a.id !== id);
+  delete state.unreadByAccount[id];
+  delete state.serverFolders[id];
+  state.expandedAccounts = state.expandedAccounts.filter((x) => x !== id);
+  saveExpanded();
+  if (state.accountId === id) {
+    // The view the user is looking at just vanished: fall back to the unified
+    // inbox instead of leaving a filtered list with no account behind it.
+    state.accountId = null;
+    state.folder = 'inbox';
+    state.unreadOnly = false;
+    state.activeId = null;
+    state.thread = null;
+    clearSelection({ rerender: false });
+    $('#reader').hidden = true;
+    $('#mail').classList.remove('reading');
+  }
+  renderAccountTree();
+  renderViews();
+  if (!$('#settings-modal')?.hidden) renderAccountSettings($('#settings-body'));
+}
+
+async function refreshBootstrap({ dropAccountId = null } = {}) {
   try {
     const data = await boot();
-    state.accounts = data.accounts || state.accounts;
+    // `dropAccountId` keeps a just-deleted account out of the list even if the
+    // bootstrap answer was produced from a snapshot taken before the delete.
+    state.accounts = (data.accounts || state.accounts).filter((a) => a.id !== dropAccountId);
     state.settings = data.settings || state.settings;
     state.capabilities = data.capabilities || state.capabilities;
     state.oauth = data.oauth || state.oauth;
@@ -4502,9 +4551,11 @@ async function handleAccountAction(action, id) {
     if (!confirmed) return;
     try {
       await api(`/accounts/${id}`, { method: 'DELETE' });
+      // Repaint immediately from the local removal, then reconcile with the
+      // backend — a slow bootstrap must not leave the deleted card on screen.
+      forgetAccount(id);
       toast('账号已移除');
-      await refreshBootstrap();
-      if (!$('#settings-modal')?.hidden) renderAccountSettings($('#settings-body'));
+      await refreshBootstrap({ dropAccountId: id });
     } catch (err) {
       toast(err.message, 'error');
     }

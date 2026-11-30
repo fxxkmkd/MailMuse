@@ -105,11 +105,12 @@ mailmuse/
 | NSIS 安装包 `…-setup.exe` | 推荐。可选开始菜单 / 桌面快捷方式，卸载入口在「设置 → 应用 → 安装的应用」 |
 | MSI 安装包 `…x64_en-US.msi` | 面向企业 / 受管部署，可用 `msiexec /i MailMuse_x.y.z_x64_en-US.msi /qn` 静默安装 |
 | 程序位置 | `%LOCALAPPDATA%\Programs\MailMuse` |
-| 数据位置 | `%APPDATA%\MailMuse`：邮件、账号、设置、AI 密钥 |
+| 数据位置 | `MailMuse.exe` 同级的 `data\`（默认 `%LOCALAPPDATA%\Programs\MailMuse\data`）：邮件、账号、设置、AI 密钥 |
 | 运行时依赖 | Microsoft Edge WebView2 Runtime（Win11 自带；缺失时安装包会自动引导安装） |
-| 便携模式 | 在 `MailMuse.exe` 同目录放一个空的 `portable.txt`，数据就落在 `./data` |
-| 升级 | 直接安装新版本；数据目录独立，不受影响 |
-| 卸载 | 卸载只删程序，**不会**删除 `%APPDATA%\MailMuse` 里的邮件与账号；想彻底清除请手动删该目录 |
+| 自定义数据目录 | 设置环境变量 `MAILMUSE_DATA_DIR` 指向任意目录，优先级最高（放在移动硬盘 / 同步盘时用） |
+| 升级 | 直接安装新版本；数据在安装目录的 `data\`，升级不覆盖 |
+| 卸载 | 卸载只删程序，**不会**删除 `data\` 里的邮件与账号；想彻底清除请手动删该目录 |
+| 从旧版本升级 | 旧版本把数据放在 `%APPDATA%\MailMuse`；新版本首次启动会把它复制到 `data\`（旧目录保留，不会删除） |
 
 发布流程：维护者推送形如 `v0.2.1` 的标签后，GitHub Actions 自动编译并把两种安装包挂到一个**草稿** Release 上；点「Publish」之前对外不可见。
 
@@ -137,7 +138,7 @@ cargo build --manifest-path src-tauri/Cargo.toml
 ./src-tauri/target/debug/mailmuse.exe
 ```
 
-数据目录按以下顺序决定：环境变量 `MAILMUSE_DATA_DIR` > exe 旁的 `portable.txt`（便携模式）> `%APPDATA%\MailMuse`。
+数据目录按以下顺序决定：环境变量 `MAILMUSE_DATA_DIR` > `MailMuse.exe` 同级的 `data\` > 当前工作目录的 `data\`（`cargo run` 且拿不到 exe 路径时）> 系统应用数据目录（`%APPDATA%\MailMuse`，仅在安装目录不可写时兜底）。目录在启动时自动创建。
 
 ### 本地打包
 

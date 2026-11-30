@@ -1524,6 +1524,30 @@ pub async fn sync_account_cmd(
     // Manual syncs share the notification/badge path: mail that arrived since
     // the last poll pops the same toast and updates the tray tooltip.
     sync::emit_new(state.inner(), &report);
+
+    // Backfill the system folders the background pipeline never touches, so a
+    // manual 同步 also fills 垃圾邮件 / 已发送 / … for a profile that has never
+    // opened them. Only roles with nothing indexed yet are pulled: re-pulling
+    // hundreds of full bodies on every click would cost more than it is worth,
+    // and the folders refresh on demand when opened anyway.
+    let inner = state.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let indexed: std::collections::HashSet<String> = inner
+            .store
+            .messages_for_account(&id)
+            .into_iter()
+            .map(|m| m.folder_role.to_ascii_lowercase())
+            .collect();
+        for role in ["sent", "drafts", "spam", "trash", "archive"] {
+            if indexed.contains(role) {
+                continue;
+            }
+            if let Err(err) = crate::mail::sync::sync_folder(inner.clone(), &id, role).await {
+                crate::trace::log(&format!("sync | 补充拉取 {role} 失败: {}", err.message));
+            }
+        }
+    });
+
     Ok(serde_json::to_value(report).unwrap_or(Value::Null))
 }
 
@@ -1575,6 +1599,10 @@ fn in_folder(thread: &Thread, folder: &str) -> bool {
     thread.messages.iter().any(|m| {
         m.folder_role.eq_ignore_ascii_case(&wanted)
             || m.mailbox.eq_ignore_ascii_case(folder)
+            // A folder synced on demand persists the server's *wire* name
+            // (`[Gmail]/&V4NXPpCuTvY-`) because that is what SELECT expects,
+            // while the tree sends the decoded label (垃圾邮件): compare both.
+            || crate::mail::providers::decode_modified_utf7(&m.mailbox).eq_ignore_ascii_case(folder)
             || m.labels.iter().any(|l| l.eq_ignore_ascii_case(folder))
     })
 }
@@ -1612,6 +1640,25 @@ pub async fn list_threads(
     if let Some(account) = &params.account_id {
         if state.store.accounts.get(account).is_none() {
             return Err(ApiError::not_found("账号不存在"));
+        }
+    }
+
+    // Opening a folder the background pipeline never touches (垃圾邮件 / 已发送 /
+    // 草稿 / 已删除 / 归档, plus custom labels) pulls it first — otherwise the
+    // row stays a permanently empty view even though the provider has mail in
+    // it. `sync_folder` throttles per account+folder, so repeated list queries
+    // (search keystrokes, badge refreshes) cost one IMAP round-trip per window.
+    if let (Some(account_id), Some(folder)) = (params.account_id.as_deref(), params.folder.as_deref()) {
+        let virtual_view = params.unread == Some(true) || params.starred == Some(true);
+        if !virtual_view && !folder.is_empty() && folder != "all" {
+            let role = crate::mail::providers::role_for_folder(folder);
+            if role != "inbox" {
+                if let Err(err) =
+                    crate::mail::sync::sync_folder(state.inner().clone(), account_id, folder).await
+                {
+                    crate::trace::log(&format!("list_threads | 拉取 {folder} 失败: {}", err.message));
+                }
+            }
         }
     }
 

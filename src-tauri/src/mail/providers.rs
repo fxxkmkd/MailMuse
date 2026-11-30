@@ -327,7 +327,18 @@ pub fn folder_aliases(role: &str) -> Vec<&'static str> {
         "sent" => vec!["Sent", "Sent Items", "Sent Messages", "Sent Mail", "[Gmail]/Sent Mail", "已发送", "已发送邮件"],
         "drafts" => vec!["Drafts", "[Gmail]/Drafts", "草稿箱", "草稿"],
         "trash" => vec!["Trash", "Deleted Items", "Deleted Messages", "[Gmail]/Trash", "已删除", "已删除邮件"],
-        "spam" => vec!["Junk", "Spam", "Junk Email", "Junk E-mail", "[Gmail]/Spam", "垃圾邮件"],
+        "spam" => vec![
+            "Junk",
+            "Spam",
+            "Junk Email",
+            "Junk E-mail",
+            "Junk Folder",
+            "Bulk Mail",
+            "[Gmail]/Spam",
+            "[Gmail]/垃圾邮件",
+            "垃圾邮件",
+            "垃圾箱",
+        ],
         "archive" => vec!["Archive", "Archives", "All Mail", "[Gmail]/All Mail", "存档", "归档", "所有邮件"],
         // Gmail exposes these two as real IMAP folders in localized builds;
         // they duplicate the top-level virtual views, so they map to a role

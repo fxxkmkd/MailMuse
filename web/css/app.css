@@ -795,14 +795,20 @@ a { color: var(--accent); }
 .thread-row.unread .sender, .thread-row.unread .subject { font-weight: 700; color: var(--text); }
 /* Read rows deliberately step back so the unread rows carry the list. */
 .thread-row:not(.unread) .sender,
-.thread-row:not(.unread) .subject { color: var(--text-2); opacity: .82; }
+.thread-row:not(.unread) .subject { font-weight: 400; color: var(--text-2); opacity: .82; }
 .thread-row:not(.unread) .preview { opacity: .72; }
 .thread-row.selected { background: var(--row-selected); }
 .thread-row.active { box-shadow: inset 3px 0 0 var(--accent); }
+/* The unread marker is a fixed red dot, not the palette accent: it has to read
+   as "new" in every theme, including the midnight-blue ones where the accent
+   is itself a cool blue. `.ghost` keeps the slot on read rows so senders stay
+   aligned down the column. */
 .unread-dot {
   flex: none; width: 7px; height: 7px; border-radius: 50%;
-  background: var(--accent); align-self: center;
+  background: #ef4444; align-self: center;
+  box-shadow: 0 0 0 3px color-mix(in srgb, #ef4444 18%, transparent);
 }
+.unread-dot.ghost { visibility: hidden; box-shadow: none; }
 
 .row-check { display: grid; place-items: center; padding-top: 2px; }
 .row-main { min-width: 0; }
