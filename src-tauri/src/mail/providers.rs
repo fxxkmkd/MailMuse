@@ -300,11 +300,17 @@ fn decode_base64_modified(encoded: &[u8]) -> Option<Vec<u16>> {
     if (bits & ((1 << nbits) - 1)) != 0 {
         return None;
     }
-    if !pending.len().is_multiple_of(2) {
-        return None;
-    }
-    for pair in pending.chunks(2) {
-        out.push(((pair[0] as u16) << 8) | pair[1] as u16);
+    // Pair the bytes directly instead of testing parity: `% 2` trips
+    // `manual_is_multiple_of`, `is_multiple_of` is newer than the declared
+    // MSRV of 1.78, and `chunks_exact` trips `chunks_exact_to_as_chunks`.
+    let mut bytes = pending.iter().copied();
+    loop {
+        match (bytes.next(), bytes.next()) {
+            (Some(hi), Some(lo)) => out.push(((hi as u16) << 8) | lo as u16),
+            (None, None) => break,
+            // A trailing byte without its partner is a malformed sequence.
+            _ => return None,
+        }
     }
     // `String::from_utf16` at the call site rejects lone surrogates.
     Some(out)
