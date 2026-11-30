@@ -158,6 +158,7 @@ mod tests {
             labels: vec![],
             snooze_until: None,
             folder_role: "inbox".into(),
+            flags_updated_at: None,
         }
     }
 

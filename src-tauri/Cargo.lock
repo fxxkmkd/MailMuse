@@ -2393,6 +2393,7 @@ dependencies = [
  "encoding_rs",
  "futures-util",
  "imap",
+ "imap-proto",
  "mailparse",
  "native-tls",
  "percent-encoding",

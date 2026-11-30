@@ -656,6 +656,9 @@ async function init() {
 
 let eventSource = null;
 let eventUnlisten = null;
+/** Coalesces the burst of `flags`/`move` events a bulk action produces (one
+ *  per message) into a single list reload. */
+let eventListTimer = 0;
 
 /**
  * Real-time push. Under Tauri the backend `emit`s `mail:event` whenever an
@@ -678,6 +681,34 @@ function startEvents() {
           else toast(`定时邮件发送失败：${payload.error || '未知错误'}`, 'error', 8000);
           return;
         }
+
+        // Flags (read/unread/star) and moves are pushed after the store has
+        // been written. Re-running the census here is what keeps the sidebar
+        // honest when the change came from another window, another device's
+        // sync, or our own batch that only touched part of the list.
+        if (payload?.type === 'flags' || payload?.type === 'move') {
+          const belongs =
+            state.accountId === null || !payload.accountId || state.accountId === payload.accountId;
+          if (belongs) {
+            clearTimeout(eventListTimer);
+            eventListTimer = setTimeout(() => loadThreads({ silent: true }), 100);
+            // Keep the open reader in step when the change came from another
+            // window — but not when it is the echo of our own markSeen, which
+            // already updated `state.thread` (re-opening would collapse the
+            // expansion and reset the AI panel for nothing).
+            const staleEcho =
+              payload.type === 'flags' &&
+              state.thread?.id &&
+              (payload.messageIds || []).some((id) => {
+                const m = state.thread.messages.find((x) => x.id === id);
+                return m && payload.seen !== undefined && m.flags.seen !== payload.seen;
+              });
+            if (staleEcho) openThread(state.thread.id, { silent: true });
+          }
+          refreshUnreadCountsSoon(30);
+          return;
+        }
+
         if (payload?.type !== 'sync' || !payload.newMessages) return;
         const who = payload.accountEmail || payload.accountId || '';
         toast(`${who ? `${who} · ` : ''}收到 ${payload.newMessages} 封新邮件`, 'ok', 4200);
@@ -1048,23 +1079,49 @@ async function fetchServerFolders(accountId) {
   }
 }
 
+let unreadRefreshTimer = 0;
+let unreadRefreshSeq = 0;
+
+/** Coalesce bursts of flag changes (a thread's children, a bulk selection,
+ *  the event that echoes them back) into one census. */
+function refreshUnreadCountsSoon(delay = 60) {
+  clearTimeout(unreadRefreshTimer);
+  unreadRefreshTimer = setTimeout(() => {
+    unreadRefreshTimer = 0;
+    refreshUnreadCounts();
+  }, delay);
+}
+
 /** Light unread census per account: one tiny /mail/threads query each (the
  *  response carries the unread total even at limit 1), run concurrently.
- *  Refreshed at boot, after account changes, and after every sync event. */
+ *  Refreshed at boot, after account changes, and after every flag/sync event.
+ *
+ *  The census asks with an **empty folder**, exactly like the 未读 virtual
+ *  view: the backend then applies one shared predicate (inbox/archive/custom
+ *  yes; junk/trash/drafts/sent no) to both the list and the total, so the
+ *  badge can never count a row the 未读 list would not show. */
 async function refreshUnreadCounts() {
   if (!state.accounts.length) return;
+  const seq = ++unreadRefreshSeq;
   const results = await Promise.allSettled(
     state.accounts.map(async (acc) => {
-      const data = await api('/mail/threads', { query: { accountId: acc.id, folder: 'inbox', limit: 1 } });
+      const data = await api('/mail/threads', { query: { accountId: acc.id, folder: '', limit: 1 } });
       return [acc.id, data.unread ?? 0];
     }),
   );
+  if (seq !== unreadRefreshSeq) return; // a newer census is already on the wire
+  // Rebuild the map from the accounts that still exist; keep the previous
+  // number for an account whose census failed (offline), and drop removed ones
+  // so their badge cannot be summed into 所有收件箱 forever.
+  const next = {};
+  for (const acc of state.accounts) next[acc.id] = state.unreadByAccount[acc.id] || 0;
   for (const result of results) {
     if (result.status === 'fulfilled') {
       const [id, count] = result.value;
-      state.unreadByAccount[id] = count;
+      if (id in next) next[id] = count;
     }
   }
+  state.unreadByAccount = next;
   renderAccountTree();
   renderViews();
 }
@@ -1316,28 +1373,46 @@ function clearSelection({ rerender = true } = {}) {
 }
 
 async function runBulkAction(action) {
-  const targets = state.threads
-    .filter((t) => state.selected.has(t.id))
-    .map((t) => ({ id: t.lastMessageId || t.id, threadId: t.id }));
-  if (!targets.length) return;
+  const picked = state.threads.filter((t) => state.selected.has(t.id));
+  if (!picked.length) return;
   let failed = 0;
-  for (const target of targets) {
-    try {
-      if (action === 'read') {
-        await api('/mail/flags', { method: 'POST', body: { id: target.id, seen: true } });
-      } else if (action === 'archive' || action === 'trash') {
-        await api('/mail/move', { method: 'POST', body: { id: target.id, folder: action } });
+
+  if (action === 'read') {
+    // Every unread child of every selected thread, submitted once. Marking
+    // only `lastMessageId` left the older children unread, so the thread (and
+    // its sidebar badge) stayed unread after 标为已读.
+    const ids = [
+      ...new Set(
+        picked.flatMap((t) =>
+          t.unreadMessageIds?.length ? t.unreadMessageIds : t.lastMessageId ? [t.lastMessageId] : [],
+        ),
+      ),
+    ];
+    if (ids.length) {
+      try {
+        await api('/mail/flags', { method: 'POST', body: { ids, seen: true } });
+      } catch {
+        failed += 1;
       }
-    } catch {
-      failed += 1;
+    }
+  } else {
+    for (const thread of picked) {
+      const id = thread.lastMessageId || thread.id;
+      try {
+        await api('/mail/move', { method: 'POST', body: { id, folder: action } });
+      } catch {
+        failed += 1;
+      }
     }
   }
+
   clearSelection({ rerender: false });
   state.activeId = null;
   state.thread = null;
   $('#reader').hidden = true;
   $('#mail').classList.remove('reading');
   await loadThreads();
+  await refreshUnreadCounts();
   if (failed) toast(`${failed} 个会话操作失败`, 'error', 6000);
 }
 
@@ -1357,9 +1432,13 @@ async function openThread(id, { silent = false } = {}) {
     renderThread();
     renderList();
 
-    const last = thread.messages[thread.messages.length - 1];
-    if (last && !last.flags.seen && state.settings?.sync?.markReadOnOpen !== false) {
-      markSeen(last.id, true, { quiet: true });
+    // Mark the *whole* thread read, not just the newest message. A thread is
+    // unread while any child is unread, so sending only the last id left the
+    // earlier ones `seen: false` — the row looked read, the 未读 count did not.
+    const unreadIds = thread.messages.filter((m) => !m.flags.seen).map((m) => m.id);
+    if (unreadIds.length && state.settings?.sync?.markReadOnOpen !== false) {
+      await markSeen(unreadIds, true, { quiet: true });
+      renderList();
     }
     if (state.settings?.ai?.features?.autoSummary && isAiConfigured() && !state.demo) {
       const panel = $('#ai-panel');
@@ -1885,21 +1964,44 @@ function renderDraftTab() {
 
 /* ------------------------------------------------------------- thread actions */
 
-async function markSeen(messageId, seen, { quiet = false } = {}) {
+/** Mark one message, or a batch (every unread child of a thread, a whole
+ *  selection), read/unread in a single backend call.
+ *
+ *  The local model is updated first so the row repaints instantly, then the
+ *  sidebar census is re-run. The backend also emits `mail:event`, which is what
+ *  makes a second window converge — but the click must not have to wait for it.
+ */
+async function markSeen(messageIds, seen, { quiet = false } = {}) {
+  const ids = (Array.isArray(messageIds) ? messageIds : [messageIds]).filter(Boolean);
+  if (!ids.length) return 0;
   try {
-    await api('/mail/flags', { method: 'POST', body: { id: messageId, seen } });
+    await api('/mail/flags', { method: 'POST', body: { ids, seen } });
+    const touched = new Set(ids);
     if (state.thread) {
-      const m = state.thread.messages.find((x) => x.id === messageId);
-      if (m) m.flags.seen = seen;
+      for (const m of state.thread.messages) {
+        if (touched.has(m.id)) m.flags.seen = seen;
+      }
     }
-    const row = state.threads.find((t) => t.id === state.activeId);
-    if (row) {
-      row.unread = state.thread?.messages.some((x) => !x.flags.seen) ?? false;
-      if (row.unread) row.unreadCount = 1;
+    for (const row of state.threads) {
+      if (!touched.has(row.lastMessageId) && row.id !== state.activeId) continue;
+      if (state.thread && state.thread.id === row.id) {
+        // The open thread has every child, so the row's truth is exact.
+        row.unreadCount = state.thread.messages.filter((m) => !m.flags.seen).length;
+        row.unread = row.unreadCount > 0;
+      } else if (seen) {
+        row.unread = false;
+        row.unreadCount = 0;
+      } else {
+        row.unread = true;
+        row.unreadCount = Math.max(1, row.unreadCount || 0);
+      }
     }
     if (!quiet) renderList();
+    refreshUnreadCountsSoon();
+    return ids.length;
   } catch (err) {
     if (!quiet) toast(err.message, 'error');
+    return 0;
   }
 }
 
@@ -1936,6 +2038,8 @@ async function moveThread(threadId, folder, { message } = {}) {
       $('#mail').classList.remove('reading');
     }
     await loadThreads();
+    // Moving mail in or out of the counted folders changes the badge too.
+    refreshUnreadCountsSoon();
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -4046,10 +4150,11 @@ function bindEvents() {
       toast('先打开一个会话');
       return;
     }
-    const unread = state.thread.messages.filter((m) => !m.flags.seen);
-    for (const message of unread) await markSeen(message.id, true, { quiet: true });
+    const unread = state.thread.messages.filter((m) => !m.flags.seen).map((m) => m.id);
+    await markSeen(unread, true, { quiet: true });
     renderThread();
     await loadThreads({ silent: true });
+    await refreshUnreadCounts();
     toast(unread.length ? `已标为已读（${unread.length} 封）` : '这个会话已经是已读');
   });
 
@@ -4067,7 +4172,10 @@ function bindEvents() {
       if (act.dataset.act === 'trash') moveThread(act.dataset.id, 'trash');
       if (act.dataset.act === 'unread') {
         const t = state.threads.find((x) => x.id === act.dataset.id);
-        if (t) toast('会话已标为未读（下次同步生效）');
+        if (t?.lastMessageId) {
+          markSeen(t.lastMessageId, false);
+          toast('已标为未读');
+        }
       }
       return;
     }
@@ -4151,15 +4259,14 @@ function bindEvents() {
   $('#btn-not-junk').addEventListener('click', () => {
     if (state.activeId) moveThread(state.activeId, 'inbox', { message: '已移回收件箱' });
   });
-  $('#btn-unread').addEventListener('click', () => {
+  $('#btn-unread').addEventListener('click', async () => {
     const last = state.thread?.messages.at(-1);
-    if (last) {
-      markSeen(last.id, false);
-      toast('已标为未读');
-      $('#reader').hidden = true;
-      $('#mail').classList.remove('reading');
-      loadThreads();
-    }
+    if (!last) return;
+    await markSeen(last.id, false);
+    toast('已标为未读');
+    $('#reader').hidden = true;
+    $('#mail').classList.remove('reading');
+    await loadThreads();
   });
 
   $('#btn-ai-panel').addEventListener('click', () => {

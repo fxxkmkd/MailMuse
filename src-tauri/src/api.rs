@@ -1637,6 +1637,41 @@ fn in_folder(thread: &Thread, folder: &str) -> bool {
     })
 }
 
+/// Is mail in this folder role something the user counts as incoming mail?
+///
+/// Junk, deleted and draft mail is mail the user already ignored, and sent /
+/// outbox copies are never unread for them. Those were the "ghost unread"
+/// threads that no list row could explain.
+fn role_counts_as_mail(role: &str) -> bool {
+    !matches!(
+        role.to_ascii_lowercase().as_str(),
+        "spam" | "junk" | "trash" | "drafts" | "draft" | "sent" | "outbox"
+    )
+}
+
+/// Does this thread's unread state belong in the「未读」view and the sidebar
+/// badge?
+///
+/// Message-level, exactly like `in_folder`: a thread counts when *any* of its
+/// children sits in a counted folder. A conversation that still has an inbox
+/// message stays in the inbox list even after a later reply was filed
+/// elsewhere, so the badge must keep counting it too. Threads living entirely
+/// in junk / trash / drafts / sent are what we drop.
+///
+/// Every counter (per-account badge, 所有收件箱, 未读) and the unread virtual
+/// view go through this one predicate so they cannot drift apart.
+fn counts_as_unread(thread: &Thread) -> bool {
+    thread.messages.iter().any(|m| {
+        let role = if m.folder_role.is_empty() {
+            // Rows written before `folder_role` existed are inbox mail.
+            "inbox"
+        } else {
+            m.folder_role.as_str()
+        };
+        role_counts_as_mail(role)
+    })
+}
+
 /// Folder / unread / starred filtering shared by `list_threads`.
 ///
 /// The virtual views (未读 / 重要) send `unread` / `starred` and must never be
@@ -1654,7 +1689,7 @@ fn apply_list_filters(
         list.retain(|t| in_folder(t, folder));
     }
     if let Some(true) = unread {
-        list.retain(|t| t.unread);
+        list.retain(|t| t.unread && counts_as_unread(t));
     }
     if let Some(true) = starred {
         list.retain(|t| t.starred);
@@ -1768,9 +1803,12 @@ pub async fn list_threads(
         .map(|t| t.summary())
         .collect();
 
+    // Same predicate as the 未读 view above. The per-account census asks with
+    // an empty folder on purpose, so `snapshot` is the whole account and the
+    // badge counts every visible unread thread the 未读 list would show.
     let unread_total = snapshot
         .iter()
-        .filter(|t| t.unread && in_folder(t, "inbox"))
+        .filter(|t| t.unread && counts_as_unread(t))
         .count();
 
     Ok(json!({
@@ -1819,7 +1857,13 @@ fn find_message(state: &AppState, id: &str) -> ApiResult<Message> {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlagsPatch {
+    /// Single-message form, still used by callers that only hold one id.
+    #[serde(default)]
     pub id: String,
+    /// Batch form: every unread child of a thread, or a whole row selection.
+    /// `id` and `ids` are merged (and de-duplicated) by the handler.
+    #[serde(default)]
+    pub ids: Vec<String>,
     #[serde(default)]
     pub seen: Option<bool>,
     #[serde(default)]
@@ -1831,58 +1875,167 @@ pub async fn set_flags(
     state: tauri::State<'_, Arc<AppState>>,
     body: FlagsPatch,
 ) -> ApiResult<Value> {
-    let mut message = find_message(&state, &body.id)?;
-    let account = accounts::get(&state, &message.account_id)?;
-
-    let mut add: Vec<&str> = Vec::new();
-    let mut remove: Vec<&str> = Vec::new();
-    if let Some(seen) = body.seen {
-        message.flags.seen = seen;
-        if seen {
-            add.push("Seen");
-        } else {
-            remove.push("Seen");
+    let mut ids: Vec<String> = Vec::new();
+    for id in body.ids.iter().chain(std::iter::once(&body.id)) {
+        let id = id.trim();
+        if !id.is_empty() && !ids.iter().any(|existing| existing.as_str() == id) {
+            ids.push(id.to_string());
         }
     }
-    if let Some(flagged) = body.flagged {
-        message.flags.flagged = flagged;
-        if flagged {
-            add.push("Flagged");
-        } else {
-            remove.push("Flagged");
-        }
+    if ids.is_empty() {
+        return Err(ApiError::bad("缺少邮件 id"));
+    }
+    if body.seen.is_none() && body.flagged.is_none() {
+        return Err(ApiError::bad("没有要修改的标记"));
     }
 
-    if (!add.is_empty() || !remove.is_empty()) && account.usable_transport() == "imap" {
-        let cred = accounts::credential(&state, &account).await?;
-        let acc = account.clone();
-        let mailbox = message.mailbox.clone();
-        let uid = message.uid;
-        let add_owned: Vec<String> = add.iter().map(|s| s.to_string()).collect();
-        let remove_owned: Vec<String> = remove.iter().map(|s| s.to_string()).collect();
-        let result = tokio::task::spawn_blocking(move || {
-            imap::store_flags(
-                &acc,
-                &cred,
-                &mailbox,
-                uid,
-                &add_owned.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                &remove_owned.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-            )
-        })
-        .await
-        .map_err(|e| ApiError::upstream(e.to_string()))?;
-        if let Err(err) = result {
-            eprintln!("[flags] 服务器同步失败（本地已更新）: {err}");
-        }
+    // Resolve every target before touching anything: a stale id must not leave
+    // half a thread marked read.
+    let mut targets: Vec<Message> = Vec::with_capacity(ids.len());
+    for id in &ids {
+        targets.push(find_message(&state, id)?);
     }
 
-    state
-        .store
-        .messages
-        .put(message.clone())
-        .map_err(ApiError::from)?;
-    Ok(message.to_value())
+    // Group per account: the remote write, the local persist and the event all
+    // happen under the same per-account lock the sync pipeline uses. Without it
+    // a poll that fetched the pre-read snapshot could persist it right after
+    // this handler writes `seen: true`, which is the badge bouncing back.
+    let mut by_account: std::collections::BTreeMap<String, Vec<Message>> =
+        std::collections::BTreeMap::new();
+    for message in targets {
+        by_account
+            .entry(message.account_id.clone())
+            .or_default()
+            .push(message);
+    }
+
+    let mut updated: Vec<Message> = Vec::new();
+    for (account_id, mut messages) in by_account {
+        let account = accounts::get(&state, &account_id)?;
+        let lock = state.sync_lock(&account_id);
+        let _guard = lock.lock().await;
+
+        for message in messages.iter_mut() {
+            if let Some(seen) = body.seen {
+                message.flags.seen = seen;
+            }
+            if let Some(flagged) = body.flagged {
+                message.flags.flagged = flagged;
+            }
+        }
+
+        let mut add: Vec<&str> = Vec::new();
+        let mut remove: Vec<&str> = Vec::new();
+        if let Some(seen) = body.seen {
+            add_or_remove(seen, "Seen", &mut add, &mut remove);
+        }
+        if let Some(flagged) = body.flagged {
+            add_or_remove(flagged, "Flagged", &mut add, &mut remove);
+        }
+
+        // Remote is best-effort by design: the UI has to respond immediately.
+        // When it does not land, the local value is protected from a stale
+        // server snapshot until the server confirms it (see
+        // `Message::flags_updated_at`).
+        let mut remote_ok = true;
+        if account.usable_transport() == "imap" && (!add.is_empty() || !remove.is_empty()) {
+            match accounts::credential(&state, &account).await {
+                Ok(cred) => {
+                    // One SELECT + UID STORE per mailbox, not per message.
+                    let mut by_mailbox: std::collections::BTreeMap<String, Vec<u32>> =
+                        std::collections::BTreeMap::new();
+                    for message in &messages {
+                        by_mailbox
+                            .entry(message.mailbox.clone())
+                            .or_default()
+                            .push(message.uid);
+                    }
+                    for (mailbox, uids) in by_mailbox {
+                        let acc = account.clone();
+                        let credential = cred.clone();
+                        let add_owned: Vec<String> =
+                            add.iter().map(|s| s.to_string()).collect();
+                        let remove_owned: Vec<String> =
+                            remove.iter().map(|s| s.to_string()).collect();
+                        let result = tokio::task::spawn_blocking(move || {
+                            imap::store_flags_many(
+                                &acc,
+                                &credential,
+                                &mailbox,
+                                &uids,
+                                &add_owned.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                                &remove_owned.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                            )
+                        })
+                        .await;
+                        match result {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                remote_ok = false;
+                                eprintln!("[flags] 服务器同步失败（本地已更新）: {err}");
+                            }
+                            Err(err) => {
+                                remote_ok = false;
+                                eprintln!("[flags] 服务器同步任务失败（本地已更新）: {err}");
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    remote_ok = false;
+                    eprintln!("[flags] 无法获取凭据（本地已更新）: {}", err.message);
+                }
+            }
+        } else if !add.is_empty() || !remove.is_empty() {
+            // POP3 has no flags and EWS/MAPI flag writes are not implemented:
+            // the local value is the only truth, so keep the guard instead of
+            // letting the next sync resurrect `unread`.
+            remote_ok = false;
+        }
+
+        // Only a `seen` change may clear or refresh the guard: starring a
+        // message whose pending read has not reached the server must not
+        // re-open the door for the next poll to mark it unread again.
+        if body.seen.is_some() {
+            let guard_at = if remote_ok { None } else { Some(crate::util::now_ms()) };
+            for message in messages.iter_mut() {
+                message.flags_updated_at = guard_at;
+            }
+        }
+        state
+            .store
+            .messages
+            .put_many(messages.clone())
+            .map_err(ApiError::from)?;
+
+        let message_ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
+        updated.extend(messages);
+
+        // Tell the webview: the sidebar census, the list and any open reader
+        // react to this instead of each click having to guess what changed.
+        let _ = state.events.send(json!({
+            "type": "flags",
+            "accountId": account_id,
+            "messageIds": message_ids,
+            "seen": body.seen,
+            "flagged": body.flagged,
+            "at": now_iso(),
+        }));
+    }
+
+    if updated.len() == 1 {
+        Ok(updated[0].to_value())
+    } else {
+        Ok(json!({ "ok": true, "updated": updated.len() }))
+    }
+}
+
+fn add_or_remove(on: bool, flag: &'static str, add: &mut Vec<&'static str>, remove: &mut Vec<&'static str>) {
+    if on {
+        add.push(flag);
+    } else {
+        remove.push(flag);
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1899,11 +2052,22 @@ pub async fn move_message(
 ) -> ApiResult<Value> {
     let message = find_message(&state, &body.id)?;
     let account = accounts::get(&state, &message.account_id)?;
+    // Serialise with sync: a fetch that started before the move must not
+    // persist the old row back into the store after it has been deleted.
+    let lock = state.sync_lock(&message.account_id);
+    let _guard = lock.lock().await;
 
     if account.usable_transport() != "imap" {
         let mut updated = message.clone();
         updated.folder_role = body.folder.clone();
         state.store.messages.put(updated).map_err(ApiError::from)?;
+        let _ = state.events.send(json!({
+            "type": "move",
+            "accountId": message.account_id,
+            "messageId": message.id,
+            "folder": body.folder,
+            "at": now_iso(),
+        }));
         return Ok(json!({ "ok": true, "local": true }));
     }
 
@@ -1934,6 +2098,13 @@ pub async fn move_message(
         .messages
         .delete(&message.id)
         .map_err(ApiError::from)?;
+    let _ = state.events.send(json!({
+        "type": "move",
+        "accountId": message.account_id,
+        "messageId": message.id,
+        "folder": body.folder.clone(),
+        "at": now_iso(),
+    }));
     Ok(json!({ "ok": true, "movedTo": body.folder }))
 }
 
@@ -2118,6 +2289,7 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
         labels: vec![],
         snooze_until: None,
         folder_role: "sent".into(),
+        flags_updated_at: None,
     };
     let _ = state.store.messages.put(sent);
 
@@ -3724,6 +3896,7 @@ mod list_filter_tests {
             labels: vec![],
             snooze_until: None,
             folder_role: role.into(),
+            flags_updated_at: None,
         }
     }
 
@@ -3763,6 +3936,35 @@ mod list_filter_tests {
         assert_eq!(out.len(), 1);
         let out = apply_list_filters(vec![inbox], Some("all"), None, None);
         assert_eq!(out.len(), 1);
+    }
+
+    /// The 未读 view and every sidebar counter share `counts_as_unread`: junk,
+    /// deleted, draft and sent copies must not show up as unread mail, while
+    /// inbox / archive / custom labels still do.
+    #[test]
+    fn unread_view_ignores_junk_trash_and_drafts() {
+        let mut list = Vec::new();
+        for role in ["inbox", "archive", "custom", "spam", "junk", "trash", "drafts", "sent"] {
+            list.push(thread(vec![msg("M", role, false, false)]));
+        }
+        let view = apply_list_filters(list.clone(), Some(""), Some(true), None);
+        let roles: Vec<String> = view.iter().map(|t| t.folder_role.clone()).collect();
+        assert_eq!(
+            view.len(),
+            3,
+            "junk/trash/drafts/sent must not be counted as unread: {roles:?}"
+        );
+        for role in ["inbox", "archive", "custom"] {
+            assert!(roles.iter().any(|r| r == role), "missing {role}: {roles:?}");
+        }
+
+        // The badge total is computed with the same predicate over the same
+        // unfiltered snapshot.
+        let total = list
+            .iter()
+            .filter(|t| t.unread && counts_as_unread(t))
+            .count();
+        assert_eq!(total, view.len());
     }
 
     /// Two accounts with very different mailbox sizes must stay independent and

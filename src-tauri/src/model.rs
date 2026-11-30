@@ -92,6 +92,12 @@ pub struct Message {
     pub snooze_until: Option<String>,
     #[serde(default)]
     pub folder_role: String,
+    /// Unix milliseconds of the last *local* flag change whose remote write did
+    /// not land. While this is set, a sync must not let a stale server snapshot
+    /// flip `seen`/`flagged` back — that is the "read it, and the unread badge
+    /// returns on the next poll" bug. Cleared as soon as the server agrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flags_updated_at: Option<i64>,
 }
 
 impl Message {
@@ -384,6 +390,16 @@ impl Thread {
             "lastMessageId": last.map(|m| m.id.clone()).unwrap_or_default(),
             "unread": self.unread,
             "unreadCount": unread_count,
+            // Exact ids of the unread children: opening the thread (or 全选 →
+            // 标为已读) submits all of them in one call. Sending only the last
+            // message left the earlier ones unread, so the thread stayed
+            // unread and the sidebar badge never cleared.
+            "unreadMessageIds": self
+                .messages
+                .iter()
+                .filter(|m| !m.flags.seen)
+                .map(|m| m.id.clone())
+                .collect::<Vec<_>>(),
             "starred": self.starred,
             "hasAttachments": self.has_attachments,
             "labels": self.labels,

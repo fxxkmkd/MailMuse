@@ -419,6 +419,7 @@ const threadSummary = (t) => {
     lastMessageId: last.id,
     unread: unreadCount > 0,
     unreadCount,
+    unreadMessageIds: t.messages.filter((m) => !m.flags.seen).map((m) => m.id),
     starred: t.messages.some((m) => m.flags.flagged),
     hasAttachments: t.messages.some((m) => m.attachments.length),
     labels: t.labels,
@@ -695,7 +696,14 @@ export const DEMO = {
         return {
           threads: summaries,
           total: summaries.length,
-          unread: demoThreads.filter((t) => t.folderRole === 'inbox' && (!query?.accountId || t.accountId === query.accountId) && t.messages.some((m) => !m.flags.seen)).length,
+          // Same rule as the Rust `counts_as_unread`: junk/trash/drafts/sent
+          // never contribute, everything else (inbox, archive, labels) does.
+          unread: demoThreads.filter(
+            (t) =>
+              !/^(spam|junk|trash|drafts?|sent|outbox)$/i.test(t.folderRole || '') &&
+              (!query?.accountId || t.accountId === query.accountId) &&
+              t.messages.some((m) => !m.flags.seen),
+          ).length,
           mode,
           answer: '',
           elapsedMs: 34,
@@ -709,16 +717,18 @@ export const DEMO = {
       'mail/backfill': () => ({ fetched: 0, hasMore: false }),
 
       'mail/flags': ({ body }) => {
+        const ids = new Set(body.ids?.length ? body.ids : [body.id]);
+        let last = null;
         for (const t of demoThreads) {
           for (const m of t.messages) {
-            if (m.id === body.id) {
-              if (body.seen !== undefined) m.flags.seen = body.seen;
-              if (body.flagged !== undefined) m.flags.flagged = body.flagged;
-              return { ...m };
-            }
+            if (!ids.has(m.id)) continue;
+            if (body.seen !== undefined) m.flags.seen = body.seen;
+            if (body.flagged !== undefined) m.flags.flagged = body.flagged;
+            last = { ...m };
           }
         }
-        throw new Error('找不到该邮件');
+        if (!last) throw new Error('找不到该邮件');
+        return last;
       },
 
       'mail/move': ({ body }) => {

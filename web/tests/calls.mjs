@@ -79,7 +79,10 @@ export const calls = [
   ['/mail/thread', { query: { accountId: ACCOUNT, id: 't_1' } }],
   // Scrolled past the synced window: pull one older page for this folder.
   ['/mail/backfill', { method: 'POST', query: { accountId: ACCOUNT, folder: 'inbox' } }],
+  // Single message (compat) and the batch form used when a whole thread is
+  // opened: every unread child travels in one call.
   ['/mail/flags', { method: 'POST', body: { id: 'm_1', seen: true, flagged: false } }],
+  ['/mail/flags', { method: 'POST', body: { ids: ['m_1', 'm_2'], seen: true } }],
   ['/mail/move', { method: 'POST', body: { id: 'm_1', folder: 'archive' } }],
   [
     '/mail/send',

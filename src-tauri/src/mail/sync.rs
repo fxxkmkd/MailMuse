@@ -1,8 +1,10 @@
 //! Unified sync: pick the transport, fetch, merge, persist.
 //!
 //! Local-only state (labels, snooze) survives re-syncs; server flags win for
-//! `seen` but a local star is never dropped, because plenty of IMAP servers do
-//! not round-trip `\Flagged` reliably.
+//! `seen` **unless** a local read/unread has not been confirmed by the server
+//! yet (`Message::flags_updated_at`), because merging the stale snapshot is
+//! what resurrected the unread badge. A local star is never dropped either,
+//! since plenty of IMAP servers do not round-trip `\Flagged` reliably.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -399,6 +401,11 @@ pub async fn backfill(state: Arc<AppState>, account_id: &str, folder: &str) -> A
     if account.usable_transport() != "imap" {
         return Ok(0);
     }
+    // Backfill writes whole `Message` rows (flags included). Serialise it with
+    // the sync pipeline and with `set_flags`, otherwise paging older mail could
+    // persist a pre-read snapshot right after the user marked it read.
+    let lock = state.sync_lock(account_id);
+    let _guard = lock.lock().await;
     let role = providers::role_for_folder(folder);
     let wanted_name = providers::decode_modified_utf7(folder);
     // A custom folder has no role of its own (`role_for_folder` says "custom"
@@ -623,6 +630,49 @@ fn stable_uid(id: &str) -> u32 {
     hash
 }
 
+/// How long a local flag write may keep winning over a stale server snapshot
+/// when the remote STORE never confirmed it. Long enough to survive a flaky
+/// network and the next poll, short enough that a genuine change made on
+/// another device (read there → mark unread here) is not blocked forever.
+const LOCAL_FLAG_GRACE_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Merge one remote flag snapshot into the row we already have.
+///
+/// Returns the flags to persist and the `flags_updated_at` guard for the new
+/// row. The rules:
+///
+/// * a local star (`flagged`) is never dropped — many IMAP servers do not
+///   round-trip `\Flagged`;
+/// * a local `seen` whose remote write has not landed outranks the snapshot,
+///   otherwise the next poll re-marks read mail unread (the bouncing badge);
+/// * once the server agrees, the guard is dropped so genuine changes made on
+///   another device still flow in;
+/// * transports that cannot write flags (POP3, EWS, MAPI today) keep the local
+///   value indefinitely: their snapshots are not authoritative for `seen`.
+fn merge_flags(
+    remote: Flags,
+    existing: Option<&Message>,
+    now: i64,
+    remote_can_write_flags: bool,
+) -> (Flags, Option<i64>) {
+    let mut merged = remote;
+    let Some(old) = existing else {
+        return (merged, None);
+    };
+
+    merged.flagged = merged.flagged || old.flags.flagged;
+    merged.answered = merged.answered || old.flags.answered;
+
+    if let Some(at) = old.flags_updated_at {
+        let fresh = !remote_can_write_flags || now.saturating_sub(at) < LOCAL_FLAG_GRACE_MS;
+        if fresh && remote.seen != old.flags.seen {
+            merged.seen = old.flags.seen;
+            return (merged, Some(at));
+        }
+    }
+    (merged, None)
+}
+
 fn persist(
     state: &AppState,
     account_id: &str,
@@ -633,6 +683,16 @@ fn persist(
     let store: &Store = &state.store;
     let mut new_count = 0usize;
     let mut batch: Vec<Message> = Vec::with_capacity(remote.len());
+    // Only IMAP (and, through it, the IDLE path) can write flags back. POP3 has
+    // no flags at all and EWS/MAPI flag writes are not implemented, so for
+    // those transports the server's `seen: false` is not authoritative and a
+    // local read must stay read.
+    let remote_can_write_flags = store
+        .accounts
+        .get(account_id)
+        .map(|a| a.usable_transport() == "imap")
+        .unwrap_or(false);
+    let now = crate::util::now_ms();
 
     for (uid, flags, parsed) in remote {
         let id = format!("{account_id}::{mailbox}::{uid}");
@@ -646,13 +706,10 @@ fn persist(
             let _ = crate::blob::save(&state.data_dir, &id, raw);
         }
 
-        let mut merged_flags = flags;
+        let (merged_flags, flags_updated_at) =
+            merge_flags(flags, existing.as_ref(), now, remote_can_write_flags);
         let (labels, snooze) = match &existing {
-            Some(old) => {
-                merged_flags.flagged = merged_flags.flagged || old.flags.flagged;
-                merged_flags.answered = merged_flags.answered || old.flags.answered;
-                (old.labels.clone(), old.snooze_until.clone())
-            }
+            Some(old) => (old.labels.clone(), old.snooze_until.clone()),
             None => (Vec::new(), None),
         };
 
@@ -680,6 +737,7 @@ fn persist(
             labels,
             snooze_until: snooze,
             folder_role: role.to_string(),
+            flags_updated_at,
         });
     }
 
@@ -736,4 +794,86 @@ pub async fn folders(state: &AppState, account_id: &str) -> ApiResult<Vec<serde_
         .into_iter()
         .map(|f| json!({ "name": f.name, "role": f.role }))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Address, Message};
+
+    fn row(seen: bool, guard: Option<i64>) -> Message {
+        Message {
+            id: "m1".into(),
+            account_id: "a".into(),
+            mailbox: "INBOX".into(),
+            uid: 1,
+            message_id: String::new(),
+            in_reply_to: None,
+            references: vec![],
+            from: Address::default(),
+            to: vec![],
+            cc: vec![],
+            bcc: vec![],
+            reply_to: None,
+            subject: "s".into(),
+            date: "2026-11-30T00:00:00Z".into(),
+            snippet: String::new(),
+            text: String::new(),
+            html: None,
+            flags: Flags { seen, ..Default::default() },
+            size: 0,
+            attachments: vec![],
+            labels: vec![],
+            snooze_until: None,
+            folder_role: "inbox".into(),
+            flags_updated_at: guard,
+        }
+    }
+
+    /// The reported bug: read a message, the next incremental fetch still says
+    /// `\Seen` is absent, and the unread badge comes back. The local value is
+    /// protected until the server confirms it.
+    #[test]
+    fn a_local_read_survives_a_stale_remote_snapshot() {
+        let now = 1_000_000;
+        let (flags, guard) =
+            merge_flags(Flags::default(), Some(&row(true, Some(now - 5_000))), now, true);
+        assert!(flags.seen, "local read must outrank an unconfirmed snapshot");
+        assert_eq!(guard, Some(now - 5_000), "the guard must stay until it lands");
+    }
+
+    #[test]
+    fn the_guard_clears_when_the_server_agrees_or_the_grace_ends() {
+        let now = 1_000_000;
+        let confirmed = Flags { seen: true, ..Default::default() };
+        let (flags, guard) = merge_flags(confirmed, Some(&row(true, Some(now - 5_000))), now, true);
+        assert!(flags.seen);
+        assert_eq!(guard, None, "remote caught up: stop overriding it");
+
+        // Past the grace window and still unconfirmed → remote wins again, so a
+        // change made on another device is not blocked forever.
+        let (flags, guard) = merge_flags(
+            Flags::default(),
+            Some(&row(true, Some(now - LOCAL_FLAG_GRACE_MS - 1))),
+            now,
+            true,
+        );
+        assert!(!flags.seen);
+        assert_eq!(guard, None);
+    }
+
+    #[test]
+    fn transports_that_cannot_write_flags_keep_the_local_value() {
+        let (flags, guard) = merge_flags(Flags::default(), Some(&row(true, Some(1))), 1_000_000, false);
+        assert!(flags.seen, "POP3/EWS/MAPI snapshots are not authoritative for seen");
+        assert_eq!(guard, Some(1));
+    }
+
+    #[test]
+    fn a_local_star_is_never_dropped() {
+        let mut old = row(true, None);
+        old.flags.flagged = true;
+        let (flags, _) = merge_flags(Flags { seen: true, ..Default::default() }, Some(&old), 1_000_000, true);
+        assert!(flags.flagged);
+    }
 }

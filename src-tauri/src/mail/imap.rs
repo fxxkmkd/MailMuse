@@ -668,6 +668,7 @@ pub fn resolve_folder_on(session: &mut Session, role: &str) -> Result<(String, S
         .ok_or_else(|| format!("服务器上没有找到 {role} 文件夹"))
 }
 
+#[allow(dead_code)]
 pub fn store_flags(
     acc: &Account,
     cred: &Credential,
@@ -676,12 +677,32 @@ pub fn store_flags(
     add: &[&str],
     remove: &[&str],
 ) -> Result<(), String> {
+    store_flags_many(acc, cred, mailbox, &[uid], add, remove)
+}
+
+/// Set/clear flags on several UIDs of one mailbox in a single SELECT + UID
+/// STORE. Opening one connection per message (the old `store_flags` loop) made
+/// "mark this whole thread read" cost one IMAP login per child message.
+pub fn store_flags_many(
+    acc: &Account,
+    cred: &Credential,
+    mailbox: &str,
+    uids: &[u32],
+    add: &[&str],
+    remove: &[&str],
+) -> Result<(), String> {
+    if uids.is_empty() {
+        return Ok(());
+    }
     let mut session = open(acc, cred)?;
     send_id(&mut session);
     session
         .select(mailbox)
         .map_err(|e| format!("打开文件夹失败: {e}"))?;
 
+    // UID STORE accepts a comma-separated sequence set: one round-trip for the
+    // whole batch instead of one per message.
+    let set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
     if !add.is_empty() {
         let items = add
             .iter()
@@ -689,7 +710,7 @@ pub fn store_flags(
             .collect::<Vec<_>>()
             .join(" ");
         session
-            .uid_store(uid.to_string(), format!("+FLAGS ({items})"))
+            .uid_store(set.as_str(), format!("+FLAGS ({items})"))
             .map_err(|e| format!("设置标记失败: {e}"))?;
     }
     if !remove.is_empty() {
@@ -699,7 +720,7 @@ pub fn store_flags(
             .collect::<Vec<_>>()
             .join(" ");
         session
-            .uid_store(uid.to_string(), format!("-FLAGS ({items})"))
+            .uid_store(set.as_str(), format!("-FLAGS ({items})"))
             .map_err(|e| format!("移除标记失败: {e}"))?;
     }
     let _ = session.logout();
