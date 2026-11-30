@@ -213,28 +213,189 @@ pub fn provider_by_id(id: &str) -> Provider {
         .unwrap_or_else(|| all().pop().expect("at least one provider"))
 }
 
+/// Decode an IMAP folder name from RFC 3501 "modified UTF-7" into plain
+/// UTF-8. Servers report non-ASCII mailbox names (Gmail's `&V4NXPpCuTvY-` for
+/// 垃圾邮件, 163's `&XfJT0ZAB-` for 待办…) in this wire format, and showing the
+/// raw sequence in the sidebar is unreadable.
+///
+/// The encoding is UTF-16-BE code units in a shifted-base64 alphabet where
+/// `/` is replaced by `,`, and `&-` is a literal ampersand. Anything that does
+/// not decode cleanly is passed through untouched — a wrong guess must never
+/// hide a folder the server really has.
+pub fn decode_modified_utf7(name: &str) -> String {
+    if !name.contains('&') {
+        return name.to_string();
+    }
+    let bytes = name.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            // `&-` is the escaped ampersand itself.
+            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                out.push(b'&');
+                i += 2;
+            }
+            b'&' => {
+                // Collect the base64 run up to its `-` terminator.
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'-' {
+                    end += 1;
+                }
+                if end == start || end == bytes.len() {
+                    // Unterminated or empty sequence: not a valid encoding.
+                    return name.to_string();
+                }
+                let encoded = &bytes[start..end];
+                match decode_base64_modified(encoded) {
+                    Some(units) => match String::from_utf16(&units) {
+                        // Surrogate pairs (rare emoji folder names) decode too.
+                        Ok(decoded) => out.extend_from_slice(decoded.as_bytes()),
+                        // A lone surrogate is an invalid sequence: keep the
+                        // original wire name rather than guessing.
+                        Err(_) => return name.to_string(),
+                    },
+                    None => return name.to_string(),
+                }
+                i = end + 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| name.to_string())
+}
+
+/// Base64 (modified alphabet: `,` stands in for `/`) → UTF-16-BE code units.
+/// Rejects truncated bit streams instead of guessing.
+fn decode_base64_modified(encoded: &[u8]) -> Option<Vec<u16>> {
+    fn value(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a') as u32 + 26),
+            b'0'..=b'9' => Some((b - b'0') as u32 + 52),
+            b'+' => Some(62),
+            b',' => Some(63),
+            _ => None,
+        }
+    }
+    // The encoded length of a UTF-16 sequence is always a multiple of the
+    // 16-bit quantum: 2 bytes → 3 chars, 4 bytes → 6 chars, 6 bytes → 8 chars.
+    let mut bits: u32 = 0;
+    let mut nbits: u32 = 0;
+    let mut out: Vec<u16> = Vec::with_capacity(encoded.len() / 4 * 3);
+    let mut pending: Vec<u8> = Vec::new();
+    for &b in encoded {
+        bits = (bits << 6) | value(b)?;
+        nbits += 6;
+        while nbits >= 8 {
+            nbits -= 8;
+            pending.push((bits >> nbits) as u8);
+        }
+    }
+    // Leftover bits (< 8) are zero padding; a partial byte is a bad sequence.
+    if (bits & ((1 << nbits) - 1)) != 0 {
+        return None;
+    }
+    if !pending.len().is_multiple_of(2) {
+        return None;
+    }
+    for pair in pending.chunks(2) {
+        out.push(((pair[0] as u16) << 8) | pair[1] as u16);
+    }
+    // `String::from_utf16` at the call site rejects lone surrogates.
+    Some(out)
+}
+
 /// Canonical folder roles ↔ the names servers actually use.
+///
+/// Chinese entries cover the localized mailbox names Chinese providers and a
+/// localized Gmail web UI expose (they are matched against the *decoded* name,
+/// see [`decode_modified_utf7`]).
 pub fn folder_aliases(role: &str) -> Vec<&'static str> {
     match role {
         "inbox" => vec!["INBOX", "Inbox"],
-        "sent" => vec!["Sent", "Sent Items", "Sent Mail", "[Gmail]/Sent Mail", "已发送", "已发送邮件"],
+        "sent" => vec!["Sent", "Sent Items", "Sent Messages", "Sent Mail", "[Gmail]/Sent Mail", "已发送", "已发送邮件"],
         "drafts" => vec!["Drafts", "[Gmail]/Drafts", "草稿箱", "草稿"],
-        "trash" => vec!["Trash", "Deleted Items", "[Gmail]/Trash", "已删除", "已删除邮件"],
-        "spam" => vec!["Junk", "Spam", "Junk Email", "[Gmail]/Spam", "垃圾邮件"],
-        "archive" => vec!["Archive", "Archives", "[Gmail]/All Mail", "存档", "归档"],
+        "trash" => vec!["Trash", "Deleted Items", "Deleted Messages", "[Gmail]/Trash", "已删除", "已删除邮件"],
+        "spam" => vec!["Junk", "Spam", "Junk Email", "Junk E-mail", "[Gmail]/Spam", "垃圾邮件"],
+        "archive" => vec!["Archive", "Archives", "All Mail", "[Gmail]/All Mail", "存档", "归档", "所有邮件"],
+        // Gmail exposes these two as real IMAP folders in localized builds;
+        // they duplicate the top-level virtual views, so they map to a role
+        // and are kept out of the custom-folder tree.
+        "starred" => vec!["Starred", "[Gmail]/Starred", "已加星标"],
+        "important" => vec!["Important", "[Gmail]/Important", "重要"],
         _ => vec![],
     }
 }
 
-/// Map a server folder name back to a role the UI understands.
+/// Map a server folder name back to a role the UI understands. Modified UTF-7
+/// names are decoded first so localized aliases (`&g0l6Pw-` → 草稿) match.
 pub fn role_for_folder(name: &str) -> String {
-    let lower = name.to_ascii_lowercase();
-    for role in ["inbox", "sent", "drafts", "trash", "spam", "archive"] {
+    let decoded = decode_modified_utf7(name);
+    let lower = decoded.to_lowercase();
+    for role in ["inbox", "sent", "drafts", "trash", "spam", "archive", "starred", "important"] {
         for alias in folder_aliases(role) {
-            if lower == alias.to_ascii_lowercase() || lower.ends_with(&format!("/{}", alias.to_ascii_lowercase())) {
+            let alias_lower = alias.to_lowercase();
+            if lower == alias_lower || lower.ends_with(&format!("/{alias_lower}")) {
                 return role.to_string();
             }
         }
     }
     "custom".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_modified_utf7_folder_names() {
+        // 草稿 (drafts), verified against Gmail/163 wire format.
+        assert_eq!(decode_modified_utf7("&g0l6Pw-"), "草稿");
+        assert_eq!(decode_modified_utf7("&V4NXPpCuTvY-"), "垃圾邮件");
+        // Plain names pass through untouched.
+        assert_eq!(decode_modified_utf7("INBOX"), "INBOX");
+        assert_eq!(decode_modified_utf7("[Gmail]/Sent Mail"), "[Gmail]/Sent Mail");
+        // `&-` is an escaped literal ampersand.
+        assert_eq!(decode_modified_utf7("Ben &- Jerry"), "Ben & Jerry");
+        // Mixed ASCII + shifted run (QQ 邮箱 style).
+        assert_eq!(decode_modified_utf7("[Gmail]/&g0l6Pw-"), "[Gmail]/草稿");
+    }
+
+    #[test]
+    fn broken_sequences_pass_through() {
+        // Unterminated / invalid sequences must never swallow a folder.
+        assert_eq!(decode_modified_utf7("&unterminated"), "&unterminated");
+        assert_eq!(decode_modified_utf7("&@#$%-"), "&@#$%-");
+        assert_eq!(decode_modified_utf7("&"), "&");
+    }
+
+    #[test]
+    fn role_detection_works_on_encoded_names() {
+        // Verified vectors (UTF-16-BE → modified base64).
+        assert_eq!(decode_modified_utf7("&XfJSIJZkkK5O9g-"), "已删除邮件");
+        assert_eq!(decode_modified_utf7("&YkBnCZCuTvY-"), "所有邮件");
+        assert_eq!(decode_modified_utf7("&XfJSoGYfaAc-"), "已加星标");
+        assert_eq!(decode_modified_utf7("&XfJT0ZABkK5O9g-"), "已发送邮件");
+        assert_eq!(role_for_folder("[Gmail]/&g0l6Pw-"), "drafts");
+        assert_eq!(role_for_folder("&V4NXPpCuTvY-"), "spam");
+        assert_eq!(role_for_folder("[Gmail]/Sent Mail"), "sent");
+        assert_eq!(role_for_folder("已发送邮件"), "sent");
+        assert_eq!(role_for_folder("我的自定义文件夹"), "custom");
+    }
+
+    #[test]
+    fn localized_gmail_system_folders_map_to_roles() {
+        assert_eq!(role_for_folder("[Gmail]/Starred"), "starred");
+        assert_eq!(role_for_folder("[Gmail]/Important"), "important");
+        assert_eq!(role_for_folder("[Gmail]/All Mail"), "archive");
+        // Localized labels decoded then matched.
+        assert_eq!(role_for_folder("[Gmail]/&XfJSoGYfaAc-"), "starred"); // 已加星标
+        assert_eq!(role_for_folder("&YkBnCZCuTvY-"), "archive"); // 所有邮件
+        assert_eq!(role_for_folder("&XfJSIJZkkK5O9g-"), "trash"); // 已删除邮件
+    }
 }

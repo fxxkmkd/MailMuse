@@ -395,7 +395,9 @@ fn parse_fetches<'a, I: Iterator<Item = &'a imap::types::Fetch<'a>>>(
         .collect()
 }
 
-/// All folder names, so the sidebar can mirror the real account.
+/// All folder names, so the sidebar can mirror the real account. Names are
+/// decoded from the wire's modified UTF-7 (`&g0l6Pw-` → 草稿) — the sidebar
+/// should never print raw base64.
 pub fn list_folders(acc: &Account, cred: &Credential) -> Result<Vec<String>, String> {
     let mut session = open(acc, cred)?;
     send_id(&mut session);
@@ -403,7 +405,7 @@ pub fn list_folders(acc: &Account, cred: &Credential) -> Result<Vec<String>, Str
         .list(None, Some("*"))
         .map_err(|e| format!("读取文件夹列表失败: {e}"))?
         .iter()
-        .map(|n| n.name().to_string())
+        .map(|n| providers::decode_modified_utf7(n.name()))
         .filter(|n| !n.is_empty())
         .collect::<Vec<_>>();
     let _ = session.logout();
@@ -424,13 +426,15 @@ pub fn resolve_folder(acc: &Account, cred: &Credential, role: &str) -> Result<St
 }
 
 /// Same as [`resolve_folder`] but reuses an already authenticated session so
-/// callers that are about to write do not pay for a second login.
+/// callers that are about to write do not pay for a second login. Alias
+/// matching runs against the decoded names, so localized aliases (已发送 …)
+/// find folders the server reports as `&XfJSIJZkTva-`-style sequences.
 pub fn resolve_folder_on(session: &mut Session, role: &str) -> Result<String, String> {
     let folders = session
         .list(None, Some("*"))
         .map_err(|e| format!("读取文件夹列表失败: {e}"))?
         .iter()
-        .map(|n| n.name().to_string())
+        .map(|n| providers::decode_modified_utf7(n.name()))
         .filter(|n| !n.is_empty())
         .collect::<Vec<_>>();
     for alias in providers::folder_aliases(role) {

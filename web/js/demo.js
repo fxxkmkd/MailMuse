@@ -416,6 +416,7 @@ const threadSummary = (t) => {
     lastDate: last.date,
     firstDate: t.messages[0].date,
     messageCount: t.messages.length,
+    lastMessageId: last.id,
     unread: unreadCount > 0,
     unreadCount,
     starred: t.messages.some((m) => m.flags.flagged),
@@ -665,9 +666,12 @@ export const DEMO = {
       'mail/threads': ({ query }) => {
         let list = demoThreads.slice();
         if (query?.accountId) list = list.filter((t) => t.accountId === query.accountId);
-        const folder = query?.folder || 'inbox';
+        // `folder` may be empty for the virtual views (未读 / 重要): `??` keeps
+        // that empty string meaningful instead of falling back to inbox.
+        const folder = query?.folder ?? 'inbox';
         if (folder === 'starred') list = list.filter((t) => t.messages.some((m) => m.flags.flagged));
         else if (folder && folder !== 'all') list = list.filter((t) => t.folderRole === folder);
+        if (query?.starred === 'true') list = list.filter((t) => t.messages.some((m) => m.flags.flagged));
         if (query?.unread === 'true') list = list.filter((t) => t.messages.some((m) => !m.flags.seen));
         const q = (query?.q || '').trim().toLowerCase();
         let mode = 'folder';

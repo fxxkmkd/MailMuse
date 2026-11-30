@@ -571,6 +571,13 @@ a { color: var(--accent); }
 }
 .count { font-style: normal; font-size: 12px; font-weight: 600; color: var(--text-2); }
 .folder.active .count { color: var(--accent); }
+/* An actual count renders as a filled accent pill so 未读 stands out. */
+.folders .count:not(:empty) {
+  background: var(--accent); color: var(--on-accent);
+  border-radius: 9px; padding: 1px 6px; min-width: 18px;
+  display: grid; place-items: center; text-align: center;
+}
+.folder.active .count:not(:empty) { color: var(--on-accent); }
 
 .rail-section { margin-top: 22px; padding: 0 8px 0 20px; }
 .rail-title {
@@ -618,13 +625,24 @@ a { color: var(--accent); }
 }
 .acc-arrow.open { transform: rotate(90deg); }
 .acc-head .addr { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Two-line header: display name on top, the real address underneath. */
+.acc-id {
+  flex: 1; min-width: 0;
+  display: flex; flex-direction: column; gap: 1px;
+}
+.acc-id .addr { flex: none; }
+.acc-mail {
+  font-size: 11px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .acc-warn { color: var(--danger); font-size: 12px; flex: none; }
 .acc-badge {
   flex: none; font-style: normal;
   min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px;
   display: grid; place-items: center;
   font-size: 11px; font-weight: 600;
-  color: var(--muted);
+  /* Filled accent pill: the unread badge should be findable at a glance. */
+  background: var(--accent); color: var(--on-accent);
 }
 .acc-badge.zero { display: none; }
 .acc-folders { display: flex; flex-direction: column; gap: 1px; padding-left: 20px; }
@@ -688,6 +706,7 @@ a { color: var(--accent); }
   display: flex;
   flex-direction: column;
   min-height: 0;
+  position: relative;
   border-right: 1px solid var(--border);
 }
 
@@ -738,6 +757,20 @@ a { color: var(--accent); }
 .ai-banner p { margin: 3px 0 0; font-size: 12.5px; color: var(--text-2); line-height: 1.55; }
 .ai-banner .icon-btn { margin-left: auto; }
 
+/* Floating bulk-action bar: appears while rows are selected. */
+.bulk-bar {
+  position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 6px;
+  padding: 7px 10px 7px 14px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-md);
+  white-space: nowrap;
+  z-index: 6;
+}
+.bulk-count { font-size: 12.5px; font-weight: 600; color: var(--text-2); margin-right: 4px; }
+
 .thread-list { flex: 1; overflow-y: auto; overflow-x: hidden; }
 
 .thread-row {
@@ -753,10 +786,23 @@ a { color: var(--accent); }
 }
 .thread-row:hover { background: var(--row-hover); }
 .thread-row:hover .row-actions { opacity: 1; }
-.thread-row.unread { background: var(--row-unread); }
+/* Unread rows must read at a glance: an accent bar on the left edge, a tinted
+   background and an accent dot before the sender. */
+.thread-row.unread {
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  box-shadow: inset 3px 0 0 var(--accent);
+}
 .thread-row.unread .sender, .thread-row.unread .subject { font-weight: 700; color: var(--text); }
+/* Read rows deliberately step back so the unread rows carry the list. */
+.thread-row:not(.unread) .sender,
+.thread-row:not(.unread) .subject { color: var(--text-2); opacity: .82; }
+.thread-row:not(.unread) .preview { opacity: .72; }
 .thread-row.selected { background: var(--row-selected); }
 .thread-row.active { box-shadow: inset 3px 0 0 var(--accent); }
+.unread-dot {
+  flex: none; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--accent); align-self: center;
+}
 
 .row-check { display: grid; place-items: center; padding-top: 2px; }
 .row-main { min-width: 0; }

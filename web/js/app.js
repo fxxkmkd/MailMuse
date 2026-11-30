@@ -534,6 +534,8 @@ const state = {
   unread: 0,
   activeId: null,
   thread: null,
+  /** Row selection (thread ids) driven by the toolbar select-all checkbox. */
+  selected: new Set(),
   aiTab: 'summary',
   ai: { summary: null, tasks: null, draft: null, loading: false, threadId: null },
   translation: null,
@@ -924,20 +926,36 @@ function renderAccountTree() {
                 </button>`,
             ).join('')}
             ${(state.serverFolders[acc.id] || [])
-              .filter((name) => !TREE_FOLDERS.some((f) => nameMatchesRole(name, f.role)))
+              // Only folders the backend could not map to a system role are
+              // shown here: INBOX / [Gmail]/已删除邮件 / 已发送… already have
+              // their row among the fixed roles above, and raw wire names like
+              // `&V4NXPpCuTvY-` are decoded server-side before they arrive.
+              .filter((f) => typeof f === 'object' ? f.role === 'custom' : !TREE_FOLDERS.some((x) => nameMatchesRole(f, x.role)))
               .map(
-                (name) => `<button class="acc-folder ${active && state.folder === name ? 'active' : ''}"
+                (f) => {
+                  const name = typeof f === 'object' ? f.name : f;
+                  return `<button class="acc-folder ${active && state.folder === name ? 'active' : ''}"
                   data-acc-folder="${esc(acc.id)}" data-folder-name="${esc(name)}">
                   <svg><use href="#i-doc"/></svg><span>${esc(name)}</span>
-                </button>`,
-            ).join('')}
+                </button>`;
+                },
+              ).join('')}
           </div>`
+        : '';
+      const label = acc.displayName || acc.email;
+      // Two-line header: display name on top, the actual address below —
+      // skipped when the name is empty or *is* the address.
+      const subtitle = acc.displayName && acc.displayName !== acc.email
+        ? `<span class="acc-mail">${esc(acc.email)}</span>`
         : '';
       return `<div class="acc-node ${active ? 'active' : ''}">
         <button class="acc-head" data-acc="${esc(acc.id)}" title="${esc(acc.email)}">
           <span class="acc-arrow ${expanded ? 'open' : ''}">▸</span>
           <span class="account-dot" style="background:${colorFor(acc.email)}">${esc(initials(acc.displayName, acc.email))}</span>
-          <span class="addr">${esc(acc.displayName || acc.email)}</span>
+          <span class="acc-id">
+            <span class="addr">${esc(label)}</span>
+            ${subtitle}
+          </span>
           ${warn}
           <em class="acc-badge ${unread ? '' : 'zero'}">${unread || ''}</em>
         </button>
@@ -984,6 +1002,7 @@ function selectAccount(accountId, folder = 'inbox', { silent = false } = {}) {
   const search = $('#search');
   if (search) search.value = '';
   hideAiBanner();
+  clearSelection();
   state.activeId = null;
   state.thread = null;
   $('#reader').hidden = true;
@@ -999,15 +1018,17 @@ function selectAccount(accountId, folder = 'inbox', { silent = false } = {}) {
 }
 
 /** Server-side folder names for one account (IMAP LIST), fetched once per
- *  expansion so the tree mirrors what actually exists. Best-effort: a slow or
- *  offline server simply leaves the six fixed roles in place. */
+ *  expansion so the tree mirrors what actually exists. The backend returns
+ *  `{ name, role }` with decoded names and a role for every system folder —
+ *  keeping the role here is what lets the tree hide `[Gmail]/…` duplicates.
+ *  Best-effort: a slow or offline server simply leaves the six fixed roles. */
 async function fetchServerFolders(accountId) {
   if (state.serverFolders[accountId] || state.demo) return;
   try {
-    const names = (await api(`/accounts/${accountId}/folders`)) || [];
-    state.serverFolders[accountId] = names
-      .map((f) => (typeof f === 'string' ? f : f.name))
-      .filter(Boolean);
+    const list = (await api(`/accounts/${accountId}/folders`)) || [];
+    state.serverFolders[accountId] = list
+      .map((f) => (typeof f === 'string' ? { name: f, role: 'custom' } : f))
+      .filter((f) => f && f.name);
     if (state.expandedAccounts.includes(accountId)) renderAccountTree();
   } catch {
     state.serverFolders[accountId] = [];
@@ -1051,13 +1072,20 @@ async function loadThreads({ silent = false } = {}) {
   if (!silent) $('#thread-list').innerHTML = skeleton(4);
   state.loadingThreads = true;
   try {
+    // The 未读 / 重要 favorites are virtual views: they filter unread or
+    // starred mail across every normal folder. Sending an empty `folder`
+    // (with the unread/starred flag) tells the backend to skip the
+    // physical-mailbox match entirely — an exact match against a mailbox
+    // that was never synced is what used to empty the list.
+    const starredView = state.folder === 'starred';
+    const virtualView = state.unreadOnly || starredView;
     const data = await api('/mail/threads', {
       query: {
         // The selected account's id, or undefined for the unified view —
         // the backend aggregates across every account when it is absent.
         accountId: state.accountId || undefined,
-        folder: state.folder === 'starred' || state.folder === 'snoozed' ? 'inbox' : state.folder,
-        starred: state.folder === 'starred' ? 'true' : '',
+        folder: virtualView ? '' : state.folder,
+        starred: starredView ? 'true' : '',
         unread: state.unreadOnly ? 'true' : '',
         q: state.query,
         limit: 60,
@@ -1116,7 +1144,7 @@ function renderList() {
     empty.hidden = false;
     const titles = {
       inbox: ['收件箱是空的', '添加一个账号并同步，或者打开演示数据看看界面。'],
-      starred: ['没有加星标的邮件', '在列表里点星号即可标记。'],
+      starred: ['没有重要的邮件', '在列表里点星号即可把邮件标记为重要。'],
       sent: ['还没有发出过邮件', '点「写邮件」开始。'],
       trash: ['回收站是空的', '删除的邮件会先到这里。'],
     };
@@ -1125,6 +1153,7 @@ function renderList() {
     $('#empty-hint').textContent = state.query ? '试试 from:  subject:  has:attachment 这类操作符，或点「智能检索」让模型来找。' : hint;
     $('#btn-demo').hidden = !state.demo && state.accounts.length > 0;
     $('#list-meta').textContent = '';
+    syncSelectionUi();
     return;
   }
 
@@ -1134,12 +1163,14 @@ function renderList() {
       const sender = t.participants?.[0]?.name || t.participants?.[0]?.email || '未知发件人';
       const others = t.participantCount > 2 ? ` +${t.participantCount - 1}` : '';
       const unread = t.unread;
-      return `<div class="thread-row ${unread ? 'unread' : ''} ${state.activeId === t.id ? 'active' : ''}" data-thread="${esc(t.id)}">
+      const selected = state.selected.has(t.id);
+      return `<div class="thread-row ${unread ? 'unread' : ''} ${selected ? 'selected' : ''} ${state.activeId === t.id ? 'active' : ''}" data-thread="${esc(t.id)}">
         <div class="row-check">
-          <label class="checkbox" data-check="${esc(t.id)}"><input type="checkbox" tabindex="-1"><span></span></label>
+          <label class="checkbox" data-check="${esc(t.id)}"><input type="checkbox" tabindex="-1" ${selected ? 'checked' : ''}><span></span></label>
         </div>
         <div class="row-main">
           <div class="row-line1">
+            ${unread ? '<i class="unread-dot" title="未读"></i>' : ''}
             <span class="sender">${esc(sender)}${esc(others)}</span>
             ${t.messageCount > 1 ? `<span class="thread-count">${t.messageCount}</span>` : ''}
           </div>
@@ -1165,6 +1196,69 @@ function renderList() {
     .join('');
 
   $('#list-meta').textContent = `${state.total} 个会话${state.listMode === 'semantic' ? ' · 模型检索' : ''}`;
+  syncSelectionUi();
+}
+
+/* ---------------------------------------------------------------- selection */
+
+/** Row selection for the toolbar checkbox. Thread ids — the exact field the
+ *  rows are rendered from (`t.id`), so select-all and row clicks always agree. */
+function syncSelectionUi() {
+  const rows = $$('#thread-list .thread-row');
+  for (const row of rows) {
+    const on = state.selected.has(row.dataset.thread);
+    row.classList.toggle('selected', on);
+    const box = row.querySelector('input[type="checkbox"]');
+    if (box) box.checked = on;
+  }
+  const visible = state.threads.map((t) => t.id);
+  const picked = visible.filter((id) => state.selected.has(id));
+  const selectAll = $('#select-all');
+  if (selectAll) {
+    selectAll.checked = visible.length > 0 && picked.length === visible.length;
+    selectAll.indeterminate = picked.length > 0 && picked.length < visible.length;
+  }
+  renderBulkBar(picked.length);
+}
+
+/** The bulk bar floats over the list while a selection exists. */
+function renderBulkBar(count) {
+  const bar = $('#bulk-bar');
+  if (!bar) return;
+  bar.hidden = count === 0;
+  const label = bar.querySelector('.bulk-count');
+  if (label) label.textContent = `已选 ${count} 个会话`;
+}
+
+function clearSelection({ rerender = true } = {}) {
+  state.selected.clear();
+  if (rerender) syncSelectionUi();
+}
+
+async function runBulkAction(action) {
+  const targets = state.threads
+    .filter((t) => state.selected.has(t.id))
+    .map((t) => ({ id: t.lastMessageId || t.id, threadId: t.id }));
+  if (!targets.length) return;
+  let failed = 0;
+  for (const target of targets) {
+    try {
+      if (action === 'read') {
+        await api('/mail/flags', { method: 'POST', body: { id: target.id, seen: true } });
+      } else if (action === 'archive' || action === 'trash') {
+        await api('/mail/move', { method: 'POST', body: { id: target.id, folder: action } });
+      }
+    } catch {
+      failed += 1;
+    }
+  }
+  clearSelection({ rerender: false });
+  state.activeId = null;
+  state.thread = null;
+  $('#reader').hidden = true;
+  $('#mail').classList.remove('reading');
+  await loadThreads();
+  if (failed) toast(`${failed} 个会话操作失败`, 'error', 6000);
 }
 
 async function openThread(id, { silent = false } = {}) {
@@ -3616,6 +3710,7 @@ function bindEvents() {
     state.query = '';
     $('#search').value = '';
     hideAiBanner();
+    clearSelection();
     renderViews();
     renderAccountTree();
     loadThreads();
@@ -3708,6 +3803,36 @@ function bindEvents() {
     if (event.target.closest('[data-check]')) return;
     const row = event.target.closest('[data-thread]');
     if (row) openThread(row.dataset.thread);
+  });
+
+  // Toolbar select-all: write the exact same ids the rows render from into the
+  // selection set, then repaint every visible row checkbox in one pass.
+  $('#select-all').addEventListener('change', (event) => {
+    const on = event.target.checked;
+    if (on) for (const t of state.threads) state.selected.add(t.id);
+    else for (const t of state.threads) state.selected.delete(t.id);
+    syncSelectionUi();
+  });
+
+  // Single row checkbox (change fires even when the click lands on the label).
+  $('#thread-list').addEventListener('change', (event) => {
+    const label = event.target.closest('[data-check]');
+    if (!label) return;
+    const id = label.dataset.check;
+    if (event.target.checked) state.selected.add(id);
+    else state.selected.delete(id);
+    syncSelectionUi();
+  });
+
+  // Bulk actions over the current selection.
+  $('#bulk-bar').addEventListener('click', async (event) => {
+    const btn = event.target.closest('[data-bulk]');
+    if (!btn) return;
+    if (btn.dataset.bulk === 'clear') {
+      clearSelection();
+      return;
+    }
+    await runBulkAction(btn.dataset.bulk);
   });
 
   $('#thread-messages').addEventListener('click', (event) => {

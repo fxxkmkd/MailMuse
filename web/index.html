@@ -99,7 +99,7 @@
     <nav class="folders" id="folders">
       <button class="folder" data-view="all" title="所有账号的收件箱"><svg><use href="#i-inbox"/></svg><span>所有收件箱</span><em class="count" data-count="all"></em></button>
       <button class="folder" data-view="unread" title="所有账号的未读邮件"><svg><use href="#i-clock"/></svg><span>未读</span><em class="count" data-count="unread"></em></button>
-      <button class="folder" data-view="flagged" title="所有账号的旗标邮件"><svg><use href="#i-star"/></svg><span>旗标</span><em class="count" data-count="flagged"></em></button>
+      <button class="folder" data-view="flagged" title="所有账号的重要邮件"><svg><use href="#i-star"/></svg><span>重要</span><em class="count" data-count="flagged"></em></button>
     </nav>
 
     <div class="rail-section">
@@ -131,6 +131,14 @@
         <svg><use href="#i-spark"/></svg>
         <div><strong>模型检索结果</strong><p id="ai-answer"></p></div>
         <button class="icon-btn sm" id="btn-ai-clear"><svg><use href="#i-close"/></svg></button>
+      </div>
+      <!-- Bulk actions for the current row selection (toolbar checkbox). -->
+      <div class="bulk-bar" id="bulk-bar" hidden>
+        <span class="bulk-count">已选 0 个会话</span>
+        <button class="mini-btn" data-bulk="read">标为已读</button>
+        <button class="mini-btn" data-bulk="archive">归档</button>
+        <button class="mini-btn" data-bulk="trash">删除</button>
+        <button class="icon-btn sm" data-bulk="clear" title="取消选择"><svg><use href="#i-close"/></svg></button>
       </div>
       <div class="thread-list" id="thread-list"></div>
       <div class="list-empty" id="list-empty" hidden>

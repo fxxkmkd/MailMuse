@@ -379,6 +379,9 @@ impl Thread {
             "lastDate": self.last_date,
             "firstDate": self.messages.first().map(|m| m.date.clone()),
             "messageCount": self.messages.len(),
+            // Store id of the last message: bulk list actions (mark read,
+            // archive, delete) target it without a per-thread detail fetch.
+            "lastMessageId": last.map(|m| m.id.clone()).unwrap_or_default(),
             "unread": self.unread,
             "unreadCount": unread_count,
             "starred": self.starred,

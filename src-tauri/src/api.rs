@@ -1579,6 +1579,31 @@ fn in_folder(thread: &Thread, folder: &str) -> bool {
     })
 }
 
+/// Folder / unread / starred filtering shared by `list_threads`.
+///
+/// The virtual views (未读 / 重要) send `unread` / `starred` and must never be
+/// emptied by a physical-folder exact match — an unsynced mailbox name or a
+/// stale `folder` marker filters nothing when one of those flags is set.
+fn apply_list_filters(
+    list: Vec<Thread>,
+    folder: Option<&str>,
+    unread: Option<bool>,
+    starred: Option<bool>,
+) -> Vec<Thread> {
+    let mut list = list;
+    let virtual_view = unread == Some(true) || starred == Some(true);
+    if let Some(folder) = folder.filter(|f| !f.is_empty() && *f != "all").filter(|_| !virtual_view) {
+        list.retain(|t| in_folder(t, folder));
+    }
+    if let Some(true) = unread {
+        list.retain(|t| t.unread);
+    }
+    if let Some(true) = starred {
+        list.retain(|t| t.starred);
+    }
+    list
+}
+
 #[tauri::command]
 pub async fn list_threads(
     state: tauri::State<'_, Arc<AppState>>,
@@ -1591,22 +1616,13 @@ pub async fn list_threads(
     }
 
     let started = std::time::Instant::now();
-    let mut list = collect_threads(&state, params.account_id.as_deref());
+    let mut list = apply_list_filters(
+        collect_threads(&state, params.account_id.as_deref()),
+        params.folder.as_deref(),
+        params.unread,
+        params.starred,
+    );
     let snapshot: Vec<Thread> = list.clone();
-
-    if let Some(folder) = params
-        .folder
-        .as_deref()
-        .filter(|f| !f.is_empty() && *f != "all")
-    {
-        list.retain(|t| in_folder(t, folder));
-    }
-    if let Some(true) = params.unread {
-        list.retain(|t| t.unread);
-    }
-    if let Some(true) = params.starred {
-        list.retain(|t| t.starred);
-    }
 
     let mut mode = "folder";
     let mut answer = String::new();
@@ -3593,5 +3609,77 @@ mod wire_args {
             failures.len(),
             failures.join("\n  ")
         );
+    }
+}
+
+#[cfg(test)]
+mod list_filter_tests {
+    use super::*;
+    use crate::model::{Address, Flags};
+
+    fn msg(mailbox: &str, role: &str, seen: bool, flagged: bool) -> Message {
+        Message {
+            id: format!("m:{mailbox}:{role}:{}", if seen { "r" } else { "u" }),
+            account_id: "a".into(),
+            mailbox: mailbox.into(),
+            uid: 1,
+            message_id: String::new(),
+            in_reply_to: None,
+            references: vec![],
+            from: Address::default(),
+            to: vec![],
+            cc: vec![],
+            bcc: vec![],
+            reply_to: None,
+            subject: "s".into(),
+            date: "2026-11-30T00:00:00Z".into(),
+            snippet: String::new(),
+            text: String::new(),
+            html: None,
+            flags: Flags { seen, flagged, ..Default::default() },
+            size: 1,
+            attachments: vec![],
+            labels: vec![],
+            snooze_until: None,
+            folder_role: role.into(),
+        }
+    }
+
+    fn thread(messages: Vec<Message>) -> Thread {
+        crate::threads::group(messages).remove(0)
+    }
+
+    #[test]
+    fn virtual_views_are_never_emptied_by_folder_match() {
+        // A thread whose mailbox is a raw IMAP name (never synced, wrong role):
+        let odd = thread(vec![msg("[Gmail]/&V4NXPpCuTvY-", "custom", false, false)]);
+        let inbox = thread(vec![msg("INBOX", "inbox", true, false)]);
+        let list = vec![odd.clone(), inbox.clone()];
+
+        // The folder filter alone keeps only the inbox thread.
+        let filtered = apply_list_filters(list.clone(), Some("inbox"), None, None);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, inbox.id);
+
+        // But the 未读 virtual view must ignore the folder marker entirely —
+        // this is the exact shape that returned an empty list before.
+        let unread_view = apply_list_filters(list.clone(), Some("inbox"), Some(true), None);
+        assert_eq!(unread_view.len(), 1);
+        assert_eq!(unread_view[0].id, odd.id);
+
+        // Same for the 重要 (starred) view.
+        let starred = thread(vec![msg("INBOX", "inbox", true, true)]);
+        let starred_view = apply_list_filters(vec![odd.clone(), inbox, starred.clone()], Some("inbox"), None, Some(true));
+        assert_eq!(starred_view.len(), 1);
+        assert_eq!(starred_view[0].id, starred.id);
+    }
+
+    #[test]
+    fn empty_folder_marker_filters_nothing() {
+        let inbox = thread(vec![msg("INBOX", "inbox", true, false)]);
+        let out = apply_list_filters(vec![inbox.clone()], Some(""), None, None);
+        assert_eq!(out.len(), 1);
+        let out = apply_list_filters(vec![inbox], Some("all"), None, None);
+        assert_eq!(out.len(), 1);
     }
 }
