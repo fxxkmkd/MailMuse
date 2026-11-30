@@ -6,7 +6,7 @@ authors = ["MailMuse"]
 edition = "2021"
 rust-version = "1.78"
 license = "MIT"
-repository = "https://github.com/your-org/mailmuse"
+repository = "https://github.com/fxxkmkd/MailMuse"
 default-run = "mailmuse"
 
 # Tauri v2 looks for the app crate at the library target `mailmuse_lib` and the

@@ -1,0 +1,121 @@
+# 架构与实现细节
+
+MailMuse 是一个 Tauri v2 桌面应用：Rust 负责所有网络、存储与协议，前端是一份没有构建链的 ES 模块集合，在编译期被嵌进可执行文件。
+
+## 目录
+
+```
+mailmuse/
+  web/                       前端（无构建链，由 Tauri 在编译期嵌入）
+    index.html               单页应用外壳（SVG 图标雪碧图）
+    css/app.css              设计令牌 + 明暗主题 + Gmail 式布局
+    js/api.js                IPC 客户端：REST 风格路径 → command 名；浏览器里回退演示数据
+    js/demo.js               演示数据集与同形状的假后端
+    js/app.js                状态、渲染、事件、语音、附件、Tauri 事件监听
+    tests/                   前端契约测试（toCommand 映射、调用清单）
+  src-tauri/                 Rust 桌面应用
+    tauri.conf.json          窗口、CSP、bundle（msi + nsis）、图标
+    capabilities/default.json  前端可用的 Tauri 权限（窗口、通知、对话框、外链）
+    build.rs                 tauri_build + 把 Windows 资源清单链接进测试可执行文件
+    src/
+      main.rs                程序入口（发布版隐藏控制台窗口）
+      lib.rs                 Builder：状态、command 注册、托盘、单实例、事件转发
+      api.rs                 全部 #[tauri::command]（薄控制器）
+      auth.rs                OAuth2 + PKCE（Google / Microsoft），一次性回环监听
+      state.rs               应用状态、事件总线、每账号同步锁、未完成的 OAuth 握手
+      error.rs               ApiError（序列化为 {status, error}）
+      blob.rs                原始报文与附件落盘（SHA-256 键名，超限拒绝）
+      model.rs               Address / Message / Thread / Task / 摘要结构
+      store.rs               追加式 JSONL 存储（无原生依赖，崩溃安全）
+      settings.rs            设置与密钥（公开展示时脱敏）
+      paths.rs               数据目录解析（环境变量 > exe 同级 > cwd > 应用数据目录）
+      proxy.rs               代理配置：跟随系统 / 直连 / 自定义（CONNECT、socks5h）
+      query.rs               Gmail 风格检索语法解析与匹配
+      threads.rs             基于 Message-ID / References 的会话归并
+      translate.rs           六个翻译后端 + 分段
+      trace.rs               诊断日志（stderr + data/trace.log 滚动）
+      util.rs                时间戳等小工具
+      mail/
+        providers.rs         服务商预设与文件夹别名
+        accounts.rs          账号 CRUD、令牌刷新、凭证解析、清池
+        transport.rs         TCP/TLS 建连（代理隧道、SNI、keepalive、首字节探测）
+        imap.rs              IMAP：会话池、两阶段拉取、标记/移动/追加
+        idle.rs              IMAP IDLE 推送（每账号一条长连接 + 退避重连）
+        poll.rs              轮询兜底与“窗口获焦即同步”（并发上限 4）
+        sync.rs              统一同步编排（IMAP / POP3 / EWS / MAPI）
+        pop3.rs              手写 POP3 客户端（隐式 TLS / STLS / 明文）
+        ews.rs               Exchange Web Services（SOAP，拉 MIME 原文）
+        mapi.rs              本机 Outlook（Simple MAPI，运行时加载 mapi32.dll）
+        smtp.rs              SMTP 发送（自建 RFC 5322 报文）
+        mime.rs              MIME 解析、附件抽取与 multipart 生成
+        autodiscover.rs      自建域名服务器探测（Autoconfig / SRV / EWS / Banner）
+        scheduler.rs         定时发送队列（15 秒轮询，失败标 failed 并推事件）
+      ai/
+        providers.rs         OpenAI / Claude / Gemini / Ollama / 兼容端点
+        assist.rs            摘要、待办、草稿、语义检索的提示词与解析
+    assets/                  图标（PNG / ICO）
+    tests/command_parity.rs  前后端 command 名一一对应的回归测试
+    tools/                   开发辅助脚本（图标生成、PE 依赖诊断、资源嵌入）
+  .github/workflows/
+    release.yml              云端构建 Windows 安装包并发布到 Release 草稿
+```
+
+## 设计取舍
+
+- **没有 HTTP 服务器**。原先是 Axum 监听 `127.0.0.1:8787` + Edge `--app` 窗口；迁到 Tauri 后前端通过 `invoke()` 直接调 Rust command，实时推送从 SSE 换成 Tauri 事件（`mail:event`），附件另存 / 外链打开走原生对话框与系统程序。唯一会监听端口的时刻是 OAuth 回调。
+- **不引入前端构建链**。`web/` 是普通 ES 模块，改一行 CSS 刷新即可见；代价是没有组件框架，渲染靠模板字符串 + 事件委托。
+- **不用数据库**。邮件是追加式的，JSONL「同一 id 后写覆盖」足够，且不需要编译器；行数超过存活条目 3 倍时自动 compact。
+- **会话归并自己算**。Gmail 的 `X-GM-THRID` 和 Exchange 的 conversationId 都是私有字段，统一走 `Message-ID` / `In-Reply-To` / `References`，缺失时退回规范化主题。
+- **发送自己拼报文**。`mime::render` 负责 `Message-ID`、`In-Reply-To`、`References`、multipart/mixed 套 multipart/alternative，SMTP 只做传输，threading 不会被库改写。
+- **不 import `mapi32.lib`**。MAPI 用 `LoadLibraryW` + `GetProcAddress` 运行时绑定：mingw-w64 的 UCRT 发行版不都带这个导入库，硬链还会让没装 Outlook 的机器连程序都起不来。
+- **连接方式先探再连**。非标准端口上的隐式 TLS 会让「先读问候语」的客户端和服务端互相干等；`transport.rs` 连之前先用 1.5 秒探一次首字节，静默即按 TLS 处理。
+
+## 同步流水线
+
+同一份编排服务四种传输（IMAP / POP3 / EWS / MAPI），差别都在 `fetch_role()` 里：
+
+| 环节 | 做法 |
+| --- | --- |
+| 会话 | `imap.rs` 每账号复用最多 2 条已登录会话（空闲 180 秒驱逐、生存 30 分钟上限）；池内 socket 已被服务器回收时自动重连重试一次 |
+| 增量游标 | `data/mailbox_state.jsonl` 记录每个账号+文件夹的 `uid_validity` 与 `last_uid`；服务器换了 UIDVALIDITY 就丢弃该文件夹的本地行、blob 与游标后重灌，游标只前进不后退 |
+| 两阶段拉取 | 先取 `UID FLAGS INTERNALDATE` 元数据，再只对本地没有的 UID 取正文（分块 ≤120）；已知 UID 只更新 flags，不重下正文 |
+| POP3 | `UIDL` 与已知集合比对，跳过已下载的邮件，不 `RETR` |
+| EWS | `FindItem` 拿到头部后只对未知 item 分批 `GetItem`（每批 50） |
+| 并发 | 一账号一 task；焦点触发全量同步时最多 4 个账号并发，慢服务器不会拖住其他账号 |
+| 推送 | IMAP 常驻 IDLE，240 秒心跳 `DONE` + 重连退避（1/2/5/15 秒）；关闭 IDLE 时退回轮询 |
+
+## 传输能力矩阵
+
+| | IMAP | POP3 | EWS | MAPI |
+| --- | --- | --- | --- | --- |
+| 收信 | ✅ 增量 | ✅ 收件箱 | ✅ 各文件夹 | ✅ 默认配置文件收件箱 |
+| 文件夹 | ✅ | ❌ | ✅ | ❌ |
+| 实时推送 | ✅ IDLE | ❌ | ❌（未做 StreamingSubscription） | ❌ |
+| 已读 / 星标写回 | ✅ | ❌ | 部分 | ❌ |
+| 移动 / 归档 | ✅ | ❌ | ✅ | ❌ |
+| 发信 | SMTP | SMTP | SMTP | `MAPISendMailW` |
+
+## 已知限制
+
+- **MAPI/HTTP 未实现**。它是 Outlook Anywhere 用的二进制 RPC（`MS-OXCMAPIHTTP`），没有经过审计的 Rust 实现。已有的 MAPI 支持是 **Simple MAPI**（`mapi32.dll`），靠本机 Outlook 配置文件工作，只覆盖收件箱。
+- **MAPI 的身份是「当前登录的 Windows 用户」**，程序里无法切换配置文件；只支持与程序同位数的 Outlook。
+- **POP3 没有已读状态**，本地标记不会回写服务器。
+- **EWS 用 Basic 认证**；OAuth 访问 EWS 需要额外的 `EWS.AccessAsUser.All` 作用域，未包含在默认流程里。
+- **自动发现靠公开信息**，域名没有任何约定记录时会落空，手动填服务器即可（见 [服务器自动发现](discovery.md)）。
+- **定时发送依赖应用在运行**：队列存在 `data/scheduled.jsonl`，关掉进程也还在，重启后会立刻补发过期任务；发送失败不自动重试。
+- **附件上限 20 MB / 封**（合计）。每封邮件的原始报文按 48 MB 上限落盘到 `data/blobs/`，超过则只保留解析后的正文（此时无法下载原文与附件）。
+- **崩溃排查**：安装包是 GUI 子系统，没有控制台。程序会把 panic 追加到 `data/crash.log`；遇到「点了没反应」先看这个文件。
+
+## 数据目录
+
+| 内容 | 位置 |
+| --- | --- |
+| 消息索引 | `data/messages.jsonl`（追加写，同 id 后写覆盖） |
+| 文件夹游标 | `data/mailbox_state.jsonl` |
+| 账号 / 设置 / 密钥 | `data/settings.json`（公开导出时脱敏） |
+| 原始报文与附件 | `data/blobs/`（SHA-256 键名） |
+| 定时发送队列 | `data/scheduled.jsonl` |
+| OAuth 诊断 | `data/oauth.log`（512 KiB 轮转，不记录完整 code） |
+| 崩溃记录 | `data/crash.log` |
+
+删除账号会一并清理其邮件、blob 与文件夹游标。
