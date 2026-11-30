@@ -100,7 +100,7 @@ mailmuse/
 | 实时推送 | ✅ IDLE | ❌ | ✅ `StreamingSubscription` | ❌ |
 | 已读 / 星标写回 | ✅ | ❌ | ✅ `UpdateItem`（`message:IsRead` / `item:Flag`） | ❌ |
 | 移动 / 归档 | ✅ | ❌ | ⚠️ 仅本地 | ❌ |
-| 发信 | SMTP | SMTP | ✅ `CreateItem` + `MimeContent`（`SendAndSaveCopy` 到已发送）；配了独立 SMTP 时回退 SMTP | `MAPISendMailW` |
+| 发信 | SMTP | SMTP | ✅ EWS `CreateItem` + `MimeContent`（`SendAndSaveCopy` 存到已发送；支持回退 SMTP） | `MAPISendMailW` |
 
 ## 已知限制
 
@@ -109,6 +109,7 @@ mailmuse/
 - **POP3 没有已读状态**，本地标记不会回写服务器。
 - **EWS 用 Basic 认证**；OAuth 访问 EWS 需要额外的 `EWS.AccessAsUser.All` 作用域，未包含在默认流程里。
 - **EWS 的移动 / 归档目前只改本地文件夹归属**，没有发 `MoveItem`；下一次同步会把它按服务器位置重新归类。星标与已读是真正双向的。
+- **星标的「谁说了算」按传输区分**（`FlagAuthority`）：本地刚改过、远端还没确认（24 小时宽限内）时以本地为准，避免下一次轮询把刚点的星打回去；其余情况 EWS 以服务器快照为准（手机上取消星标会同步回来），IMAP 则在服务器不回显 `\Flagged` 时保留本地星标（部分服务器只读该标记，照抄会丢星）。已读状态用同样规则，但星标与已读各有一条独立的守卫，互不续期。
 - **EWS 实时推送依赖服务器支持 `StreamingSubscription`**：老版本或受限的 on-prem 环境会拒绝订阅，此时程序自动退回 20/45 秒轮询，功能不受影响，只是延迟高一点。
 - **自动发现靠公开信息**，域名没有任何约定记录时会落空，手动填服务器即可（见 [服务器自动发现](discovery.md)）。
 - **定时发送依赖应用在运行**：队列存在 `data/scheduled.jsonl`，关掉进程也还在，重启后会立刻补发过期任务；发送失败不自动重试。
