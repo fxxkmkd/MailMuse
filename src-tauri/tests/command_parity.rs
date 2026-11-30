@@ -55,10 +55,18 @@ fn frontend_commands(api_js: &str) -> BTreeSet<String> {
             _ => {}
         }
     }
-    let body = &api_js[open..end];
+    // Only the code matters. A `'` inside a comment (`the server's folder`)
+    // would otherwise pair with the next real quote and silently truncate the
+    // scan — the set then looks smaller than it is, and the failure points at
+    // a command that is in fact mapped.
+    let body = api_js[open..end]
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
 
     let mut names = BTreeSet::new();
-    let mut rest = body;
+    let mut rest = body.as_str();
     while let Some(open) = rest.find('\'') {
         let after = &rest[open + 1..];
         let Some(close) = after.find('\'') else { break };

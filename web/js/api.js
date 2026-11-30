@@ -102,7 +102,7 @@ export function toCommand(path, { method = 'GET', body, query } = {}) {
     'mail/flags': ['set_flags', { body: body || {} }],
     'mail/move': ['move_message', { body: body || {} }],
     // Manual priority feedback (标为垃圾 / 标为重要): trains the model locally
-    // and pushes the message to/from the server's junk folder.
+    // and pushes the message to and from the junk folder on the server.
     'mail/priority': ['update_message_priority', { body: body || {} }],
     'mail/send': ['send_mail', { body: body || {} }],
     'mail/schedule': ['schedule_mail', { body: body || {} }],
