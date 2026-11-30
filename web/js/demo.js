@@ -425,8 +425,25 @@ const threadSummary = (t) => {
     labels: t.labels,
     folderRole: t.folderRole,
     isLastFromMe: last.from.email === ME.email,
+    priority: threadPriority(t),
   };
 };
+
+/** Highest child priority, `1` when a message predates the field — the same
+ *  "loudest child" rule the Rust `Thread::priority()` uses. */
+const threadPriority = (t) =>
+  t.messages.reduce((max, m) => Math.max(max, m.priority ?? 1), 0);
+
+/** Roles the「重要」view ignores: mail the user already filed away. */
+const IGNORED_ROLES = new Set(['spam', 'junk', 'trash', 'drafts', 'draft', 'sent', 'outbox']);
+
+/** 重要 = starred OR auto-promoted, counted per message so a starred message in
+ *  the trash cannot drag its thread in. Mirrors `counts_as_important`. */
+const threadIsImportant = (t) =>
+  t.messages.some(
+    (m) =>
+      !IGNORED_ROLES.has(m.folderRole || 'inbox') && (m.flags.flagged || (m.priority ?? 1) >= 2),
+  );
 
 const threadDetail = (t) => ({
   id: t.id,
@@ -554,13 +571,23 @@ const TRANSLATION = {
 // A second account owns the last two inbox threads (and their message ids),
 // so the sidebar tree and the account switch can be exercised in demo mode.
 const SECOND_ACCOUNT_IDS = new Set(threads.slice(-2).map((t) => t.id));
-const demoThreads = threads.map((t) => {
+const demoThreads = threads.map((t, index) => {
   const second = SECOND_ACCOUNT_IDS.has(t.id);
+  // Deterministic levels so the 重点 badge and the focus bar have something to
+  // filter here: every fifth conversation is 重点, every fifth is 低优.
+  const level = index % 5 === 0 ? 2 : index % 5 === 3 ? 0 : 1;
   return {
     ...t,
     accountId: second ? 'acc_demo2' : t.accountId,
     messages: t.messages.map((m, i) => ({
       ...m,
+      priority: m.priority ?? level,
+      // One starred conversation that is *not* 重点, so the「重要」view visibly
+      // proves the union instead of looking like a copy of the focus band.
+      flags:
+        index % 5 === 2 && i === t.messages.length - 1
+          ? { ...m.flags, flagged: true }
+          : m.flags,
       subject: t.subject,
       id: second ? `acc_demo2::INBOX::${t.id.slice(-6)}::${i}` : m.id,
       accountId: second ? 'acc_demo2' : m.accountId,
@@ -692,10 +719,16 @@ export const DEMO = {
         // `folder` may be empty for the virtual views (未读 / 重要): `??` keeps
         // that empty string meaningful instead of falling back to inbox.
         const folder = query?.folder ?? 'inbox';
-        if (folder === 'starred') list = list.filter((t) => t.messages.some((m) => m.flags.flagged));
+        if (folder === 'starred') list = list.filter(threadIsImportant);
         else if (folder && folder !== 'all') list = list.filter((t) => t.folderRole === folder);
-        if (query?.starred === 'true') list = list.filter((t) => t.messages.some((m) => m.flags.flagged));
+        if (query?.starred === 'true') list = list.filter(threadIsImportant);
         if (query?.unread === 'true') list = list.filter((t) => t.messages.some((m) => !m.flags.seen));
+        // 0 低优 / 2 重点; absent means "全部". Thread level is the loudest child,
+        // so a conversation with one important reply lands in 重点.
+        if (query?.priority !== undefined && query.priority !== '') {
+          const band = Number(query.priority);
+          list = list.filter((t) => threadPriority(t) === band);
+        }
         const q = (query?.q || '').trim().toLowerCase();
         let mode = 'folder';
         if (q) {

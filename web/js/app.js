@@ -949,6 +949,11 @@ window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () 
  *  always exist), then whatever the server listed beyond them. */
 const TREE_FOLDERS = [
   { role: 'inbox', label: '收件箱', icon: 'i-inbox' },
+  // `starred` is not a server folder: the list request turns it into
+  // `starred=true` + an empty `folder`, which is the 重要 virtual view scoped
+  // to this account. Same union of stars and auto-promoted mail as the
+  // global one, just without the other accounts.
+  { role: 'starred', label: '重要', icon: 'i-star' },
   { role: 'sent', label: '已发送', icon: 'i-send' },
   { role: 'drafts', label: '草稿', icon: 'i-draft' },
   { role: 'spam', label: '垃圾邮件', icon: 'i-spam' },
@@ -1087,7 +1092,7 @@ function selectAccount(accountId, folder = 'inbox', { silent = false } = {}) {
  *  expansion so the tree mirrors what actually exists. The backend returns
  *  `{ name, role }` with decoded names and a role for every system folder —
  *  keeping the role here is what lets the tree hide `[Gmail]/…` duplicates.
- *  Best-effort: a slow or offline server simply leaves the six fixed roles. */
+ *  Best-effort: a slow or offline server simply leaves the fixed roles above. */
 async function fetchServerFolders(accountId) {
   if (state.serverFolders[accountId] || state.demo) return;
   try {
@@ -1186,7 +1191,7 @@ async function loadThreads({ silent = false, more = false } = {}) {
         unread: state.unreadOnly ? 'true' : '',
         // 重点 / 通知/低优 are one band of the 0/1/2 score; "全部" sends nothing
         // so the backend skips the filter entirely.
-        priority: state.focus === 'high' ? 2 : state.focus === 'low' ? 0 : '',
+        priority: focusBand(),
         q: state.query,
         limit: LIST_PAGE,
         // Paged, never truncated: scrolling past the first page asks for the
@@ -1306,7 +1311,7 @@ function renderList() {
     empty.hidden = false;
     const titles = {
       inbox: ['收件箱是空的', '添加一个账号并同步，或者打开演示数据看看界面。'],
-      starred: ['没有重要的邮件', '在列表里点星号即可把邮件标记为重要。'],
+      starred: ['没有重要的邮件', '星标邮件和自动识别出的重点邮件都会汇总到这里。'],
       sent: ['还没有发出过邮件', '点「写邮件」开始。'],
       trash: ['回收站是空的', '删除的邮件会先到这里。'],
     };
@@ -4457,6 +4462,18 @@ function setFocus(focus) {
   state.focus = focus;
   $$('#focus-bar .focus-tab').forEach((btn) => btn.classList.toggle('active', btn.dataset.focus === focus));
   loadThreads();
+}
+
+/** The priority band the list should ask for, or `''` for "no filter".
+ *
+ *  The focus switch only exists inside a mailbox, so a select on 重点 left over
+ *  from the inbox must not compose with the 未读 / 重要 views: `priority=2` AND
+ *  `starred=true` is not what either tab means. Returns a number because the
+ *  backend field is `Option<i64>` — `''` deserialises to nothing and the whole
+ *  query would be rejected. */
+function focusBand() {
+  if (state.folder !== 'inbox' || state.unreadOnly) return '';
+  return state.focus === 'high' ? 2 : state.focus === 'low' ? 0 : '';
 }
 
 /* -------------------------------------------------------------- context menu */

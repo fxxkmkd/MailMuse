@@ -1685,7 +1685,30 @@ fn counts_as_unread(thread: &Thread) -> bool {
     })
 }
 
-/// Folder / unread / starred filtering shared by `list_threads`.
+/// Does this thread belong in the「重要」view?
+///
+/// Two things make mail important: a star the user put there, and a level the
+/// classifier promoted to 重点 (`priority == 2`). The view used to read
+/// `Thread.starred` alone, so every auto-detected important message — the ones
+/// wearing the `!` badge in the inbox — was missing from it, which is the one
+/// place a user goes to look for exactly that.
+///
+/// Folder roles are checked per message, like `counts_as_unread`: a starred
+/// message the user already threw into trash or junk is dealt with, not
+/// important, and it must not drag the whole thread into the view.
+fn counts_as_important(thread: &Thread) -> bool {
+    thread.messages.iter().any(|m| {
+        let role = if m.folder_role.is_empty() {
+            "inbox"
+        } else {
+            m.folder_role.as_str()
+        };
+        role_counts_as_mail(role)
+            && (m.flags.flagged || m.priority >= crate::classifier::HIGH)
+    })
+}
+
+/// Folder / unread / priority filtering shared by `list_threads`.
 ///
 /// The virtual views (未读 / 重要) send `unread` / `starred` and must never be
 /// emptied by a physical-folder exact match — an unsynced mailbox name or a
@@ -1706,7 +1729,9 @@ fn apply_list_filters(
         list.retain(|t| t.unread && counts_as_unread(t));
     }
     if let Some(true) = starred {
-        list.retain(|t| t.starred);
+        // `starred` is the wire name for the「重要」view, which is a union of
+        // manual stars and auto-promoted mail — not a raw flag test.
+        list.retain(counts_as_important);
     }
     if let Some(level) = priority {
         // Thread-level priority is the loudest child, so "重点" surfaces a
@@ -4381,6 +4406,90 @@ mod list_filter_tests {
         assert_eq!(out.len(), 1);
         let out = apply_list_filters(vec![inbox], Some("all"), None, None, None);
         assert_eq!(out.len(), 1);
+    }
+
+    /// One-message thread with a distinct subject / Message-ID, so the ids the
+    /// grouper derives stay distinguishable.
+    fn one(subject: &str, role: &str, flagged: bool, level: i64) -> Thread {
+        let mut m = msg("M", role, true, flagged);
+        m.subject = subject.into();
+        m.message_id = format!("<{subject}@example.test>");
+        m.priority = level;
+        thread(vec![m])
+    }
+
+    /// The「重要」view is a union: a manual star *or* the classifier promoting a
+    /// message to 重点. It used to read the star alone, so every auto-detected
+    /// important message — the ones showing the `!` badge — was missing from the
+    /// one view a user opens to find them.
+    ///
+    /// Junk and trash are excluded per message: a starred message the user
+    /// already filed away is dealt with, not important.
+    #[test]
+    fn the_important_view_is_stars_plus_promoted_mail() {
+        let starred = one("starred", "inbox", true, crate::classifier::NORMAL);
+        let promoted = one("promoted", "inbox", false, crate::classifier::HIGH);
+        let plain = one("plain", "inbox", false, crate::classifier::NORMAL);
+        let trashed_star = one("trashed", "trash", true, crate::classifier::NORMAL);
+        let junked_promoted = one("junked", "junk", false, crate::classifier::HIGH);
+
+        let view = apply_list_filters(
+            vec![starred, promoted, plain, trashed_star, junked_promoted],
+            Some(""),
+            None,
+            Some(true),
+            None,
+        );
+        let mut subjects: Vec<String> = view.iter().map(|t| t.subject.clone()).collect();
+        subjects.sort();
+        assert_eq!(
+            subjects,
+            vec!["promoted".to_string(), "starred".to_string()],
+            "重要 must hold stars and promoted mail, and nothing from trash or junk"
+        );
+    }
+
+    /// 重点 / 通知低优 are a single band, and a thread sits in the band of its
+    /// loudest child: one important reply makes the conversation 重点, and it is
+    /// only 低优 when nothing inside it is normal or important.
+    #[test]
+    fn the_focus_band_keeps_only_threads_whose_loudest_child_matches() {
+        let mut first = msg("M", "inbox", true, false);
+        first.id = "h0".into();
+        first.message_id = "<h0@example.test>".into();
+        first.subject = "high".into();
+        first.priority = crate::classifier::LOW;
+        let mut reply = msg("M", "inbox", true, false);
+        reply.id = "h1".into();
+        reply.message_id = "<h1@example.test>".into();
+        reply.in_reply_to = Some("<h0@example.test>".into());
+        reply.subject = "high".into();
+        reply.priority = crate::classifier::HIGH;
+        let high = thread(vec![first, reply]);
+        assert_eq!(high.messages.len(), 2, "the reply must land in the same thread");
+        assert_eq!(high.priority(), crate::classifier::HIGH);
+
+        let normal = one("normal", "inbox", false, crate::classifier::NORMAL);
+        let low = one("low", "inbox", false, crate::classifier::LOW);
+        let all = vec![high, normal, low];
+
+        let band = |level: i64| {
+            let view = apply_list_filters(all.clone(), Some("inbox"), None, None, Some(level));
+            view.iter().map(|t| t.subject.clone()).collect::<Vec<_>>()
+        };
+
+        assert_eq!(band(crate::classifier::HIGH), vec!["high".to_string()]);
+        assert_eq!(band(crate::classifier::LOW), vec!["low".to_string()]);
+        assert_eq!(
+            band(crate::classifier::NORMAL),
+            vec!["normal".to_string()],
+            "a thread with one 重点 child must not also answer to 普通"
+        );
+        // No band means 全部: nothing is dropped.
+        assert_eq!(
+            apply_list_filters(all, Some("inbox"), None, None, None).len(),
+            3
+        );
     }
 
     /// The 未读 view and every sidebar counter share `counts_as_unread`: junk,

@@ -89,6 +89,11 @@ export function toCommand(path, { method = 'GET', body, query } = {}) {
           offset: q.offset,
           unread: q.unread === 'true' ? true : q.unread === 'false' ? false : undefined,
           starred: q.starred === 'true' ? true : q.starred === 'false' ? false : undefined,
+          // 0 低优 / 1 普通 / 2 重点. The focus bar sends a number, callers that
+          // put filters in the URL send a string; both mean the same band, and
+          // an empty value must stay absent so "全部" skips the filter.
+          priority:
+            q.priority === undefined || q.priority === '' ? undefined : Number(q.priority),
         },
       },
     ],
