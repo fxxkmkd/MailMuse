@@ -562,24 +562,6 @@ pub fn inbox_total(acc: &Account, cred: &Credential) -> Result<u32, String> {
     })
 }
 
-/// Fetch a system folder by role — or any folder by its decoded name — in one
-/// session: LIST once, resolve, then select and pull.
-///
-/// Returns the **wire** name (`[Gmail]/&V4NXPpCuTvY-`), which is what the
-/// caller must persist: `Message.mailbox` is later fed back into `SELECT` /
-/// `UID STORE` / `UID COPY`, and those commands speak modified UTF-7.
-pub fn fetch_folder(
-    acc: &Account,
-    cred: &Credential,
-    wanted: &str,
-    limit: u32,
-) -> Result<(Vec<RemoteMessage>, u32, String), String> {
-    with_session(acc, cred, |session| {
-        let wire = resolve_wire(session, wanted)?;
-        fetch_from(session, &wire, limit).map(|(rows, total)| (rows, total, wire))
-    })
-}
-
 /// Fetch mail older than `before_uid` in the given folder — the paging
 /// backfill that lets a user scroll past the newest window.
 ///
