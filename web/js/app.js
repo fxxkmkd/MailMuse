@@ -3512,7 +3512,7 @@ function renderAccountSettings(body) {
 
     <h4>收信与同步</h4>
     <label class="switch"><input type="checkbox" id="sync-idle" ${state.settings?.sync?.idle !== false ? 'checked' : ''}><span class="track"></span>
-      <span><span class="label">实时收信（IMAP IDLE）</span><span class="desc">保持一条长连接，新邮件到达立即刷新；服务器不支持时自动退回手动同步</span></span></label>
+      <span><span class="label">实时收信（IMAP IDLE / EWS 流式推送）</span><span class="desc">IMAP 常驻一条 IDLE、Exchange 常驻一条 StreamingSubscription，新邮件到达立即刷新；服务器不支持时自动退回轮询</span></span></label>
     <label class="switch"><input type="checkbox" id="sync-mark-read" ${state.settings?.sync?.markReadOnOpen !== false ? 'checked' : ''}><span class="track"></span>
       <span><span class="label">打开会话时标记已读</span><span class="desc">只影响最后一封未读</span></span></label>
     <div class="grid-2">
@@ -3526,7 +3526,7 @@ function renderAccountSettings(body) {
       <span class="protocol">SMTP (TLS / STARTTLS / 明文)</span>
       <span class="protocol">POP3 (TLS)</span>
       <span class="protocol">OAuth2 + PKCE</span>
-      <span class="protocol">EWS (SOAP)</span>
+      <span class="protocol">EWS (SOAP + 流式推送)</span>
       <span class="protocol ${mapiChip.cls}">${mapiChip.text}</span>
       <span class="protocol off">MAPI/HTTP</span>
     </div>

@@ -98,9 +98,40 @@ pub struct Message {
     /// returns on the next poll" bug. Cleared as soon as the server agrees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flags_updated_at: Option<i64>,
+    /// Same guard for the star, tracked separately.
+    ///
+    /// Sharing `flags_updated_at` would couple two independent writes: starring
+    /// a message whose read has not reached the server would extend the read
+    /// guard (an unread-on-the-phone change would stop flowing in), and a failed
+    /// star write would pin `seen` for a day. EWS returns an exact `FlagStatus`,
+    /// so the star is authoritative there and only a *pending local* write may
+    /// override it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flagged_updated_at: Option<i64>,
+    /// Opaque server id, when the id is not reconstructible from `uid`.
+    ///
+    /// IMAP/POP3 address mail by UID, but EWS needs the `ItemId` string for
+    /// `UpdateItem`; `uid` is only a stable hash of it, which cannot be reversed.
+    /// Empty for transports that never need it, and for rows written before the
+    /// field existed — the next sync fills it in.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub remote_id: String,
+    /// EWS `ChangeKey` for `remote_id`.
+    ///
+    /// `UpdateItem` is a compare-and-swap: a stale key fails with
+    /// `ErrorIrresolvableConflict`, so every successful write must store the key
+    /// the server returned. A change made in Outlook or OWA also rotates it,
+    /// which is why a failed write re-reads the item instead of retrying blind.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub change_key: String,
 }
 
 impl Message {
+    /// True when this row can be written back by an opaque server id (EWS).
+    pub fn has_remote_ref(&self) -> bool {
+        !self.remote_id.is_empty()
+    }
+
     pub fn preview(&self, max: usize) -> String {
         if !self.snippet.is_empty() {
             return self.snippet.chars().take(max).collect();

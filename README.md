@@ -18,7 +18,7 @@
 | --- | --- |
 | 像 Gmail 一样用 | 左侧文件夹 / 中间会话列表 / 右侧阅读窗格；窄窗口折叠为单栏；`j/k`、`r`、`e`、`#`、`/`、`c` 快捷键 |
 | 主流邮箱都能登 | OAuth2（Google、Microsoft 365）+ IMAP/SMTP（QQ、163、126、iCloud、Zoho、Fastmail、阿里云…）+ POP3 + Exchange EWS + 本机 Outlook（Simple MAPI） |
-| 新邮件自己出现 | 每个 IMAP 账号常驻一条 `IDLE` 长连接，服务器一有动静就同步并推给界面，新邮件弹系统通知 |
+| 新邮件自己出现 | 每个 IMAP 账号常驻一条 `IDLE` 长连接，Exchange 账号常驻一条 `StreamingSubscription` 长连接；服务器一有动静就同步并推给界面，新邮件弹系统通知 |
 | 几千封也不卡 | 会话复用 + 两阶段拉取（先元数据、后正文）+ `UIDVALIDITY` 增量游标；列表滚到底自动续拉更早的邮件 |
 | 邮件里的活会丢 | 待办提取：标题、负责人、截止日、优先级、出处，可导出 Markdown / ICS |
 | 长邮件串看不懂 | 一键摘要：核心结论、未决问题、截止时间、下一步动作，按线程缓存 15 分钟 |
@@ -130,7 +130,7 @@ node --test web/tests/to-command.test.mjs     # 前端 ↔ 后端 command 契约
 ## 已知限制
 
 - **MAPI/HTTP 未实现**（Outlook Anywhere 的二进制 RPC，没有经过审计的 Rust 实现）；Simple MAPI 只覆盖收件箱，且只支持与程序同位数的 Outlook。
-- **IDLE 只在 IMAP 上生效**。POP3 天生没有推送，EWS 也没做 `StreamingSubscription`。
+- **实时推送只覆盖 IMAP 与 EWS**：IMAP 用 `IDLE`，Exchange 用 `StreamingSubscription`（30 分钟长连接 + 续订）。POP3 天生没有推送。
 - **POP3 没有已读状态**，本地标记不回写服务器。
 - **附件上限 20 MB / 封**；原始报文按 48 MB 上限落盘。
 - **定时发送依赖应用在运行**（收进托盘不算退出）；发送失败不自动重试。

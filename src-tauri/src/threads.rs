@@ -159,6 +159,9 @@ mod tests {
             snooze_until: None,
             folder_role: "inbox".into(),
             flags_updated_at: None,
+            flagged_updated_at: None,
+            remote_id: String::new(),
+            change_key: String::new(),
         }
     }
 

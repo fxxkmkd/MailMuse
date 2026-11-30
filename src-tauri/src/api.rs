@@ -20,7 +20,7 @@ use crate::ai::{assist, providers as ai_providers};
 use crate::auth;
 use crate::error::{ApiError, ApiResult};
 use crate::mail::{accounts, ews, imap, mime, providers, smtp, sync};
-use crate::model::{Address, Message, Thread};
+use crate::model::{Account, Address, Message, Thread};
 use crate::query::SearchQuery;
 use crate::state::{AppState, PendingOauth, SignInPath};
 use crate::threads;
@@ -1416,8 +1416,10 @@ pub async fn create_account(
     body: accounts::NewAccount,
 ) -> ApiResult<Value> {
     let account = accounts::create(&state, body)?;
-    // New account: pick up IDLE / polling immediately instead of on the next restart.
+    // New account: pick up IDLE / EWS streaming / polling immediately instead of
+    // on the next restart.
     crate::mail::idle::ensure(state.inner());
+    crate::mail::ews_push::ensure(state.inner());
     crate::mail::poll::ensure(state.inner());
     Ok(account.to_public())
 }
@@ -1429,6 +1431,10 @@ pub async fn patch_account(
     body: Value,
 ) -> ApiResult<Value> {
     let account = accounts::update(&state, &id, body)?;
+    // The URL, password or transport may have changed; an existing streaming
+    // watcher is authenticated against the old settings and would keep failing
+    // until the process restarts.
+    crate::mail::ews_push::restart(state.inner(), &account.id);
     Ok(account.to_public())
 }
 
@@ -1437,6 +1443,10 @@ pub async fn delete_account(
     state: tauri::State<'_, Arc<AppState>>,
     id: String,
 ) -> ApiResult<Value> {
+    // Stop the watcher first: it holds a credential and would otherwise keep
+    // its subscription (and its socket) alive for up to 30 minutes after the
+    // account is gone.
+    crate::mail::ews_push::stop(state.inner(), &id);
     accounts::remove(&state, &id)?;
     Ok(json!({ "ok": true }))
 }
@@ -1936,70 +1946,89 @@ pub async fn set_flags(
         // Remote is best-effort by design: the UI has to respond immediately.
         // When it does not land, the local value is protected from a stale
         // server snapshot until the server confirms it (see
-        // `Message::flags_updated_at`).
+        // `Message::flags_updated_at` / `Message::flagged_updated_at`).
+        let transport = account.usable_transport().to_string();
         let mut remote_ok = true;
-        if account.usable_transport() == "imap" && (!add.is_empty() || !remove.is_empty()) {
-            match accounts::credential(&state, &account).await {
-                Ok(cred) => {
-                    // One SELECT + UID STORE per mailbox, not per message.
-                    let mut by_mailbox: std::collections::BTreeMap<String, Vec<u32>> =
-                        std::collections::BTreeMap::new();
-                    for message in &messages {
-                        by_mailbox
-                            .entry(message.mailbox.clone())
-                            .or_default()
-                            .push(message.uid);
-                    }
-                    for (mailbox, uids) in by_mailbox {
-                        let acc = account.clone();
-                        let credential = cred.clone();
-                        let add_owned: Vec<String> =
-                            add.iter().map(|s| s.to_string()).collect();
-                        let remove_owned: Vec<String> =
-                            remove.iter().map(|s| s.to_string()).collect();
-                        let result = tokio::task::spawn_blocking(move || {
-                            imap::store_flags_many(
-                                &acc,
-                                &credential,
-                                &mailbox,
-                                &uids,
-                                &add_owned.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                                &remove_owned.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                            )
-                        })
-                        .await;
-                        match result {
-                            Ok(Ok(())) => {}
-                            Ok(Err(err)) => {
-                                remote_ok = false;
-                                eprintln!("[flags] 服务器同步失败（本地已更新）: {err}");
-                            }
-                            Err(err) => {
-                                remote_ok = false;
-                                eprintln!("[flags] 服务器同步任务失败（本地已更新）: {err}");
+        if !add.is_empty() || !remove.is_empty() {
+            match transport.as_str() {
+                "imap" => match accounts::credential(&state, &account).await {
+                    Ok(cred) => {
+                        // One SELECT + UID STORE per mailbox, not per message.
+                        let mut by_mailbox: std::collections::BTreeMap<String, Vec<u32>> =
+                            std::collections::BTreeMap::new();
+                        for message in &messages {
+                            by_mailbox
+                                .entry(message.mailbox.clone())
+                                .or_default()
+                                .push(message.uid);
+                        }
+                        for (mailbox, uids) in by_mailbox {
+                            let acc = account.clone();
+                            let credential = cred.clone();
+                            let add_owned: Vec<String> =
+                                add.iter().map(|s| s.to_string()).collect();
+                            let remove_owned: Vec<String> =
+                                remove.iter().map(|s| s.to_string()).collect();
+                            let result = tokio::task::spawn_blocking(move || {
+                                imap::store_flags_many(
+                                    &acc,
+                                    &credential,
+                                    &mailbox,
+                                    &uids,
+                                    &add_owned.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                                    &remove_owned.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                                )
+                            })
+                            .await;
+                            match result {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    remote_ok = false;
+                                    eprintln!("[flags] 服务器同步失败（本地已更新）: {err}");
+                                }
+                                Err(err) => {
+                                    remote_ok = false;
+                                    eprintln!("[flags] 服务器同步任务失败（本地已更新）: {err}");
+                                }
                             }
                         }
                     }
+                    Err(err) => {
+                        remote_ok = false;
+                        eprintln!("[flags] 无法获取凭据（本地已更新）: {}", err.message);
+                    }
+                },
+                // Exchange: one `UpdateItem` per batch, and the ChangeKey the
+                // server returns is written back so the *next* write (star after
+                // read) does not hit ErrorIrresolvableConflict.
+                "ews" => {
+                    remote_ok = write_ews_flags(
+                        &state,
+                        &account,
+                        &mut messages,
+                        body.seen,
+                        body.flagged,
+                    )
+                    .await;
                 }
-                Err(err) => {
-                    remote_ok = false;
-                    eprintln!("[flags] 无法获取凭据（本地已更新）: {}", err.message);
-                }
+                // POP3 has no flags at all and MAPI's flag write is not
+                // implemented: the local value is the only truth, so the guard
+                // below keeps the next sync from resurrecting `unread`.
+                _ => remote_ok = false,
             }
-        } else if !add.is_empty() || !remove.is_empty() {
-            // POP3 has no flags and EWS/MAPI flag writes are not implemented:
-            // the local value is the only truth, so keep the guard instead of
-            // letting the next sync resurrect `unread`.
-            remote_ok = false;
         }
 
-        // Only a `seen` change may clear or refresh the guard: starring a
-        // message whose pending read has not reached the server must not
-        // re-open the door for the next poll to mark it unread again.
-        if body.seen.is_some() {
-            let guard_at = if remote_ok { None } else { Some(crate::util::now_ms()) };
-            for message in messages.iter_mut() {
+        // Each flag carries its own guard: a `seen` write may clear the read
+        // guard without touching the star, and vice versa. Sharing one field
+        // would let a star click pin `seen` for a day (or a failed read write
+        // pin a star), which is exactly the cross-talk this split avoids.
+        let guard_at = if remote_ok { None } else { Some(crate::util::now_ms()) };
+        for message in messages.iter_mut() {
+            if body.seen.is_some() {
                 message.flags_updated_at = guard_at;
+            }
+            if body.flagged.is_some() {
+                message.flagged_updated_at = guard_at;
             }
         }
         state
@@ -2037,6 +2066,124 @@ fn add_or_remove(on: bool, flag: &'static str, add: &mut Vec<&'static str>, remo
         remove.push(flag);
     }
 }
+
+/// `UpdateItem` accepts far more, but a batch this size keeps a single failed
+/// request from being an all-or-nothing event for a huge selection.
+const EWS_FLAG_BATCH: usize = 100;
+
+/// Write `seen` / `flagged` back to Exchange and refresh the stored
+/// `ChangeKey` for every item the server accepted.
+///
+/// The key is the whole point: `UpdateItem` is a compare-and-swap, so the key
+/// that comes back from one write must be the key the next write sends.
+/// Otherwise starring a message and then reading it fails with
+/// `ErrorIrresolvableConflict` — the second write is rejected as stale.
+///
+/// Returns `true` only when every writable message landed. A `false` keeps the
+/// local value under a guard so the next sync cannot undo the click, which is
+/// the same contract the IMAP path has.
+async fn write_ews_flags(
+    state: &Arc<AppState>,
+    account: &Account,
+    messages: &mut [Message],
+    seen: Option<bool>,
+    flagged: Option<bool>,
+) -> bool {
+    let cred = match accounts::credential(state, account).await {
+        Ok(cred) => cred,
+        Err(err) => {
+            eprintln!("[flags] EWS 凭据不可用（本地已更新）: {}", err.message);
+            return false;
+        }
+    };
+    let http = state.http();
+    let mut all_ok = true;
+
+    // Rows stored before `remote_id` existed cannot be addressed by id. The
+    // next sync fills it in (see `persist`), so the click is local-only today
+    // and write-through from tomorrow — better than guessing an id.
+    let writable: Vec<usize> = (0..messages.len())
+        .filter(|index| messages[*index].has_remote_ref())
+        .collect();
+    if writable.len() < messages.len() {
+        all_ok = false;
+        crate::trace::log(&format!(
+            "[flags] {} 封邮件缺少 EWS ItemId，本次仅本地生效（下次同步后自动补齐）",
+            messages.len() - writable.len()
+        ));
+    }
+
+    for batch in writable.chunks(EWS_FLAG_BATCH) {
+        let mut pending: Vec<usize> = batch.to_vec();
+        // Two attempts: the second one runs only for items whose key had
+        // rotated underneath us, and starts from a key re-read off the server.
+        for attempt in 0..2 {
+            if pending.is_empty() {
+                break;
+            }
+            let updates: Vec<ews::FlagUpdate> = pending
+                .iter()
+                .map(|index| ews::FlagUpdate {
+                    item_id: messages[*index].remote_id.clone(),
+                    change_key: messages[*index].change_key.clone(),
+                    seen,
+                    flagged,
+                })
+                .collect();
+            let results = match ews::update_items(&http, account, &cred, &updates).await {
+                Ok(results) => results,
+                Err(err) => {
+                    all_ok = false;
+                    eprintln!("[flags] EWS 回写失败（本地已更新）: {err}");
+                    break;
+                }
+            };
+
+            let mut retry: Vec<usize> = Vec::new();
+            for (slot, result) in pending.iter().copied().zip(results) {
+                if result.ok() {
+                    let row = &mut messages[slot];
+                    if !result.item_id.is_empty() {
+                        row.remote_id = result.item_id;
+                    }
+                    if !result.change_key.is_empty() {
+                        row.change_key = result.change_key;
+                    }
+                } else if attempt == 0 && result.conflict() {
+                    // The item changed elsewhere (Outlook, OWA, a rule). Retrying
+                    // with the key we already know is stale would fail again.
+                    retry.push(slot);
+                } else {
+                    all_ok = false;
+                    eprintln!("[flags] EWS 回写失败（本地已更新）: {}", result.error);
+                }
+            }
+
+            if attempt == 0 && !retry.is_empty() {
+                let mut fresh = Vec::with_capacity(retry.len());
+                for slot in retry {
+                    match ews::get_item_ref(&http, account, &cred, &messages[slot].remote_id).await {
+                        Ok((id, key)) => {
+                            messages[slot].remote_id = id;
+                            messages[slot].change_key = key;
+                            fresh.push(slot);
+                        }
+                        Err(err) => {
+                            all_ok = false;
+                            eprintln!("[flags] 无法刷新 EWS ChangeKey（本地已更新）: {err}");
+                        }
+                    }
+                }
+                pending = fresh;
+                continue;
+            }
+            break;
+        }
+    }
+
+    all_ok
+}
+
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2229,16 +2376,28 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
         accounts::credential(state, &account).await?
     };
 
+    // Exchange accounts send through `CreateItem` by default: the server files
+    // its own copy and the item keeps a real `ItemId`, so the Sent row can be
+    // starred/read back later. SMTP is only used when the account was created
+    // with an explicit relay (a custom `smtp.host`), which is the one case where
+    // the user has said "send through this server instead".
+    let send_via_smtp = transport != "ews" || !account.smtp.host.trim().is_empty();
+    let mut sent_ref: Option<ews::SentRef> = None;
+
     let outcome: Result<String, String> = if transport == "mapi" {
         let acc = account.clone();
         let mail = outgoing.clone();
         tokio::task::spawn_blocking(move || crate::mail::mapi::send(&acc, &mail))
             .await
             .map_err(|e| ApiError::upstream(e.to_string()))?
-    } else if transport == "ews" {
-        ews::send(&state.http(), &account, &cred, &outgoing)
-            .await
-            .map(|_| "EWS: 已提交发送".to_string())
+    } else if transport == "ews" && !send_via_smtp {
+        match ews::send(&state.http_send(), &account, &cred, &outgoing).await {
+            Ok(reference) => {
+                sent_ref = Some(reference);
+                Ok("EWS: 已通过 CreateItem 提交并保存到「已发送」".to_string())
+            }
+            Err(err) => Err(err),
+        }
     } else {
         let acc = account.clone();
         let mail = outgoing.clone();
@@ -2290,6 +2449,12 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
         snooze_until: None,
         folder_role: "sent".into(),
         flags_updated_at: None,
+        flagged_updated_at: None,
+        // EWS returns the id of the copy it filed into Sent Items. Keeping it
+        // (plus the change key) means starring or re-reading that row from the
+        // UI writes back to the real item instead of falling back to local-only.
+        remote_id: sent_ref.as_ref().map(|r| r.item_id.clone()).unwrap_or_default(),
+        change_key: sent_ref.as_ref().map(|r| r.change_key.clone()).unwrap_or_default(),
     };
     let _ = state.store.messages.put(sent);
 
@@ -2630,6 +2795,9 @@ pub async fn put_settings(
     // Same for the proxy: a corrected address takes effect on the next
     // request, no restart required.
     state.reload_http();
+    // 实时收信 can be switched off; that has to close the EWS sockets now, not
+    // on the next launch.
+    crate::mail::ews_push::apply_settings(state.inner());
     Ok(view)
 }
 
@@ -3897,6 +4065,9 @@ mod list_filter_tests {
             snooze_until: None,
             folder_role: role.into(),
             flags_updated_at: None,
+            flagged_updated_at: None,
+            remote_id: String::new(),
+            change_key: String::new(),
         }
     }
 

@@ -24,7 +24,7 @@
 
 **QQ / 163 / 126 / iCloud / 自定义**：设置 → 账号与协议 → 选择服务商（会自动填好服务器与端口）→ 填邮箱 + **客户端授权码**（不是登录密码）→ 添加账号。163/126 登录后会先发 `ID` 命令，避免 `Unsafe Login` 报错。
 
-**Exchange（EWS）**：服务商选 `Exchange Server (EWS)`，填 `https://mail.corp.com/EWS/Exchange.asmx` + 域账号密码。走 SOAP + Basic 认证，同步时请求 `IncludeMimeContent`，HTML 正文、附件与线程关系都来自原始报文。
+**Exchange（EWS）**：服务商选 `Exchange Server (EWS)`，填 `https://mail.corp.com/EWS/Exchange.asmx` + 域账号密码。走 SOAP + Basic 认证，同步时请求 `IncludeMimeContent` 与 `item:Flag`，HTML 正文、附件、线程关系与星标都来自服务器；发信走 `CreateItem`（服务器自己存一份到「已发送」），新邮件靠 `StreamingSubscription` 长连接推送。
 
 **本机 Outlook（MAPI）**：服务商选「本机 Outlook（MAPI）」，**不用填服务器、也不用填密码**——认证走 Outlook 已有的配置文件。
 

@@ -38,6 +38,15 @@ pub struct AppState {
     pub events: tokio::sync::broadcast::Sender<serde_json::Value>,
     /// Accounts that already have an IDLE watcher running.
     pub idle_accounts: Mutex<HashSet<String>>,
+    /// EWS streaming watchers, one per account, holding the cancel signal.
+    /// Separate from `idle_accounts` because a watcher also has to be *stopped*
+    /// on delete / transport change, which a `HashSet` cannot express.
+    pub ews_push: Mutex<HashMap<String, Arc<crate::mail::ews_push::PushStop>>>,
+    /// Accounts whose EWS streaming subscription is currently established.
+    /// The poller reads this to fall back to its normal cadence when streaming
+    /// is unavailable (an on-prem server that refuses `Subscribe`), and to a
+    /// slow safety cadence when it is not.
+    streaming_live: Mutex<HashSet<String>>,
     /// One mutex per account id, serialising OAuth token refresh. Without this,
     /// two concurrent requests that both find the access token expired would
     /// each call the provider's refresh endpoint; providers that rotate the
@@ -206,6 +215,8 @@ impl AppState {
             started_at: Instant::now(),
             events,
             idle_accounts: Mutex::new(HashSet::new()),
+            ews_push: Mutex::new(HashMap::new()),
+            streaming_live: Mutex::new(HashSet::new()),
             refresh_locks: Mutex::new(HashMap::new()),
             sync_locks: Mutex::new(HashMap::new()),
             foreground: std::sync::atomic::AtomicBool::new(true),
@@ -225,6 +236,74 @@ impl AppState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// A client for the EWS streaming long-poll.
+    ///
+    /// The shared client times out after 120 s, which would kill every
+    /// `GetStreamingEvents` request long before Exchange answers it (the
+    /// server holds the connection for 30 minutes). A separate client also
+    /// keeps a stalled stream from occupying a shared pool slot. It still
+    /// follows the configured proxy and the same TLS settings — only the read
+    /// timeout differs.
+    pub fn http_streaming(&self) -> reqwest::Client {
+        // 35 minutes: the server's own hold is 30, and the answer may only
+        // arrive after a full hold plus a slow round trip.
+        self.http_with_timeout(std::time::Duration::from_secs(35 * 60))
+    }
+
+    /// A client for an upload-shaped EWS call (`CreateItem` with attachments).
+    ///
+    /// A 20 MB attachment is ~27 MB of base64 in one SOAP body; on a 2 Mbit/s
+    /// uplink that alone is nearly two minutes, so the shared 120 s budget would
+    /// abort a send that is still progressing.
+    pub fn http_send(&self) -> reqwest::Client {
+        self.http_with_timeout(std::time::Duration::from_secs(5 * 60))
+    }
+
+    /// Build a client that differs from the shared one only in its timeout.
+    fn http_with_timeout(&self, timeout: std::time::Duration) -> reqwest::Client {
+        let proxy = {
+            let guard = self.settings.read().unwrap_or_else(|e| e.into_inner());
+            crate::proxy::resolve(&guard.get().network)
+        };
+        let mut builder = reqwest::Client::builder()
+            .user_agent(format!(
+                "MailMuse/{} (+https://github.com/fxxkmkd/MailMuse)",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .timeout(timeout)
+            .connect_timeout(std::time::Duration::from_secs(30));
+        if let Some(spec) = proxy {
+            // A malformed proxy URL keeps the fallback below rather than losing
+            // the request entirely.
+            if let Ok(route) = reqwest::Proxy::all(spec.url()) {
+                builder = builder.proxy(route);
+            }
+        }
+        builder.build().unwrap_or_else(|err| {
+            crate::trace::log(&format!(
+                "http | 专用客户端构建失败，回退共享客户端（120s 超时）: {err}"
+            ));
+            self.http()
+        })
+    }
+
+    /// Record whether an account currently holds a live streaming subscription.
+    pub fn set_streaming_live(&self, account_id: &str, live: bool) {
+        let mut set = self.streaming_live.lock().unwrap_or_else(|e| e.into_inner());
+        if live {
+            set.insert(account_id.to_string());
+        } else {
+            set.remove(account_id);
+        }
+    }
+
+    pub fn is_streaming_live(&self, account_id: &str) -> bool {
+        self.streaming_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(account_id)
     }
 
     /// Re-resolve the proxy from the just-saved settings and swap the HTTP

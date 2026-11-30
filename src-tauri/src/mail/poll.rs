@@ -1,16 +1,19 @@
 //! Adaptive background polling for transports without a push channel.
 //!
-//! IMAP accounts get IDLE (see [`crate::mail::idle`]); POP3, EWS and MAPI have
+//! IMAP accounts get IDLE (see [`crate::mail::idle`]) and EWS accounts get a
+//! streaming subscription (see [`crate::mail::ews_push`]); POP3 and MAPI have
 //! nothing equivalent, so a per-account task polls on a schedule that tracks
 //! how much attention the user is giving the app:
 //!
 //! * foreground (or within three minutes of sending a mail): **20 s**
 //! * background / tray-resident: **45 s**
+//! * EWS with a live streaming subscription: **5 min** (safety net only)
 //!
-//! Both are well inside the one-minute delivery budget. Each account runs in
-//! its own task — one slow server can never delay another account's mail —
-//! and every sync is serialised per account through the same guard the manual
-//! refresh uses, so a poll and a user click can never interleave.
+//! Both live cadences are well inside the one-minute delivery budget. Each
+//! account runs in its own task — one slow server can never delay another
+//! account's mail — and every sync is serialised per account through the same
+//! guard the manual refresh uses, so a poll and a user click can never
+//! interleave.
 //!
 //! Window focus is wired up in `lib.rs`: regaining focus flips
 //! [`AppState::foreground`] and triggers an immediate concurrent sync of all
@@ -27,6 +30,13 @@ const FAST_INTERVAL: Duration = Duration::from_secs(20);
 /// Tray-resident cadence. The requirement is "within a minute": the interval
 /// plus one sync round-trip must stay comfortably below that.
 const SLOW_INTERVAL: Duration = Duration::from_secs(45);
+/// Safety net for an EWS account whose streaming subscription is live.
+///
+/// Streaming delivers in milliseconds, so the poll is only there to catch the
+/// case where the server silently stops delivering (an appliance that buffers
+/// the connection, a proxy that answers 200 and closes). Five minutes bounds how
+/// long a lost event can hide without competing with the stream.
+const STREAMING_SAFETY_INTERVAL: Duration = Duration::from_secs(300);
 
 /// How many accounts may fetch at the same time during a focus-triggered
 /// "sync everything" burst.
@@ -80,7 +90,13 @@ async fn run(state: Arc<AppState>, account_id: String) {
         if !needs_polling(&state, &account_id) {
             return;
         }
-        let interval = if state.fast_poll_window() {
+        // An EWS account with a live streaming subscription is already being
+        // pushed to; polling it every 20 s as well would double the SOAP traffic
+        // for no latency gain. It keeps a slow safety tick instead — and falls
+        // straight back to the normal cadence the moment streaming stops.
+        let interval = if state.is_streaming_live(&account_id) {
+            STREAMING_SAFETY_INTERVAL
+        } else if state.fast_poll_window() {
             FAST_INTERVAL
         } else {
             SLOW_INTERVAL

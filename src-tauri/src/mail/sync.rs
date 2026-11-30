@@ -30,13 +30,51 @@ use crate::state::AppState;
 use crate::store::Store;
 use crate::util::now_iso;
 
+/// Server-side identity for transports whose item id is opaque (EWS).
+///
+/// IMAP and POP3 address a message by its `uid`, so they leave this empty. EWS
+/// needs the literal `ItemId` *and* its current `ChangeKey` to write a flag
+/// back, and neither can be recovered from the hashed `uid`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteRef {
+    pub id: String,
+    pub change_key: String,
+}
+
 /// One remote row: a message body when it was downloaded, or flags only for a
 /// UID whose body the local store already holds.
 ///
 /// `parsed == None` is what makes a routine re-sync cheap: the server still
 /// reports the flags, so `\Seen` and moves keep flowing in, but nothing is
 /// transferred beyond the metadata that was already read in phase 1.
-pub type RemoteRow = (u32, Flags, Option<mime::Parsed>);
+pub struct RemoteRow {
+    pub uid: u32,
+    pub flags: Flags,
+    pub parsed: Option<mime::Parsed>,
+    /// Present when the transport write-back needs an opaque id (EWS).
+    pub remote: Option<RemoteRef>,
+}
+
+impl RemoteRow {
+    /// A row whose body came down with this fetch.
+    pub fn body(uid: u32, flags: Flags, parsed: mime::Parsed) -> Self {
+        Self { uid, flags, parsed: Some(parsed), remote: None }
+    }
+
+    /// A row that only refreshes flags: the body is already in the store.
+    pub fn flags_only(uid: u32, flags: Flags) -> Self {
+        Self { uid, flags, parsed: None, remote: None }
+    }
+
+    /// Attach the EWS identity so a later star/read can be written back.
+    pub fn with_remote(mut self, id: &str, change_key: &str) -> Self {
+        if !id.is_empty() {
+            self.remote = Some(RemoteRef { id: id.to_string(), change_key: change_key.to_string() });
+        }
+        self
+    }
+}
+
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -193,7 +231,7 @@ pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResu
 
     let remote = rows
         .into_iter()
-        .map(|m| (m.uid, m.flags, Some(m.parsed)))
+        .map(|m| RemoteRow::body(m.uid, m.flags, m.parsed))
         .collect::<Vec<_>>();
     let report = ingest_remote(state.clone(), account_id, "INBOX", remote).await?;
     if uid_validity != 0 {
@@ -380,17 +418,21 @@ async fn fetch_role(
                 // different `id` on every sync and was duplicated in the store.
                 // A stable hash of the immutable item id is the right key.
                 let uid = stable_uid(&item.item_id);
-                match bodies.get(&item.item_id) {
-                    Some(full) => {
-                        converted.push((uid, ews::flags_for(full), Some(ews::to_parsed(full))))
-                    }
+                let full = bodies.get(&item.item_id);
+                let row = match full {
+                    Some(full) => RemoteRow::body(uid, ews::flags_for(full), ews::to_parsed(full)),
                     None if known.contains(&uid) => {
-                        converted.push((uid, ews::flags_for(item), None))
+                        RemoteRow::flags_only(uid, ews::flags_for(item))
                     }
                     // GetItem failed for a brand-new item: keep the row with the
                     // header-only shape so the list still shows it.
-                    None => converted.push((uid, ews::flags_for(item), Some(ews::to_parsed(item)))),
-                }
+                    None => RemoteRow::body(uid, ews::flags_for(item), ews::to_parsed(item)),
+                };
+                // `FindItem` already returned the id and ChangeKey; the
+                // `GetItem` copy is newer when it exists (and is required when
+                // the header response omitted it).
+                let source = full.filter(|f| !f.change_key.is_empty()).unwrap_or(item);
+                converted.push(row.with_remote(&source.item_id, &source.change_key));
             }
             Ok((converted, items.len() as u32, name.to_string()))
         }
@@ -414,13 +456,13 @@ async fn fetch_role(
                 .into_iter()
                 .enumerate()
                 .map(|(index, parsed)| {
-                    (
+                    RemoteRow::body(
                         index as u32 + 1,
                         Flags {
                             seen: false,
                             ..Default::default()
                         },
-                        Some(parsed),
+                        parsed,
                     )
                 })
                 .collect::<Vec<_>>();
@@ -438,7 +480,7 @@ async fn fetch_role(
             let total = fetched.len() as u32;
             let converted = fetched
                 .into_iter()
-                .map(|r| (r.uid, r.flags, Some(r.parsed)))
+                .map(|r| RemoteRow::body(r.uid, r.flags, r.parsed))
                 .collect::<Vec<_>>();
             Ok((converted, total, "INBOX".to_string()))
         }
@@ -522,7 +564,10 @@ async fn finish_window(
     let rows = window
         .rows
         .iter()
-        .map(|row| (row.uid, row.flags, bodies.remove(&row.uid)))
+        .map(|row| match bodies.remove(&row.uid) {
+            Some(parsed) => RemoteRow::body(row.uid, row.flags, parsed),
+            None => RemoteRow::flags_only(row.uid, row.flags),
+        })
         .collect::<Vec<_>>();
 
     // Record the cursor: this window's newest UID plus the validity it was read
@@ -680,7 +725,7 @@ pub async fn backfill(state: Arc<AppState>, account_id: &str, folder: &str) -> A
             &mailbox_for_persist,
             &persisted_role,
             rows.into_iter()
-                .map(|m| (m.uid, m.flags, Some(m.parsed)))
+                .map(|m| RemoteRow::body(m.uid, m.flags, m.parsed))
                 .collect(),
         )
     })
@@ -854,42 +899,87 @@ fn stable_uid(id: &str) -> u32 {
 /// another device (read there → mark unread here) is not blocked forever.
 const LOCAL_FLAG_GRACE_MS: i64 = 24 * 60 * 60 * 1000;
 
+/// How much authority a server snapshot has over the local row.
+///
+/// `writable` says the transport can push a flag change back; without it the
+/// local value is the only truth and a `seen: false` snapshot must never win.
+/// `star_is_authoritative` additionally says the snapshot's *star* can be
+/// trusted: EWS returns an exact tri-state `FlagStatus` for every item, whereas
+/// IMAP servers routinely fail to round-trip `\Flagged`, which is why a local
+/// star is kept there even when the server omits it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlagAuthority {
+    pub writable: bool,
+    pub star_is_authoritative: bool,
+}
+
+impl FlagAuthority {
+    pub const fn read_only() -> Self {
+        Self { writable: false, star_is_authoritative: false }
+    }
+
+    pub fn for_transport(transport: &str) -> Self {
+        match transport {
+            "imap" => Self { writable: true, star_is_authoritative: false },
+            "ews" => Self { writable: true, star_is_authoritative: true },
+            // POP3 has no flags; MAPI's flag write is not implemented.
+            _ => Self::read_only(),
+        }
+    }
+}
+
 /// Merge one remote flag snapshot into the row we already have.
 ///
-/// Returns the flags to persist and the `flags_updated_at` guard for the new
-/// row. The rules:
+/// Returns the flags to persist plus the two guards (`seen`, `flagged`) for the
+/// new row. The rules:
 ///
-/// * a local star (`flagged`) is never dropped — many IMAP servers do not
-///   round-trip `\Flagged`;
 /// * a local `seen` whose remote write has not landed outranks the snapshot,
 ///   otherwise the next poll re-marks read mail unread (the bouncing badge);
+/// * the star has its own guard, so starring a message never extends the read
+///   guard (and vice versa);
 /// * once the server agrees, the guard is dropped so genuine changes made on
 ///   another device still flow in;
-/// * transports that cannot write flags (POP3, EWS, MAPI today) keep the local
-///   value indefinitely: their snapshots are not authoritative for `seen`.
+/// * transports that cannot write flags keep the local value indefinitely;
+/// * a local star survives an IMAP snapshot that drops `\Flagged`, but not an
+///   authoritative EWS one — otherwise un-starring on a phone would be undone
+///   by the next sync here.
 fn merge_flags(
     remote: Flags,
     existing: Option<&Message>,
     now: i64,
-    remote_can_write_flags: bool,
-) -> (Flags, Option<i64>) {
+    authority: FlagAuthority,
+) -> (Flags, Option<i64>, Option<i64>) {
     let mut merged = remote;
     let Some(old) = existing else {
-        return (merged, None);
+        return (merged, None, None);
     };
 
-    merged.flagged = merged.flagged || old.flags.flagged;
     merged.answered = merged.answered || old.flags.answered;
 
+    let mut seen_guard = None;
     if let Some(at) = old.flags_updated_at {
-        let fresh = !remote_can_write_flags || now.saturating_sub(at) < LOCAL_FLAG_GRACE_MS;
+        let fresh = !authority.writable || now.saturating_sub(at) < LOCAL_FLAG_GRACE_MS;
         if fresh && remote.seen != old.flags.seen {
             merged.seen = old.flags.seen;
-            return (merged, Some(at));
+            seen_guard = Some(at);
         }
     }
-    (merged, None)
+
+    let mut star_guard = None;
+    let pending_star = old.flagged_updated_at.is_some_and(|at| {
+        let fresh = !authority.writable || now.saturating_sub(at) < LOCAL_FLAG_GRACE_MS;
+        fresh && remote.flagged != old.flags.flagged
+    });
+    if pending_star {
+        merged.flagged = old.flags.flagged;
+        star_guard = old.flagged_updated_at;
+    } else if old.flags.flagged && !authority.star_is_authoritative {
+        merged.flagged = true;
+    }
+
+    (merged, seen_guard, star_guard)
 }
+
 
 fn persist(
     state: &AppState,
@@ -901,18 +991,22 @@ fn persist(
     let store: &Store = &state.store;
     let mut new_count = 0usize;
     let mut batch: Vec<Message> = Vec::with_capacity(remote.len());
-    // Only IMAP (and, through it, the IDLE path) can write flags back. POP3 has
-    // no flags at all and EWS/MAPI flag writes are not implemented, so for
-    // those transports the server's `seen: false` is not authoritative and a
-    // local read must stay read.
-    let remote_can_write_flags = store
+    // Which snapshot may override a local flag depends on the transport: IMAP
+    // and EWS can write flags back, POP3/MAPI cannot. See [`FlagAuthority`].
+    let authority = store
         .accounts
         .get(account_id)
-        .map(|a| a.usable_transport() == "imap")
-        .unwrap_or(false);
+        .map(|a| FlagAuthority::for_transport(a.usable_transport()))
+        .unwrap_or_else(FlagAuthority::read_only);
     let now = crate::util::now_ms();
 
-    for (uid, flags, parsed) in remote {
+    for row in remote {
+        let RemoteRow {
+            uid,
+            flags,
+            parsed,
+            remote,
+        } = row;
         let id = format!("{account_id}::{mailbox}::{uid}");
         let existing = store.messages.get(&id);
 
@@ -925,14 +1019,24 @@ fn persist(
             let Some(old) = existing else {
                 continue;
             };
-            let (merged_flags, flags_updated_at) =
-                merge_flags(flags, Some(&old), now, remote_can_write_flags);
+            let (merged_flags, flags_updated_at, flagged_updated_at) =
+                merge_flags(flags, Some(&old), now, authority);
             let mut row = old;
             row.flags = merged_flags;
             row.flags_updated_at = flags_updated_at;
+            row.flagged_updated_at = flagged_updated_at;
             // The message may have been filed into this folder by another
             // client; the role has to follow or the sidebar counts it wrongly.
             row.folder_role = role.to_string();
+            // Self-heal rows written before `remote_id` existed (or by a build
+            // that did not store it): without it, a star on an Exchange account
+            // can only be applied locally.
+            if let Some(reference) = remote.as_ref() {
+                if row.remote_id.is_empty() || !reference.change_key.is_empty() {
+                    row.remote_id = reference.id.clone();
+                    row.change_key = reference.change_key.clone();
+                }
+            }
             batch.push(row);
             continue;
         };
@@ -946,12 +1050,28 @@ fn persist(
             let _ = crate::blob::save(&state.data_dir, &id, raw);
         }
 
-        let (merged_flags, flags_updated_at) =
-            merge_flags(flags, existing.as_ref(), now, remote_can_write_flags);
+        let (merged_flags, flags_updated_at, flagged_updated_at) =
+            merge_flags(flags, existing.as_ref(), now, authority);
         let (labels, snooze) = match &existing {
             Some(old) => (old.labels.clone(), old.snooze_until.clone()),
             None => (Vec::new(), None),
         };
+        // Keep whatever this fetch did not provide (IMAP/POP3 never send an
+        // id, and an EWS header response may omit the key) instead of erasing a
+        // value that still works.
+        let previous = existing.as_ref();
+        let remote_id = remote
+            .as_ref()
+            .map(|reference| reference.id.clone())
+            .filter(|id| !id.is_empty())
+            .or_else(|| previous.map(|old| old.remote_id.clone()))
+            .unwrap_or_default();
+        let change_key = remote
+            .as_ref()
+            .map(|reference| reference.change_key.clone())
+            .filter(|key| !key.is_empty())
+            .or_else(|| previous.map(|old| old.change_key.clone()))
+            .unwrap_or_default();
 
         batch.push(Message {
             id,
@@ -978,6 +1098,9 @@ fn persist(
             snooze_until: snooze,
             folder_role: role.to_string(),
             flags_updated_at,
+            flagged_updated_at,
+            remote_id,
+            change_key,
         });
     }
 
@@ -1067,7 +1190,19 @@ mod tests {
             snooze_until: None,
             folder_role: "inbox".into(),
             flags_updated_at: guard,
+            flagged_updated_at: None,
+            remote_id: String::new(),
+            change_key: String::new(),
         }
+    }
+
+    /// Snapshot authority for the transport each test is about.
+    fn imap() -> FlagAuthority {
+        FlagAuthority::for_transport("imap")
+    }
+
+    fn ews() -> FlagAuthority {
+        FlagAuthority::for_transport("ews")
     }
 
     /// The reported bug: read a message, the next incremental fetch still says
@@ -1076,8 +1211,8 @@ mod tests {
     #[test]
     fn a_local_read_survives_a_stale_remote_snapshot() {
         let now = 1_000_000;
-        let (flags, guard) =
-            merge_flags(Flags::default(), Some(&row(true, Some(now - 5_000))), now, true);
+        let (flags, guard, _) =
+            merge_flags(Flags::default(), Some(&row(true, Some(now - 5_000))), now, imap());
         assert!(flags.seen, "local read must outrank an unconfirmed snapshot");
         assert_eq!(guard, Some(now - 5_000), "the guard must stay until it lands");
     }
@@ -1086,17 +1221,18 @@ mod tests {
     fn the_guard_clears_when_the_server_agrees_or_the_grace_ends() {
         let now = 1_000_000;
         let confirmed = Flags { seen: true, ..Default::default() };
-        let (flags, guard) = merge_flags(confirmed, Some(&row(true, Some(now - 5_000))), now, true);
+        let (flags, guard, _) =
+            merge_flags(confirmed, Some(&row(true, Some(now - 5_000))), now, imap());
         assert!(flags.seen);
         assert_eq!(guard, None, "remote caught up: stop overriding it");
 
         // Past the grace window and still unconfirmed → remote wins again, so a
         // change made on another device is not blocked forever.
-        let (flags, guard) = merge_flags(
+        let (flags, guard, _) = merge_flags(
             Flags::default(),
             Some(&row(true, Some(now - LOCAL_FLAG_GRACE_MS - 1))),
             now,
-            true,
+            imap(),
         );
         assert!(!flags.seen);
         assert_eq!(guard, None);
@@ -1104,17 +1240,83 @@ mod tests {
 
     #[test]
     fn transports_that_cannot_write_flags_keep_the_local_value() {
-        let (flags, guard) = merge_flags(Flags::default(), Some(&row(true, Some(1))), 1_000_000, false);
-        assert!(flags.seen, "POP3/EWS/MAPI snapshots are not authoritative for seen");
+        let (flags, guard, _) = merge_flags(
+            Flags::default(),
+            Some(&row(true, Some(1))),
+            1_000_000,
+            FlagAuthority::read_only(),
+        );
+        assert!(flags.seen, "POP3/MAPI snapshots are not authoritative for seen");
         assert_eq!(guard, Some(1));
     }
 
     #[test]
-    fn a_local_star_is_never_dropped() {
+    fn an_imap_snapshot_does_not_drop_a_local_star() {
+        // Plenty of IMAP servers never echo `\Flagged` back; dropping the star
+        // on their word would lose it on every sync.
         let mut old = row(true, None);
         old.flags.flagged = true;
-        let (flags, _) = merge_flags(Flags { seen: true, ..Default::default() }, Some(&old), 1_000_000, true);
+        let (flags, _, _) = merge_flags(
+            Flags { seen: true, ..Default::default() },
+            Some(&old),
+            1_000_000,
+            imap(),
+        );
         assert!(flags.flagged);
+    }
+
+    #[test]
+    fn an_ews_snapshot_can_unstar_because_the_server_is_authoritative() {
+        // Un-starred on a phone: EWS returns a real `NotFlagged`, and the local
+        // row has no pending write, so the change has to come through.
+        let mut old = row(true, None);
+        old.flags.flagged = true;
+        let (flags, _, star_guard) = merge_flags(
+            Flags { seen: true, ..Default::default() },
+            Some(&old),
+            1_000_000,
+            ews(),
+        );
+        assert!(!flags.flagged);
+        assert_eq!(star_guard, None);
+    }
+
+    #[test]
+    fn a_pending_unstar_is_not_resurrected_by_a_stale_ews_snapshot() {
+        // The user un-starred here and the UpdateItem did not land, so the
+        // server still reports Flagged. The star must stay off.
+        let now = 1_000_000;
+        let mut old = row(true, None);
+        old.flags.flagged = false;
+        old.flagged_updated_at = Some(now - 3_000);
+        let (flags, _, star_guard) = merge_flags(
+            Flags { seen: true, flagged: true, ..Default::default() },
+            Some(&old),
+            now,
+            ews(),
+        );
+        assert!(!flags.flagged, "the local un-star must win until it lands");
+        assert_eq!(star_guard, Some(now - 3_000));
+    }
+
+    #[test]
+    fn starring_does_not_extend_the_read_guard() {
+        // A star write must not pin `seen` for a day: the two guards are
+        // independent on purpose. Here the read is still pending (guard set)
+        // while the star already landed.
+        let now = 1_000_000;
+        let mut old = row(true, Some(now - 1_000));
+        old.flags.flagged = true;
+        let (flags, seen_guard, star_guard) = merge_flags(
+            Flags { seen: false, flagged: true, ..Default::default() },
+            Some(&old),
+            now,
+            ews(),
+        );
+        assert!(flags.seen, "the pending local read still outranks the snapshot");
+        assert_eq!(seen_guard, Some(now - 1_000));
+        assert!(flags.flagged);
+        assert_eq!(star_guard, None, "the star has its own guard, already cleared");
     }
 
     fn window(uids: &[u32]) -> imap::Window {

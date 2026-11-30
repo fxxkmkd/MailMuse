@@ -118,9 +118,12 @@ pub fn run() {
             // `MAPILogon` 会弹出「没有关联的电子邮件程序」系统警告框。改为仅在
             // 用户手动测试 / 添加 MAPI 账号时惰性探测（见 mapi::ensure_probed）。
 
-            // Hold an IDLE connection per IMAP account so new mail arrives on
-            // its own; poll POP3/EWS accounts on the adaptive schedule.
+            // Hold an IDLE connection per IMAP account and a streaming
+            // subscription per EWS account so new mail arrives on its own;
+            // poll POP3/EWS accounts on the adaptive schedule (a slow safety
+            // tick for EWS while its stream is up).
             crate::mail::idle::ensure(&state);
+            crate::mail::ews_push::ensure(&state);
             crate::mail::poll::ensure(&state);
 
             // Deliver anything queued with "定时发送", including messages that
@@ -309,6 +312,11 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 });
             }
             TRAY_QUIT => {
+                // Release every EWS subscription before the process goes away.
+                // Closing the window only hides to the tray, so this is the one
+                // deliberate shutdown path a user can trigger.
+                let state = app.state::<std::sync::Arc<AppState>>();
+                crate::mail::ews_push::stop_all(state.inner());
                 app.exit(0);
             }
             _ => {}

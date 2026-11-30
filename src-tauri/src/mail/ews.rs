@@ -1,13 +1,27 @@
 //! Exchange Web Services (SOAP) transport.
 //!
 //! Covers what a mail client actually needs from EWS: list a folder, read item
-//! bodies, send a message. Auth is Basic (on-prem Exchange) or Bearer (O365 with
-//! the EWS scope). MAPI/HTTP is **not** implemented — it is a binary RPC protocol
-//! and no audited Rust implementation exists; EWS is the supported Exchange path.
+//! bodies, flip `IsRead`/`FlagStatus` back to the server, send through
+//! `CreateItem`, and hold a `StreamingSubscription` so new mail does not have
+//! to wait for the poller. Auth is Basic (on-prem Exchange) or Bearer (O365
+//! with the EWS scope). MAPI/HTTP is **not** implemented — it is a binary RPC
+//! protocol and no audited Rust implementation exists; EWS is the supported
+//! Exchange path.
+//!
+//! Two EWS behaviours shape the code below:
+//!
+//! * `UpdateItem` is a compare-and-swap on `ChangeKey`. Every successful write
+//!   returns a new key, and the next write with the old one fails with
+//!   `ErrorIrresolvableConflict`. So the key is parsed out of *every* response
+//!   and persisted by the caller — see [`UpdateResult::change_key`].
+//! * A streaming connection is pinned to one back-end by the load balancer, so
+//!   the `Set-Cookie` handed out by `Subscribe` must be replayed verbatim on
+//!   `GetStreamingEvents`; otherwise the cluster routes the follow-up to a node
+//!   that has never heard of the subscription. [`Subscription::cookies`] carries
+//!   them, and no `cookie_store` feature is needed.
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use serde_json::json;
 
 use crate::mail::imap::Credential;
 use crate::mail::mime::{Outgoing, Parsed};
@@ -18,9 +32,14 @@ const NS_SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 const NS_T: &str = "http://schemas.microsoft.com/exchange/services/2006/types";
 const NS_M: &str = "http://schemas.microsoft.com/exchange/services/2006/messages";
 
+/// One item as EWS describes it.
 #[derive(Debug, Default, Clone)]
 pub struct EwsItem {
     pub item_id: String,
+    /// Needed by `UpdateItem` for its optimistic-concurrency check; ignoring it
+    /// is what produces `ErrorIrresolvableConflict` on the *second* write to a
+    /// message (star, then read).
+    pub change_key: String,
     pub subject: String,
     pub from_name: String,
     pub from_email: String,
@@ -28,8 +47,23 @@ pub struct EwsItem {
     pub body: String,
     pub has_attachments: bool,
     pub is_read: bool,
+    /// Raw `item:Flag/FlagStatus` — `Flagged`, `NotFlagged` or `Complete`.
+    /// `None` when the server omitted the element (an unflagged item).
+    pub flag_status: Option<String>,
     /// Full RFC 822 bytes when the server returned `MimeContent`.
     pub mime: Option<Vec<u8>>,
+}
+
+impl EwsItem {
+    pub fn flagged(&self) -> bool {
+        is_flagged(self.flag_status.as_deref())
+    }
+}
+
+/// EWS reports a star as a tri-state. Only `Flagged` means "starred": `Complete`
+/// is a finished follow-up flag, and `NotFlagged`/missing is no flag at all.
+fn is_flagged(status: Option<&str>) -> bool {
+    status.is_some_and(|s| s.trim().eq_ignore_ascii_case("Flagged"))
 }
 
 fn endpoint(acc: &Account) -> Result<String, String> {
@@ -44,38 +78,76 @@ fn envelope(body: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <soap:Envelope xmlns:soap="{NS_SOAP}" xmlns:t="{NS_T}" xmlns:m="{NS_M}">
-  <soap:Header><t:RequestServerVersion Version="Exchange2013"/></soap:Header>
+  <soap:Header><t:RequestServerVersion Version="Exchange2013_SP1"/></soap:Header>
   <soap:Body>{body}</soap:Body>
 </soap:Envelope>"#
     )
 }
 
-async fn call(http: &reqwest::Client, acc: &Account, cred: &Credential, body: &str) -> Result<String, String> {
-    let url = endpoint(acc)?;
-    let payload = envelope(body);
-    let mut req = http
-        .post(&url)
+/// Attach the credential. Kept in one place so every call — including the
+/// long-lived streaming one — authenticates identically.
+fn authed(
+    req: reqwest::RequestBuilder,
+    acc: &Account,
+    cred: &Credential,
+) -> reqwest::RequestBuilder {
+    let req = req
         .header("Content-Type", "text/xml; charset=utf-8")
-        .header("Accept", "text/xml")
-        .body(payload);
-    req = match cred {
-        Credential::Password(p) => req.basic_auth(if acc.username.is_empty() { &acc.email } else { &acc.username }, Some(p)),
+        .header("Accept", "text/xml");
+    match cred {
+        Credential::Password(p) => req.basic_auth(
+            if acc.username.is_empty() {
+                &acc.email
+            } else {
+                &acc.username
+            },
+            Some(p),
+        ),
         Credential::OAuth(t) => req.bearer_auth(t),
-    };
+    }
+}
 
-    let res = req.send().await.map_err(|e| format!("EWS 请求失败: {e}"))?;
+/// One SOAP round trip, without interpreting the response.
+///
+/// Streaming needs the headers (`Set-Cookie`) and the raw body, so this returns
+/// the response untouched and [`call`] layers the error handling on top.
+async fn post(
+    http: &reqwest::Client,
+    acc: &Account,
+    cred: &Credential,
+    body: &str,
+) -> Result<reqwest::Response, String> {
+    let url = endpoint(acc)?;
+    let req = authed(http.post(&url), acc, cred).body(envelope(body));
+    req.send().await.map_err(|e| format!("EWS 请求失败: {e}"))
+}
+
+async fn call(
+    http: &reqwest::Client,
+    acc: &Account,
+    cred: &Credential,
+    body: &str,
+) -> Result<String, String> {
+    let res = post(http, acc, cred, body).await?;
     let status = res.status();
     let text = res.text().await.unwrap_or_default();
     if !status.is_success() {
-        let detail = first_tag_text(&text, "MessageText").unwrap_or_else(|| text.chars().take(300).collect());
-        return Err(format!("EWS 返回 {status}: {detail}"));
+        let detail = fault_message(&text).unwrap_or_else(|| text.chars().take(300).collect());
+        return Err(format!("EWS 返回 {status}: {}", with_code(&text, detail)));
     }
-    if let Some(err) = first_tag_text(&text, "MessageText") {
-        if text.contains("ResponseClass=\"Error\"") || text.contains("ResponseClass='Error'") {
-            return Err(format!("EWS 错误: {err}"));
-        }
+    if let Some(detail) = fault_message(&text) {
+        return Err(format!("EWS 错误: {}", with_code(&text, detail)));
     }
     Ok(text)
+}
+
+/// `ErrorInvalidPropertySet: The property …` — the code is what callers match
+/// on (the message text is localised by some servers), so both are kept.
+fn with_code(xml: &str, message: String) -> String {
+    match first_tag_text(xml, "ResponseCode") {
+        Some(code) if !code.eq_ignore_ascii_case("NoError") => format!("{code}: {message}"),
+        _ => message,
+    }
 }
 
 fn distinguished_folder(role: &str) -> &'static str {
@@ -99,6 +171,7 @@ pub fn find_items_body(role: &str, limit: u32) -> String {
           <t:FieldURI FieldURI="item:Subject"/>
           <t:FieldURI FieldURI="item:DateTimeReceived"/>
           <t:FieldURI FieldURI="item:HasAttachments"/>
+          <t:FieldURI FieldURI="item:Flag"/>
           <t:FieldURI FieldURI="message:IsRead"/>
           <t:FieldURI FieldURI="message:From"/>
         </t:AdditionalProperties>
@@ -126,6 +199,8 @@ pub fn get_items_body(ids: &[String]) -> String {
           <t:FieldURI FieldURI="item:DateTimeReceived"/>
           <t:FieldURI FieldURI="item:Body"/>
           <t:FieldURI FieldURI="item:HasAttachments"/>
+          <t:FieldURI FieldURI="item:Flag"/>
+          <t:FieldURI FieldURI="message:IsRead"/>
           <t:FieldURI FieldURI="message:From"/>
         </t:AdditionalProperties>
       </m:ItemShape>
@@ -161,42 +236,150 @@ pub async fn get_items(
     Ok(parse_get_items(&xml))
 }
 
+/// Re-read one item's identity (id + fresh `ChangeKey`) without pulling a body.
+///
+/// Used when a write failed with `ErrorIrresolvableConflict`: the key rotated
+/// underneath us (Outlook moved the item, a rule touched it), so the retry has
+/// to start from the server's current key.
+pub async fn get_item_ref(
+    http: &reqwest::Client,
+    acc: &Account,
+    cred: &Credential,
+    id: &str,
+) -> Result<(String, String), String> {
+    let xml = call(http, acc, cred, &get_items_body(&[id.to_string()])).await?;
+    parse_get_items(&xml)
+        .into_iter()
+        .next()
+        .map(|item| (item.item_id, item.change_key))
+        .filter(|(id, _)| !id.is_empty())
+        .ok_or_else(|| "EWS 没有返回该邮件的 ItemId".to_string())
+}
+
 pub async fn test(http: &reqwest::Client, acc: &Account, cred: &Credential) -> Result<(), String> {
     let items = find_items(http, acc, cred, "inbox", 1).await?;
     let _ = items;
     Ok(())
 }
 
-/// Send via CreateItem with `SendAndSaveCopy`.
-pub async fn send(http: &reqwest::Client, acc: &Account, cred: &Credential, outgoing: &Outgoing) -> Result<(), String> {
-    let to = outgoing
-        .to
-        .iter()
-        .map(|a| recipient_xml("ToRecipients", a))
-        .collect::<Vec<_>>()
-        .join("");
-    let cc = outgoing
-        .cc
-        .iter()
-        .map(|a| recipient_xml("CcRecipients", a))
-        .collect::<Vec<_>>()
-        .join("");
+/* --------------------------------------------------------------------- send */
 
-    let body = format!(
+/// The copy Exchange filed into Sent Items, so the local row can keep writing
+/// back (star/read) to the real item instead of a fabricated id.
+#[derive(Debug, Default, Clone)]
+pub struct SentRef {
+    pub item_id: String,
+    pub change_key: String,
+}
+
+/// Send one message through `CreateItem`, using the same RFC 822 bytes the SMTP
+/// path would put on the wire.
+///
+/// `MimeContent` is the faithful path: the existing renderer already sets the
+/// correct `Date`, `Message-ID`, `In-Reply-To`, `References`, multipart
+/// alternative bodies and base64 attachments, so Exchange files exactly the
+/// message the user composed. A server that rejects the property (a few
+/// on-prem builds with a restricted schema) gets a structured fallback built
+/// from the same `Outgoing` value.
+pub async fn send(
+    http: &reqwest::Client,
+    acc: &Account,
+    cred: &Credential,
+    outgoing: &Outgoing,
+) -> Result<SentRef, String> {
+    let raw = crate::mail::mime::render_for_ews(outgoing);
+    match call(http, acc, cred, &create_item_mime_body(&raw)).await {
+        Ok(xml) => parse_sent_ref(&xml),
+        Err(err) if mime_content_unsupported(&err) => {
+            crate::trace::log(&format!("ews | MimeContent 被拒，改用结构化 CreateItem: {err}"));
+            let xml = call(http, acc, cred, &create_item_structured_body(outgoing)).await?;
+            parse_sent_ref(&xml)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// `SendAndSaveCopy` + an explicit `SavedItemFolderId` is what makes Exchange
+/// file its own copy: no `Append` round trip, and the Sent Items copy is
+/// identical to what the recipients received.
+pub fn create_item_mime_body(raw: &[u8]) -> String {
+    format!(
         r#"<m:CreateItem MessageDisposition="SendAndSaveCopy">
+      <m:SavedItemFolderId><t:DistinguishedFolderId Id="sentitems"/></m:SavedItemFolderId>
+      <m:Items>
+        <t:Message>
+          <t:MimeContent CharacterSet="UTF-8">{}</t:MimeContent>
+        </t:Message>
+      </m:Items>
+    </m:CreateItem>"#,
+        crate::util::b64(raw)
+    )
+}
+
+/// Fallback shape: every property spelled out, including attachments.
+///
+/// Threading headers cannot be set through `InternetMessageHeaders` on create,
+/// so a reply sent through this path does not link back to its parent — which
+/// is why it is only used when `MimeContent` is refused.
+pub fn create_item_structured_body(outgoing: &Outgoing) -> String {
+    let recipients = |tag: &str, list: &[Address]| -> String {
+        if list.is_empty() {
+            return String::new();
+        }
+        list.iter()
+            .map(|a| recipient_xml(tag, a))
+            .collect::<Vec<_>>()
+            .join("")
+    };
+    let body_type = if outgoing.html.is_some() { "HTML" } else { "Text" };
+    let body_text = outgoing.html.clone().unwrap_or_else(|| outgoing.text.clone());
+    let attachments = if outgoing.attachments.is_empty() {
+        String::new()
+    } else {
+        let files = outgoing
+            .attachments
+            .iter()
+            .map(|a| {
+                format!(
+                    r#"<t:FileAttachment><t:Name>{}</t:Name><t:ContentType>{}</t:ContentType><t:Content>{}</t:Content></t:FileAttachment>"#,
+                    xml_escape(&a.filename),
+                    xml_escape(&a.mime),
+                    crate::util::b64(&a.data)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        format!("<t:Attachments>{files}</t:Attachments>")
+    };
+    format!(
+        r#"<m:CreateItem MessageDisposition="SendAndSaveCopy">
+      <m:SavedItemFolderId><t:DistinguishedFolderId Id="sentitems"/></m:SavedItemFolderId>
       <m:Items>
         <t:Message>
           <t:Subject>{}</t:Subject>
-          <t:Body BodyType="Text">{}</t:Body>
-          {to}{cc}
+          <t:Body BodyType="{body_type}">{}</t:Body>
+          {}{}{}{}
         </t:Message>
       </m:Items>
     </m:CreateItem>"#,
         xml_escape(&outgoing.subject),
-        xml_escape(&outgoing.text)
-    );
-    call(http, acc, cred, &body).await?;
-    Ok(())
+        xml_escape(&body_text),
+        recipients("ToRecipients", &outgoing.to),
+        recipients("CcRecipients", &outgoing.cc),
+        recipients("BccRecipients", &outgoing.bcc),
+        attachments
+    )
+}
+
+/// Whether the failure means "this server will not take MimeContent", as
+/// opposed to a real problem (auth, mailbox full, bad recipient) that a second
+/// request would only repeat.
+fn mime_content_unsupported(err: &str) -> bool {
+    let lowered = err.to_ascii_lowercase();
+    lowered.contains("mimecontent")
+        || lowered.contains("errorinvalidpropertyset")
+        || lowered.contains("errorinvalidpropertyrequest")
+        || lowered.contains("errorschemavalidation")
 }
 
 fn recipient_xml(tag: &str, addr: &Address) -> String {
@@ -205,6 +388,409 @@ fn recipient_xml(tag: &str, addr: &Address) -> String {
         xml_escape(&addr.name),
         xml_escape(&addr.email)
     )
+}
+
+/* ------------------------------------------------------------------- update */
+
+/// One property write against one item.
+///
+/// `seen` and `flagged` are `Option` because the two flags are independent: a
+/// single click on the star must not send an `IsRead` element at all (which
+/// would resurrect a read state the user changed elsewhere).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlagUpdate {
+    pub item_id: String,
+    pub change_key: String,
+    pub seen: Option<bool>,
+    pub flagged: Option<bool>,
+}
+
+/// Result for one [`FlagUpdate`], index-aligned with the request.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateResult {
+    pub item_id: String,
+    /// New `ChangeKey` on success — the caller must persist it.
+    pub change_key: String,
+    /// Empty on success, otherwise the server's `MessageText`/code.
+    pub error: String,
+}
+
+impl UpdateResult {
+    pub fn ok(&self) -> bool {
+        self.error.is_empty()
+    }
+
+    /// The retryable case: someone else changed the item, so our key is stale.
+    pub fn conflict(&self) -> bool {
+        let lowered = self.error.to_ascii_lowercase();
+        lowered.contains("errorirresolvableconflict")
+            || lowered.contains("errorinvalidchangekey")
+            || lowered.contains("change key")
+    }
+}
+
+pub fn update_items_body(updates: &[FlagUpdate]) -> String {
+    let changes = updates
+        .iter()
+        .map(|u| {
+            let mut fields = String::new();
+            if let Some(seen) = u.seen {
+                fields.push_str(&format!(
+                    r#"<t:SetItemField><t:FieldURI FieldURI="message:IsRead"/><t:Message><t:IsRead>{seen}</t:IsRead></t:Message></t:SetItemField>"#
+                ));
+            }
+            if let Some(flagged) = u.flagged {
+                // `NotFlagged` rather than an empty `<t:Flag/>`: Exchange treats
+                // a missing FlagStatus as "unchanged" on some builds.
+                let status = if flagged { "Flagged" } else { "NotFlagged" };
+                fields.push_str(&format!(
+                    r#"<t:SetItemField><t:FieldURI FieldURI="item:Flag"/><t:Message><t:Flag><t:FlagStatus>{status}</t:FlagStatus></t:Flag></t:Message></t:SetItemField>"#
+                ));
+            }
+            // An empty `ChangeKey=""` is not the same as omitting the attribute:
+            // EWS reads a present-but-empty key as a mismatch. A row whose key we
+            // never received sends the id alone, which `AlwaysOverwrite` accepts.
+            let key_attr = if u.change_key.is_empty() {
+                String::new()
+            } else {
+                format!(r#" ChangeKey="{}""#, xml_escape(&u.change_key))
+            };
+            format!(
+                r#"<t:ItemChange><t:ItemId Id="{}"{key_attr}/><t:Updates>{fields}</t:Updates></t:ItemChange>"#,
+                xml_escape(&u.item_id)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+
+    format!(
+        r#"<m:UpdateItem MessageDisposition="SaveOnly" ConflictResolution="AlwaysOverwrite">
+      <m:ItemChanges>{changes}</m:ItemChanges>
+    </m:UpdateItem>"#
+    )
+}
+
+/// Write `IsRead` / `FlagStatus` back for a batch of items.
+///
+/// Partial success is normal (one item was moved in Outlook a second ago), so
+/// this returns one result per request instead of failing the whole batch: the
+/// caller keeps the writes that landed and retries the ones that did not.
+pub async fn update_items(
+    http: &reqwest::Client,
+    acc: &Account,
+    cred: &Credential,
+    updates: &[FlagUpdate],
+) -> Result<Vec<UpdateResult>, String> {
+    if updates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let xml = call(http, acc, cred, &update_items_body(updates)).await?;
+    let parsed = parse_response_messages(&xml);
+    Ok(updates
+        .iter()
+        .enumerate()
+        .map(|(index, request)| {
+            let response = parsed.get(index);
+            UpdateResult {
+                item_id: response
+                    .and_then(|r| r.item_id.clone())
+                    .unwrap_or_else(|| request.item_id.clone()),
+                change_key: response.and_then(|r| r.change_key.clone()).unwrap_or_default(),
+                error: response
+                    .map(|r| r.error.clone())
+                    .unwrap_or_else(|| "EWS 没有返回该条目的处理结果".to_string()),
+            }
+        })
+        .collect())
+}
+
+/* -------------------------------------------------------------- streaming */
+
+/// A live streaming subscription: the id, the watermark to resume from, and the
+/// load-balancer cookies that pin follow-up requests to the same back end.
+#[derive(Debug, Default, Clone)]
+pub struct Subscription {
+    pub id: String,
+    pub watermark: String,
+    pub cookies: Vec<String>,
+}
+
+pub fn subscribe_body() -> String {
+    r#"<m:Subscribe>
+      <m:StreamingSubscriptionRequest>
+        <t:FolderIds><t:DistinguishedFolderId Id="inbox"/></t:FolderIds>
+        <t:EventTypes>
+          <t:EventType>NewMailEvent</t:EventType>
+          <t:EventType>CreatedEvent</t:EventType>
+          <t:EventType>ModifiedEvent</t:EventType>
+          <t:EventType>DeletedEvent</t:EventType>
+          <t:EventType>MovedEvent</t:EventType>
+        </t:EventTypes>
+      </m:StreamingSubscriptionRequest>
+    </m:Subscribe>"#
+        .to_string()
+}
+
+pub fn get_streaming_events_body(subscription_id: &str, timeout_minutes: u32) -> String {
+    format!(
+        r#"<m:GetStreamingEvents>
+      <m:SubscriptionIds><t:SubscriptionId>{}</t:SubscriptionId></m:SubscriptionIds>
+      <m:ConnectionTimeout>{timeout_minutes}</m:ConnectionTimeout>
+    </m:GetStreamingEvents>"#,
+        xml_escape(subscription_id)
+    )
+}
+
+pub fn unsubscribe_body(subscription_id: &str) -> String {
+    format!(
+        r#"<m:Unsubscribe><m:SubscriptionId>{}</m:SubscriptionId></m:Unsubscribe>"#,
+        xml_escape(subscription_id)
+    )
+}
+
+/// Register a streaming subscription for the inbox.
+///
+/// `Set-Cookie` is captured here rather than through a cookie jar: the client
+/// used for streaming is built specifically for it, and replaying the header
+/// makes the affinity explicit (and testable) instead of implicit.
+pub async fn subscribe(
+    http: &reqwest::Client,
+    acc: &Account,
+    cred: &Credential,
+) -> Result<Subscription, String> {
+    let res = post(http, acc, cred, &subscribe_body()).await?;
+    let status = res.status();
+    let cookies = res
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(cookie_pair)
+        .collect::<Vec<_>>();
+    let text = res.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail = fault_message(&text).unwrap_or_else(|| text.chars().take(300).collect());
+        return Err(format!("EWS 订阅失败: {detail}"));
+    }
+    if let Some(detail) = fault_message(&text) {
+        return Err(format!("EWS 订阅失败: {detail}"));
+    }
+    let id = first_tag_text(&text, "SubscriptionId")
+        .ok_or_else(|| "EWS 订阅响应里没有 SubscriptionId".to_string())?;
+    let watermark = first_tag_text(&text, "Watermark").unwrap_or_default();
+    Ok(Subscription { id, watermark, cookies })
+}
+
+/// Fire the long-poll. The caller streams the body; this only issues it.
+///
+/// `timeout_minutes` is the server-side hold time; the HTTP client must allow
+/// strictly more than that or the request dies just before the server answers.
+pub async fn get_streaming_events(
+    http: &reqwest::Client,
+    acc: &Account,
+    cred: &Credential,
+    subscription_id: &str,
+    timeout_minutes: u32,
+    cookies: &[String],
+) -> Result<reqwest::Response, String> {
+    let url = endpoint(acc)?;
+    let mut req = authed(http.post(&url), acc, cred)
+        .body(envelope(&get_streaming_events_body(subscription_id, timeout_minutes)));
+    if !cookies.is_empty() {
+        req = req.header("Cookie", cookies.join("; "));
+    }
+    req.send().await.map_err(|e| format!("EWS 推送连接失败: {e}"))
+}
+
+/// Best-effort: a subscription left behind also expires server-side, but
+/// releasing it immediately is what keeps a deleted account from holding a
+/// server slot for half an hour.
+pub async fn unsubscribe(
+    http: &reqwest::Client,
+    acc: &Account,
+    cred: &Credential,
+    subscription_id: &str,
+) {
+    let _ = call(http, acc, cred, &unsubscribe_body(subscription_id)).await;
+}
+
+/// What one `GetStreamingEvents` frame carried.
+#[derive(Debug, Default, Clone)]
+pub struct StreamBatch {
+    /// Event element names seen in this frame, e.g. `NewMailEvent`.
+    pub events: Vec<String>,
+    pub watermark: String,
+    pub more_events: bool,
+    /// `OK`, `Closed`, or empty when the frame carried no status element.
+    pub connection_status: String,
+    /// The server no longer knows this subscription: resubscribe.
+    pub subscription_gone: bool,
+    /// The response was a SOAP fault (any kind), so the body may be truncated
+    /// mid-frame.
+    pub fault: bool,
+}
+
+impl StreamBatch {
+    /// True when the frame is worth an incremental sync.
+    pub fn has_events(&self) -> bool {
+        !self.events.is_empty()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.connection_status.eq_ignore_ascii_case("Closed")
+    }
+}
+
+/// Reassembles `</soap:Envelope>`-delimited frames out of an HTTP chunk stream.
+///
+/// Exchange answers a streaming request with several complete SOAP documents in
+/// one response body, and a chunk boundary can fall anywhere — including inside
+/// a tag. Buffering and cutting on the closing tag is the only reliable split;
+/// parsing per chunk would fail on most real responses.
+#[derive(Debug, Default)]
+pub struct StreamSplitter {
+    buffer: Vec<u8>,
+    /// Give up on a response that never terminates (a broken proxy that keeps
+    /// the socket open and sends garbage): the watcher reconnects instead of
+    /// growing without bound.
+    max_bytes: usize,
+}
+
+impl StreamSplitter {
+    pub fn new() -> Self {
+        Self {
+            buffer: Vec::new(),
+            max_bytes: 8 * 1024 * 1024,
+        }
+    }
+
+    /// Append a chunk, return every complete envelope it finished.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.buffer.extend_from_slice(chunk);
+        let mut frames = Vec::new();
+        while let Some(end) = envelope_end(&self.buffer) {
+            let frame: Vec<u8> = self.buffer.drain(..end).collect();
+            if let Ok(text) = String::from_utf8(frame) {
+                frames.push(text);
+            }
+        }
+        if self.buffer.len() > self.max_bytes {
+            self.buffer.clear();
+        }
+        frames
+    }
+
+    /// Bytes waiting for the rest of their envelope.
+    pub fn pending(&self) -> usize {
+        self.buffer.len()
+    }
+}
+
+fn envelope_end(buffer: &[u8]) -> Option<usize> {
+    const CLOSERS: [&[u8]; 3] = [b"</soap:Envelope>", b"</SOAP-ENV:Envelope>", b"</Envelope>"];
+    CLOSERS
+        .iter()
+        .filter_map(|closer| {
+            buffer
+                .windows(closer.len())
+                .position(|window| window.eq_ignore_ascii_case(closer))
+                .map(|position| position + closer.len())
+        })
+        .min()
+}
+
+/// Interpret one streaming frame.
+///
+/// The event element names are read from the XML rather than matched as text so
+/// a subject line containing "NewMailEvent" cannot trigger a sync.
+pub fn parse_stream_batch(xml: &str) -> StreamBatch {
+    let mut reader = Reader::from_str(xml);
+    reader.trim_text(true);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut batch = StreamBatch::default();
+    let mut field: Option<String> = None;
+    let mut text_buf = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = local_name(&e);
+                if is_event_element(&name) {
+                    batch.events.push(name.clone());
+                }
+                field = Some(name);
+                text_buf.clear();
+            }
+            Ok(Event::Empty(e)) => {
+                let name = local_name(&e);
+                if is_event_element(&name) {
+                    batch.events.push(name);
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if field.is_some() {
+                    text_buf.push_str(&t.unescape().unwrap_or_default());
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = local_name_end(&e);
+                let text = text_buf.trim().to_string();
+                match name.as_str() {
+                    "Watermark" if !text.is_empty() => batch.watermark = text,
+                    "MoreEvents" => batch.more_events = text.eq_ignore_ascii_case("true"),
+                    "ConnectionStatus" if !text.is_empty() => batch.connection_status = text,
+                    "ResponseCode" => {
+                        let lowered = text.to_ascii_lowercase();
+                        if lowered.contains("errorsubscriptionnotfound")
+                            || lowered.contains("errorinvalidsubscription")
+                        {
+                            batch.subscription_gone = true;
+                        }
+                        if lowered.contains("errortimeoutexpired") {
+                            // The hold time elapsed with nothing to report:
+                            // nothing is wrong, just reconnect.
+                            batch.connection_status = "Closed".into();
+                        }
+                    }
+                    "MessageText" => batch.fault = true,
+                    _ => {}
+                }
+                field = None;
+                text_buf.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => {
+                // A malformed frame still carries usable event names above.
+                batch.fault = true;
+                break;
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    // Deduplicate: one notification can repeat the same event kind, and the
+    // caller only needs to know *that* something moved.
+    batch.events.sort();
+    batch.events.dedup();
+    batch
+}
+
+fn is_event_element(name: &str) -> bool {
+    matches!(
+        name,
+        "NewMailEvent" | "CreatedEvent" | "ModifiedEvent" | "DeletedEvent" | "MovedEvent"
+            | "CopiedEvent"
+    )
+}
+
+/// `exchangecookie=abc; path=/; HttpOnly` → `exchangecookie=abc`.
+fn cookie_pair(header: &str) -> Option<String> {
+    let pair = header.split(';').next()?.trim();
+    if pair.is_empty() || !pair.contains('=') {
+        return None;
+    }
+    Some(pair.to_string())
 }
 
 /* ------------------------------------------------------------------ parsing */
@@ -224,6 +810,16 @@ fn attr(e: &quick_xml::events::BytesStart<'_>, want: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// `ItemId` carries both halves of an item's identity; every parser needs them.
+fn read_item_id(e: &quick_xml::events::BytesStart<'_>, item: &mut EwsItem) {
+    if let Some(id) = attr(e, "Id") {
+        item.item_id = id;
+    }
+    if let Some(key) = attr(e, "ChangeKey") {
+        item.change_key = key;
+    }
 }
 
 fn parse_find_items(xml: &str) -> Vec<EwsItem> {
@@ -246,9 +842,7 @@ fn parse_find_items(xml: &str) -> Vec<EwsItem> {
                     current = Some(EwsItem::default());
                 } else if name == "ItemId" {
                     if let Some(item) = current.as_mut() {
-                        if let Some(id) = attr(&e, "Id") {
-                            item.item_id = id;
-                        }
+                        read_item_id(&e, item);
                     }
                 } else if current.is_some() {
                     field = Some(name);
@@ -257,9 +851,7 @@ fn parse_find_items(xml: &str) -> Vec<EwsItem> {
             Ok(Event::Empty(e)) => {
                 if local_name(&e) == "ItemId" {
                     if let Some(item) = current.as_mut() {
-                        if let Some(id) = attr(&e, "Id") {
-                            item.item_id = id;
-                        }
+                        read_item_id(&e, item);
                     }
                 }
             }
@@ -272,6 +864,7 @@ fn parse_find_items(xml: &str) -> Vec<EwsItem> {
                         "Name" => item.from_name = text,
                         "EmailAddress" => item.from_email = text,
                         "IsRead" => item.is_read = text.eq_ignore_ascii_case("true"),
+                        "FlagStatus" => item.flag_status = Some(text),
                         "MimeContent" => mime_buf.push_str(&text),
                         _ => {}
                     }
@@ -327,9 +920,7 @@ fn parse_get_items(xml: &str) -> Vec<EwsItem> {
                     current = Some(EwsItem::default());
                 } else if name == "ItemId" {
                     if let Some(item) = current.as_mut() {
-                        if let Some(id) = attr(&e, "Id") {
-                            item.item_id = id;
-                        }
+                        read_item_id(&e, item);
                     }
                 } else if current.is_some() {
                     field = Some(name);
@@ -338,9 +929,7 @@ fn parse_get_items(xml: &str) -> Vec<EwsItem> {
             Ok(Event::Empty(e)) => {
                 if local_name(&e) == "ItemId" {
                     if let Some(item) = current.as_mut() {
-                        if let Some(id) = attr(&e, "Id") {
-                            item.item_id = id;
-                        }
+                        read_item_id(&e, item);
                     }
                 }
             }
@@ -354,6 +943,7 @@ fn parse_get_items(xml: &str) -> Vec<EwsItem> {
                         "Name" => item.from_name = text,
                         "EmailAddress" => item.from_email = text,
                         "IsRead" => item.is_read = text.eq_ignore_ascii_case("true"),
+                        "FlagStatus" => item.flag_status = Some(text),
                         "MimeContent" => mime_buf.push_str(&text),
                         _ => {}
                     }
@@ -385,27 +975,157 @@ fn parse_get_items(xml: &str) -> Vec<EwsItem> {
     items
 }
 
+/// One `<m:*ResponseMessage>`: its class, the returned `ItemId`, and any error.
+#[derive(Debug, Default, Clone)]
+struct ResponseMessage {
+    success: bool,
+    item_id: Option<String>,
+    change_key: Option<String>,
+    error: String,
+}
+
+/// Parse the `ResponseMessages` block shared by `CreateItem`, `UpdateItem` and
+/// `Subscribe`.
+///
+/// `UpdateItem` returns one entry per `ItemChange`, in request order, and an
+/// error entry carries no `ItemId` — so callers pair by index, not by id.
+fn parse_response_messages(xml: &str) -> Vec<ResponseMessage> {
+    let mut reader = Reader::from_str(xml);
+    reader.trim_text(true);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut out: Vec<ResponseMessage> = Vec::new();
+    let mut current: Option<ResponseMessage> = None;
+    let mut field: Option<String> = None;
+    let mut code = String::new();
+    let mut message = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = local_name(&e);
+                if name.ends_with("ResponseMessage") {
+                    let class = attr(&e, "ResponseClass").unwrap_or_default();
+                    current = Some(ResponseMessage {
+                        success: class.eq_ignore_ascii_case("Success"),
+                        ..Default::default()
+                    });
+                    code.clear();
+                    message.clear();
+                } else if name == "ItemId" {
+                    if let Some(row) = current.as_mut() {
+                        row.item_id = attr(&e, "Id");
+                        row.change_key = attr(&e, "ChangeKey");
+                    }
+                } else if current.is_some() {
+                    field = Some(name);
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if local_name(&e) == "ItemId" {
+                    if let Some(row) = current.as_mut() {
+                        if row.item_id.is_none() {
+                            row.item_id = attr(&e, "Id");
+                            row.change_key = attr(&e, "ChangeKey");
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if let Some(f) = field.as_deref() {
+                    let text = t.unescape().unwrap_or_default().to_string();
+                    match f {
+                        "ResponseCode" => code.push_str(text.trim()),
+                        "MessageText" => message.push_str(text.trim()),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = local_name_end(&e);
+                if name.ends_with("ResponseMessage") {
+                    if let Some(mut row) = current.take() {
+                        if !row.success {
+                            row.error = if !message.is_empty() {
+                                message.clone()
+                            } else if !code.is_empty() {
+                                code.clone()
+                            } else {
+                                "EWS 返回了错误但没有说明原因".to_string()
+                            };
+                        }
+                        out.push(row);
+                    }
+                }
+                field = None;
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    out
+}
+
+fn parse_sent_ref(xml: &str) -> Result<SentRef, String> {
+    let rows = parse_response_messages(xml);
+    let Some(row) = rows.first() else {
+        return Err("EWS 没有返回 CreateItem 的处理结果".to_string());
+    };
+    if !row.error.is_empty() {
+        return Err(format!("EWS 发信失败: {}", row.error));
+    }
+    Ok(SentRef {
+        item_id: row.item_id.clone().unwrap_or_default(),
+        change_key: row.change_key.clone().unwrap_or_default(),
+    })
+}
+
 fn normalize_datetime(raw: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(raw)
         .map(|d| d.with_timezone(&chrono::Utc).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         .unwrap_or_else(|_| now_iso())
 }
 
+/// First `MessageText` of an EWS **error** response, if any.
+///
+/// EWS writes failures as `ResponseClass="Error"` plus a `MessageText`; a
+/// success response never has one, so the presence of the element is enough.
+fn fault_message(xml: &str) -> Option<String> {
+    if !xml.contains("ResponseClass=\"Error\"") && !xml.contains("ResponseClass='Error'") {
+        return None;
+    }
+    let text = first_tag_text(xml, "MessageText")
+        .or_else(|| first_tag_text(xml, "ResponseCode"))
+        .unwrap_or_else(|| "EWS 返回了未说明的协议错误".to_string());
+    Some(text)
+}
+
+/// Text of the first `<tag>` / `<ns:tag>` element, prefix-agnostic.
+///
+/// The old implementation searched for the literal `<MessageText`, which never
+/// matches EWS's `<m:MessageText>`: every protocol error fell back to a raw XML
+/// dump. Matching on the *local* name fixes that for every prefix a server picks.
 fn first_tag_text(xml: &str, tag: &str) -> Option<String> {
-    // Match the specific closing tag `</{tag}` rather than the first `</` in
-    // the body: an EWS error response can carry a MessageText whose text
-    // contains `</` (e.g. an echoed XML fragment), which would truncate the
-    // message prematurely.
-    let open = format!("<{tag}");
-    let start = xml.find(&open)?;
-    let after = xml[start..].find('>')? + start + 1;
-    let close = format!("</{tag}");
-    let end = xml[after..].find(&close)? + after;
-    let text = xml[after..end].trim();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text.to_string())
+    let mut reader = Reader::from_str(xml);
+    reader.trim_text(true);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut want = false;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) if local_name(&e) == tag => want = true,
+            Ok(Event::Text(t)) if want => {
+                let text = t.unescape().unwrap_or_default().trim().to_string();
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+            Ok(Event::End(e)) if local_name_end(&e) == tag => want = false,
+            Ok(Event::Eof) | Err(_) => return None,
+            _ => {}
+        }
+        buf.clear();
     }
 }
 
@@ -458,15 +1178,318 @@ pub fn to_parsed(item: &EwsItem) -> Parsed {
     }
 }
 
-#[allow(dead_code)]
-pub fn capabilities_note() -> serde_json::Value {
-    json!({
-        "ews": true,
-        "mapi": false,
-        "note": "MAPI/HTTP 未实现：它是二进制 RPC 协议，EWS 是 Exchange 的官方 SOAP 替代。"
-    })
+pub fn flags_for(item: &EwsItem) -> Flags {
+    Flags { seen: item.is_read, flagged: item.flagged(), ..Default::default() }
 }
 
-pub fn flags_for(item: &EwsItem) -> Flags {
-    Flags { seen: item.is_read, ..Default::default() }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_response(flag: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?>
+<s:Envelope xmlns:s="{NS_SOAP}"><s:Body>
+<m:FindItemResponse xmlns:m="{NS_M}" xmlns:t="{NS_T}">
+  <m:ResponseMessages><m:FindItemResponseMessage ResponseClass="Success">
+    <m:ResponseCode>NoError</m:ResponseCode>
+    <m:RootFolder><t:Items>
+      <t:Message>
+        <t:ItemId Id="AAMkAD==" ChangeKey="CQAAABY="/>
+        <t:Subject>Quarterly</t:Subject>
+        <t:DateTimeReceived>2026-11-30T09:15:00Z</t:DateTimeReceived>
+        <t:IsRead>false</t:IsRead>
+        <t:Flag><t:FlagStatus>{flag}</t:FlagStatus></t:Flag>
+      </t:Message>
+    </t:Items></m:RootFolder>
+  </m:FindItemResponseMessage></m:ResponseMessages>
+</m:FindItemResponse></s:Body></s:Envelope>"#
+        )
+    }
+
+    fn assert_well_formed(xml: &str) {
+        // `check_end_names` is on by default, so a mismatched or unclosed tag
+        // surfaces here instead of as an opaque `ErrorSchemaValidation` from
+        // Exchange. This is the cheapest guard against a hand-built body.
+        let mut reader = Reader::from_str(xml);
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Eof) => break,
+                Ok(_) => {}
+                Err(err) => panic!("SOAP body is not well formed: {err}\n{xml}"),
+            }
+            buf.clear();
+        }
+    }
+
+    #[test]
+    fn every_generated_body_is_well_formed_soap() {
+        let update = update_items_body(&[FlagUpdate {
+            item_id: "ID&1".into(),
+            change_key: "CK1".into(),
+            seen: Some(true),
+            flagged: Some(false),
+        }]);
+        for body in [
+            subscribe_body(),
+            get_streaming_events_body("S1", 30),
+            unsubscribe_body("S1"),
+            find_items_body("inbox", 10),
+            get_items_body(&["ID1".into()]),
+            create_item_mime_body(b"Subject: x\r\n\r\nbody"),
+            update,
+        ] {
+            assert_well_formed(&envelope(&body));
+        }
+    }
+
+    #[test]
+    fn flagged_maps_to_a_local_star() {
+        let items = parse_find_items(&find_response("Flagged"));
+        assert_eq!(items.len(), 1);
+        assert!(items[0].flagged());
+        assert_eq!(items[0].change_key, "CQAAABY=");
+        assert!(!items[0].is_read);
+    }
+
+    #[test]
+    fn completed_and_unflagged_are_not_stars() {
+        for status in ["NotFlagged", "Complete"] {
+            let items = parse_find_items(&find_response(status));
+            assert!(!items[0].flagged(), "{status} must not be a star");
+        }
+    }
+
+    #[test]
+    fn a_missing_flag_element_is_not_a_star() {
+        assert!(!is_flagged(None));
+        assert!(!EwsItem::default().flagged());
+    }
+
+    #[test]
+    fn the_flag_field_uri_is_requested() {
+        // Without `item:Flag` in both shapes the server never sends FlagStatus,
+        // and the star silently stops syncing.
+        assert!(find_items_body("inbox", 10).contains(r#"FieldURI="item:Flag""#));
+        assert!(get_items_body(&["x".into()]).contains(r#"FieldURI="item:Flag""#));
+    }
+
+    #[test]
+    fn update_item_body_carries_flag_and_is_read() {
+        let body = update_items_body(&[FlagUpdate {
+            item_id: "ID1".into(),
+            change_key: "CK1".into(),
+            seen: Some(true),
+            flagged: Some(true),
+        }]);
+        assert!(body.contains(r#"MessageDisposition="SaveOnly""#));
+        assert!(body.contains(r#"ConflictResolution="AlwaysOverwrite""#));
+        assert!(body.contains(r#"<t:FieldURI FieldURI="item:Flag"/>"#));
+        assert!(body.contains("<t:FlagStatus>Flagged</t:FlagStatus>"));
+        assert!(body.contains(r#"<t:FieldURI FieldURI="message:IsRead"/>"#));
+        assert!(body.contains(r#"Id="ID1" ChangeKey="CK1""#));
+    }
+
+    #[test]
+    fn unstarring_sends_not_flagged_and_leaves_is_read_alone() {
+        let body = update_items_body(&[FlagUpdate {
+            item_id: "ID2".into(),
+            change_key: "CK2".into(),
+            seen: None,
+            flagged: Some(false),
+        }]);
+        assert!(body.contains("<t:FlagStatus>NotFlagged</t:FlagStatus>"));
+        assert!(!body.contains("IsRead"), "a star toggle must not touch IsRead");
+    }
+
+    #[test]
+    fn a_row_without_a_change_key_sends_the_id_alone() {
+        // An empty `ChangeKey=""` reads as a mismatch to EWS; omitting the
+        // attribute is what the `AlwaysOverwrite` disposition accepts.
+        let body = update_items_body(&[FlagUpdate {
+            item_id: "ID3".into(),
+            change_key: String::new(),
+            seen: None,
+            flagged: Some(true),
+        }]);
+        assert!(body.contains(r#"<t:ItemId Id="ID3"/>"#));
+        assert!(!body.contains("ChangeKey"));
+    }
+
+    #[test]
+    fn a_successful_update_returns_the_new_change_key() {
+        let xml = format!(
+            r#"<s:Envelope xmlns:s="{NS_SOAP}"><s:Body>
+<m:UpdateItemResponse xmlns:m="{NS_M}" xmlns:t="{NS_T}">
+  <m:ResponseMessages>
+    <m:UpdateItemResponseMessage ResponseClass="Success">
+      <m:ResponseCode>NoError</m:ResponseCode>
+      <m:Items><t:Message><t:ItemId Id="ID1" ChangeKey="NEWKEY"/></t:Message></m:Items>
+    </m:UpdateItemResponseMessage>
+  </m:ResponseMessages>
+</m:UpdateItemResponse></s:Body></s:Envelope>"#
+        );
+        let rows = parse_response_messages(&xml);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].success);
+        assert_eq!(rows[0].change_key.as_deref(), Some("NEWKEY"));
+    }
+
+    #[test]
+    fn an_error_update_reports_the_server_reason() {
+        let xml = format!(
+            r#"<s:Envelope xmlns:s="{NS_SOAP}"><s:Body>
+<m:UpdateItemResponse xmlns:m="{NS_M}" xmlns:t="{NS_T}">
+  <m:ResponseMessages>
+    <m:UpdateItemResponseMessage ResponseClass="Error">
+      <m:MessageText>Stale change key</m:MessageText>
+      <m:ResponseCode>ErrorIrresolvableConflict</m:ResponseCode>
+    </m:UpdateItemResponseMessage>
+  </m:ResponseMessages>
+</m:UpdateItemResponse></s:Body></s:Envelope>"#
+        );
+        let rows = parse_response_messages(&xml);
+        assert!(!rows[0].success);
+        assert_eq!(rows[0].error, "Stale change key");
+    }
+
+    #[test]
+    fn create_item_sends_mime_to_sent_items() {
+        let body = create_item_mime_body(b"Subject: hi\r\n\r\nbody");
+        assert!(body.contains(r#"MessageDisposition="SendAndSaveCopy""#));
+        assert!(body.contains(r#"<t:DistinguishedFolderId Id="sentitems"/>"#));
+        assert!(body.contains("<t:MimeContent"));
+        // The payload is base64, not the raw header block.
+        assert!(!body.contains("Subject: hi"));
+    }
+
+    #[test]
+    fn structured_fallback_splits_recipient_kinds() {
+        let outgoing = Outgoing {
+            from: Address { name: "Me".into(), email: "me@x.com".into() },
+            to: vec![Address { name: "A".into(), email: "a@x.com".into() }],
+            cc: vec![Address { name: "B".into(), email: "b@x.com".into() }],
+            bcc: vec![Address { name: "C".into(), email: "c@x.com".into() }],
+            subject: "S".into(),
+            text: "T".into(),
+            html: None,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+        };
+        let body = create_item_structured_body(&outgoing);
+        assert!(body.contains("<t:ToRecipients>"));
+        assert!(body.contains("<t:CcRecipients>"));
+        assert!(body.contains("<t:BccRecipients>"));
+        assert!(body.contains(r#"BodyType="Text""#));
+    }
+
+    #[test]
+    fn splitter_reassembles_frames_across_chunk_boundaries() {
+        let mut splitter = StreamSplitter::new();
+        // Cut in the middle of the closing tag on purpose.
+        assert!(splitter.push(b"<soap:Envelope><soap:Body>a</soap:Env").is_empty());
+        assert!(splitter.pending() > 0);
+        let frames = splitter.push(b"elope>");
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].ends_with("</soap:Envelope>"));
+        assert_eq!(splitter.pending(), 0);
+    }
+
+    #[test]
+    fn splitter_returns_several_frames_from_one_chunk() {
+        let mut splitter = StreamSplitter::new();
+        let frames =
+            splitter.push(b"<soap:Envelope>1</soap:Envelope><soap:Envelope>2</soap:Envelope>");
+        assert_eq!(frames.len(), 2);
+    }
+
+    #[test]
+    fn streaming_batch_detects_new_mail() {
+        let xml = format!(
+            r#"<s:Envelope xmlns:s="{NS_SOAP}"><s:Body>
+<m:GetStreamingEventsResponse xmlns:m="{NS_M}" xmlns:t="{NS_T}">
+  <m:ResponseMessages><m:GetStreamingEventsResponseMessage>
+    <m:Notifications>
+      <t:Notification>
+        <t:SubscriptionId>S1</t:SubscriptionId>
+        <t:NewMailEvent><t:Watermark>W2</t:Watermark></t:NewMailEvent>
+      </t:Notification>
+    </m:Notifications>
+    <m:ConnectionStatus>OK</m:ConnectionStatus>
+  </m:GetStreamingEventsResponseMessage></m:ResponseMessages>
+</m:GetStreamingEventsResponse></s:Body></s:Envelope>"#
+        );
+        let batch = parse_stream_batch(&xml);
+        assert!(batch.has_events());
+        assert_eq!(batch.events, vec!["NewMailEvent"]);
+        assert_eq!(batch.watermark, "W2");
+        assert!(!batch.is_closed());
+    }
+
+    #[test]
+    fn an_empty_heartbeat_is_not_an_event() {
+        let xml = format!(
+            r#"<s:Envelope xmlns:s="{NS_SOAP}"><s:Body>
+<m:GetStreamingEventsResponse xmlns:m="{NS_M}">
+  <m:ResponseMessages><m:GetStreamingEventsResponseMessage>
+    <m:Notifications/>
+    <m:ConnectionStatus>Closed</m:ConnectionStatus>
+  </m:GetStreamingEventsResponseMessage></m:ResponseMessages>
+</m:GetStreamingEventsResponse></s:Body></s:Envelope>"#
+        );
+        let batch = parse_stream_batch(&xml);
+        assert!(!batch.has_events());
+        assert!(batch.is_closed());
+    }
+
+    #[test]
+    fn a_dead_subscription_is_flagged_for_resubscribe() {
+        let xml = format!(
+            r#"<s:Envelope xmlns:s="{NS_SOAP}"><s:Body>
+<m:GetStreamingEventsResponse xmlns:m="{NS_M}">
+  <m:ResponseMessages><m:GetStreamingEventsResponseMessage ResponseClass="Error">
+    <m:MessageText>Subscription is invalid.</m:MessageText>
+    <m:ResponseCode>ErrorInvalidSubscription</m:ResponseCode>
+  </m:GetStreamingEventsResponseMessage></m:ResponseMessages>
+</m:GetStreamingEventsResponse></s:Body></s:Envelope>"#
+        );
+        assert!(parse_stream_batch(&xml).subscription_gone);
+    }
+
+    #[test]
+    fn subscribe_body_asks_for_the_four_event_kinds() {
+        let body = subscribe_body();
+        for event in ["NewMailEvent", "ModifiedEvent", "DeletedEvent", "MovedEvent"] {
+            assert!(body.contains(event), "missing {event}");
+        }
+        assert!(body.contains(r#"<t:DistinguishedFolderId Id="inbox"/>"#));
+    }
+
+    #[test]
+    fn set_cookie_headers_reduce_to_name_value_pairs() {
+        assert_eq!(
+            cookie_pair("exchangecookie=abc123; path=/; HttpOnly").as_deref(),
+            Some("exchangecookie=abc123")
+        );
+        assert_eq!(cookie_pair("not-a-cookie"), None);
+        assert_eq!(cookie_pair(""), None);
+    }
+
+    #[test]
+    fn fault_text_is_read_through_any_namespace_prefix() {
+        let xml = format!(
+            r#"<s:Envelope xmlns:s="{NS_SOAP}"><s:Body>
+<m:UpdateItemResponse xmlns:m="{NS_M}"><m:ResponseMessages>
+<m:UpdateItemResponseMessage ResponseClass="Error">
+  <m:MessageText>The specified object was not found.</m:MessageText>
+  <m:ResponseCode>ErrorItemNotFound</m:ResponseCode>
+</m:UpdateItemResponseMessage></m:ResponseMessages></m:UpdateItemResponse></s:Body></s:Envelope>"#
+        );
+        assert_eq!(
+            fault_message(&xml).as_deref(),
+            Some("The specified object was not found.")
+        );
+    }
 }

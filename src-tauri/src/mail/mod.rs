@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod autodiscover;
 pub mod ews;
+pub mod ews_push;
 pub mod idle;
 pub mod imap;
 pub mod mapi;

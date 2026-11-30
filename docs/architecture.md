@@ -80,9 +80,16 @@ mailmuse/
 | 增量游标 | `data/mailbox_state.jsonl` 记录每个账号+文件夹的 `uid_validity` 与 `last_uid`；服务器换了 UIDVALIDITY 就丢弃该文件夹的本地行、blob 与游标后重灌，游标只前进不后退 |
 | 两阶段拉取 | 先取 `UID FLAGS INTERNALDATE` 元数据，再只对本地没有的 UID 取正文（分块 ≤120）；已知 UID 只更新 flags，不重下正文 |
 | POP3 | `UIDL` 与已知集合比对，跳过已下载的邮件，不 `RETR` |
-| EWS | `FindItem` 拿到头部后只对未知 item 分批 `GetItem`（每批 50） |
+| EWS | `FindItem` 拿到头部（含 `item:Flag` / `message:IsRead`）后只对未知 item 分批 `GetItem`（每批 50）；每行同时记下 `ItemId` + `ChangeKey`，供星标/已读回写 |
 | 并发 | 一账号一 task；焦点触发全量同步时最多 4 个账号并发，慢服务器不会拖住其他账号 |
-| 推送 | IMAP 常驻 IDLE，240 秒心跳 `DONE` + 重连退避（1/2/5/15 秒）；关闭 IDLE 时退回轮询 |
+| 推送 | IMAP 常驻 IDLE，240 秒心跳 `DONE` + 重连退避（1/2/5/15 秒）；EWS 常驻 `StreamingSubscription`，30 分钟长连接、`ConnectionStatus=Closed` 用同一 `SubscriptionId` 续订、订阅失效按 2/5/15/30 秒重订并立刻补同步；关闭推送设置时两者都退回轮询 |
+
+### EWS 的三次握手
+
+`ews.rs` 里没有 `SyncFolderItems` 状态令牌：每次同步都是一次 `FindItem` 元数据窗口 + 只对未知 `ItemId` 的 `GetItem`，等价于「增量但无状态」。真正需要服务端状态的是两处：
+
+- **写回**：`UpdateItem` 是 `ChangeKey` 上的 compare-and-swap。成功响应里返回的新 key 必须落库（`Message.change_key`），否则「先标星再标已读」的第二次请求会以 `ErrorIrresolvableConflict` 失败；key 确实过期时，先 `GetItem` 取回当前 key 再重试一次。
+- **推送**：`Subscribe` 返回的 `Set-Cookie` 是负载均衡的亲和性凭据，后续 `GetStreamingEvents` 必须原样带上，否则请求会落到不认识该订阅的节点上（实现见 `ews_push.rs`，没有启用 `cookie_store` 特性，直接透传 `Cookie` 头）。长连接响应是分块的多个 SOAP 文档，按 `</soap:Envelope>` 边界重组后再解析。
 
 ## 传输能力矩阵
 
@@ -90,10 +97,10 @@ mailmuse/
 | --- | --- | --- | --- | --- |
 | 收信 | ✅ 增量 | ✅ 收件箱 | ✅ 各文件夹 | ✅ 默认配置文件收件箱 |
 | 文件夹 | ✅ | ❌ | ✅ | ❌ |
-| 实时推送 | ✅ IDLE | ❌ | ❌（未做 StreamingSubscription） | ❌ |
-| 已读 / 星标写回 | ✅ | ❌ | 部分 | ❌ |
-| 移动 / 归档 | ✅ | ❌ | ✅ | ❌ |
-| 发信 | SMTP | SMTP | SMTP | `MAPISendMailW` |
+| 实时推送 | ✅ IDLE | ❌ | ✅ `StreamingSubscription` | ❌ |
+| 已读 / 星标写回 | ✅ | ❌ | ✅ `UpdateItem`（`message:IsRead` / `item:Flag`） | ❌ |
+| 移动 / 归档 | ✅ | ❌ | ⚠️ 仅本地 | ❌ |
+| 发信 | SMTP | SMTP | ✅ `CreateItem` + `MimeContent`（`SendAndSaveCopy` 到已发送）；配了独立 SMTP 时回退 SMTP | `MAPISendMailW` |
 
 ## 已知限制
 
@@ -101,6 +108,8 @@ mailmuse/
 - **MAPI 的身份是「当前登录的 Windows 用户」**，程序里无法切换配置文件；只支持与程序同位数的 Outlook。
 - **POP3 没有已读状态**，本地标记不会回写服务器。
 - **EWS 用 Basic 认证**；OAuth 访问 EWS 需要额外的 `EWS.AccessAsUser.All` 作用域，未包含在默认流程里。
+- **EWS 的移动 / 归档目前只改本地文件夹归属**，没有发 `MoveItem`；下一次同步会把它按服务器位置重新归类。星标与已读是真正双向的。
+- **EWS 实时推送依赖服务器支持 `StreamingSubscription`**：老版本或受限的 on-prem 环境会拒绝订阅，此时程序自动退回 20/45 秒轮询，功能不受影响，只是延迟高一点。
 - **自动发现靠公开信息**，域名没有任何约定记录时会落空，手动填服务器即可（见 [服务器自动发现](discovery.md)）。
 - **定时发送依赖应用在运行**：队列存在 `data/scheduled.jsonl`，关掉进程也还在，重启后会立刻补发过期任务；发送失败不自动重试。
 - **附件上限 20 MB / 封**（合计）。每封邮件的原始报文按 48 MB 上限落盘到 `data/blobs/`，超过则只保留解析后的正文（此时无法下载原文与附件）。

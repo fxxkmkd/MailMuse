@@ -511,7 +511,24 @@ impl Outgoing {
 
 /// Render a complete RFC 5322 message. CRLF everywhere, base64 bodies so no
 /// 8-bit or line-length surprises with strict relays.
+///
+/// Bcc is deliberately absent: SMTP carries it in the envelope (`RCPT TO`), and
+/// putting it in the message would leak the blind recipients to everyone else.
 pub fn render(outgoing: &Outgoing) -> Vec<u8> {
+    render_inner(outgoing, false)
+}
+
+/// Render for a transport that has **no envelope**: EWS `CreateItem`.
+///
+/// Exchange resolves recipients from the item itself, so a Bcc that is not in
+/// the message is silently dropped — the mail is sent to To/Cc only. Adding the
+/// header is what makes Bcc delivery work there; Exchange expands it and strips
+/// it for the delivered copies, exactly as a relay would.
+pub fn render_for_ews(outgoing: &Outgoing) -> Vec<u8> {
+    render_inner(outgoing, true)
+}
+
+fn render_inner(outgoing: &Outgoing, include_bcc: bool) -> Vec<u8> {
     let boundary = format!(
         "=_mailmuse_{}",
         crate::util::new_id("").trim_start_matches('_').replace(['-', '_'], "")
@@ -536,6 +553,12 @@ pub fn render(outgoing: &Outgoing) -> Vec<u8> {
         headers.push(format!(
             "Cc: {}",
             outgoing.cc.iter().map(|a| a.header()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if include_bcc && !outgoing.bcc.is_empty() {
+        headers.push(format!(
+            "Bcc: {}",
+            outgoing.bcc.iter().map(|a| a.header()).collect::<Vec<_>>().join(", ")
         ));
     }
     headers.push(format!("Subject: {}", encode_header_value(&outgoing.subject)));
@@ -733,6 +756,29 @@ mod tests {
         assert!(raw.contains("multipart/alternative"));
         assert!(raw.contains("=?UTF-8?B?"));
         assert!(raw.contains("\r\n"));
+    }
+
+    #[test]
+    fn bcc_is_in_the_ews_copy_but_never_in_the_smtp_one() {
+        // SMTP delivers Bcc through `RCPT TO`; a Bcc header there would leak the
+        // blind recipients. EWS has no envelope, so without the header a
+        // blind-copied recipient is never delivered at all.
+        let outgoing = Outgoing {
+            from: Address { name: "Me".into(), email: "me@example.com".into() },
+            to: vec![Address { email: "ada@example.com".into(), ..Default::default() }],
+            cc: vec![],
+            bcc: vec![Address { email: "secret@example.com".into(), ..Default::default() }],
+            subject: "s".into(),
+            text: "t".into(),
+            html: None,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+        };
+        let smtp = String::from_utf8(render(&outgoing)).unwrap();
+        assert!(!smtp.contains("Bcc:"), "an SMTP message must not carry Bcc");
+        let ews = String::from_utf8(render_for_ews(&outgoing)).unwrap();
+        assert!(ews.contains("Bcc: <secret@example.com>"));
     }
 
     #[test]

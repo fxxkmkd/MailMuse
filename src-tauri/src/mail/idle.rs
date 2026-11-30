@@ -254,7 +254,7 @@ async fn watch(state: Arc<AppState>, account_id: String) {
                         if !remote.is_empty() {
                             let converted = remote
                                 .into_iter()
-                                .map(|m| (m.uid, m.flags, Some(m.parsed)))
+                                .map(|m| sync::RemoteRow::body(m.uid, m.flags, m.parsed))
                                 .collect();
                             match sync::ingest_remote(state.clone(), &account_id, "INBOX", converted).await {
                                 Ok(report) => sync::emit_new(&state, &report),
