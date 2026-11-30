@@ -538,6 +538,10 @@ const state = {
    *  a snapshot taken before the new mail was indexed — the "only 所有收件箱
    *  updates, the account view stays stale until I sync by hand" report. */
   listSeq: 0,
+  /** Rows appended so far / whether the server has no older mail left. */
+  moreLoaded: 0,
+  loadingMore: false,
+  noMoreThreads: false,
   activeId: null,
   thread: null,
   /** Row selection (thread ids) driven by the toolbar select-all checkbox. */
@@ -1077,9 +1081,13 @@ function renderEngineStatus() {
   }</span>`;
 }
 
-async function loadThreads({ silent = false } = {}) {
+const LIST_PAGE = 100;
+
+async function loadThreads({ silent = false, more = false } = {}) {
   const seq = ++state.listSeq;
-  if (!silent) $('#thread-list').innerHTML = skeleton(4);
+  // A fresh query (folder/account/search change) starts a new paging run.
+  if (!more) state.noMoreThreads = false;
+  if (!silent && !more) $('#thread-list').innerHTML = skeleton(4);
   state.loadingThreads = true;
   try {
     // The 未读 / 重要 favorites are virtual views: they filter unread or
@@ -1098,13 +1106,24 @@ async function loadThreads({ silent = false } = {}) {
         starred: starredView ? 'true' : '',
         unread: state.unreadOnly ? 'true' : '',
         q: state.query,
-        limit: 60,
+        limit: LIST_PAGE,
+        // Paged, never truncated: scrolling past the first page asks for the
+        // next one instead of pretending the mailbox ends here.
+        offset: more ? state.threads.length : 0,
       },
     });
     // Drop a stale answer: a newer query (another folder/account, or a second
     // sync event) was issued while this one was on the wire.
     if (seq !== state.listSeq) return;
-    state.threads = data.threads || [];
+    const rows = data.threads || [];
+    if (more) {
+      const seen = new Set(state.threads.map((t) => t.id));
+      state.threads = state.threads.concat(rows.filter((t) => !seen.has(t.id)));
+      state.moreLoaded += rows.length;
+    } else {
+      state.threads = rows;
+      state.moreLoaded = rows.length;
+    }
     state.total = data.total ?? state.threads.length;
     state.unread = data.unread ?? 0;
     state.listMode = data.mode || '';
@@ -1119,10 +1138,57 @@ async function loadThreads({ silent = false } = {}) {
     renderAccountTree();
   } catch (err) {
     if (seq !== state.listSeq) return;
-    toast(err.message, 'error');
-    $('#thread-list').innerHTML = '';
+    if (!more) {
+      toast(err.message, 'error');
+      $('#thread-list').innerHTML = '';
+    }
   } finally {
     if (seq === state.listSeq) state.loadingThreads = false;
+  }
+}
+
+/**
+ * Ask the backend for older mail that the initial sync never fetched, then
+ * append whatever it stored. This is what makes a 20 000-message mailbox
+ * browsable instead of ending at the first window.
+ */
+async function backfillOlder() {
+  if (state.demo || state.noMoreThreads) return false;
+  const accountId = state.accountId;
+  if (!accountId) return false;
+  if (state.unreadOnly || state.folder === 'starred' || state.query) return false;
+  try {
+    const out = await api('/mail/backfill', {
+      query: { accountId, folder: state.folder || 'inbox' },
+      method: 'POST',
+    });
+    if (!out?.fetched) {
+      state.noMoreThreads = true;
+      return false;
+    }
+    return true;
+  } catch {
+    state.noMoreThreads = true;
+    return false;
+  }
+}
+
+/** Infinite scroll for the thread list. */
+async function loadMoreThreads() {
+  if (state.loadingThreads || state.loadingMore) return;
+  state.loadingMore = true;
+  try {
+    // Still rows on this page? Fetch the next slice of what is already local.
+    if (state.threads.length < state.total) {
+      await loadThreads({ more: true, silent: true });
+      return;
+    }
+    // Local list exhausted: pull older mail from the server, then append it.
+    if (await backfillOlder()) {
+      await loadThreads({ more: true, silent: true });
+    }
+  } finally {
+    state.loadingMore = false;
   }
 }
 
@@ -1314,6 +1380,11 @@ function isAiConfigured() {
 function renderThread() {
   const t = state.thread;
   if (!t) return;
+  // "不是垃圾邮件" only makes sense for a message that sits in 垃圾邮件.
+  const lastMsg = t.messages[t.messages.length - 1];
+  const inSpam = (lastMsg?.folderRole || '').toLowerCase() === 'spam';
+  const notJunk = $('#btn-not-junk');
+  if (notJunk) notJunk.hidden = !inSpam;
   const count = t.messages.length;
   const labels = [
     ...(t.labels || []).map((l) => `<span class="tag">${esc(l)}</span>`),
@@ -1848,13 +1919,16 @@ async function toggleStar(threadId) {
   }
 }
 
-async function moveThread(threadId, folder) {
+async function moveThread(threadId, folder, { message } = {}) {
   const list = state.thread?.id === threadId ? state.thread.messages : null;
   const targetId = list?.[list.length - 1]?.id || state.threads.find((t) => t.id === threadId)?.id;
   if (!targetId) return;
   try {
     await api('/mail/move', { method: 'POST', body: { id: targetId, folder } });
-    toast(folder === 'trash' ? '已移到回收站' : folder === 'archive' ? '已归档' : '已移动');
+    toast(
+      message ||
+        (folder === 'trash' ? '已移到回收站' : folder === 'archive' ? '已归档' : folder === 'inbox' ? '已移回收件箱' : '已移动'),
+    );
     if (state.activeId === threadId) {
       state.activeId = null;
       state.thread = null;
@@ -2235,6 +2309,163 @@ function syncComposeChrome() {
   if (card) card.classList.toggle('minimized', Boolean(state.compose?.minimized));
 }
 
+/* ------------------------------------------------- multi-recipient inputs */
+
+/** Committed recipient pills per compose field. The text still sitting in the
+ *  <input> is collected on demand too, so a half-typed address is never lost. */
+const chipState = { to: [], cc: [], bcc: [] };
+
+const EMAIL_RE = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
+
+function chipFieldEl(field) {
+  return document.querySelector(`.chip-field[data-chips="${field}"]`);
+}
+function chipListEl(field) {
+  return document.querySelector(`.chip-field[data-chips="${field}"] .chip-list`);
+}
+
+function chipsRender(field) {
+  const list = chipListEl(field);
+  if (!list) return;
+  list.innerHTML = chipState[field]
+    .map(
+      (value, index) => `<span class="chip ${EMAIL_RE.test(value) ? '' : 'invalid'}" title="${esc(value)}">
+        <span class="chip-name">${esc(value)}</span>
+        <button type="button" class="chip-remove" data-chip-remove="${index}" aria-label="移除 ${esc(value)}">×</button>
+      </span>`,
+    )
+    .join('');
+}
+
+/** Split on comma / semicolon / whitespace so a pasted list lands as pills. */
+function chipsAdd(field, raw) {
+  const parts = String(raw || '')
+    .split(/[,;，；\s]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  for (const part of parts) {
+    if (!chipState[field].some((value) => value.toLowerCase() === part.toLowerCase())) {
+      chipState[field].push(part);
+    }
+  }
+  chipsRender(field);
+}
+
+/** Turn whatever is typed into a pill and empty the caret for the next one. */
+function chipsCommit(field) {
+  const input = $(`#compose-${field}`);
+  if (!input) return;
+  const value = input.value.trim();
+  if (!value) return;
+  chipsAdd(field, value);
+  input.value = '';
+}
+
+function chipsSet(field, values) {
+  chipState[field] = [];
+  const input = $(`#compose-${field}`);
+  if (input) input.value = '';
+  chipsAdd(field, (values || []).join(', '));
+}
+
+/** Committed pills + the address still being typed. Used by every send path. */
+function recipientList(field) {
+  chipsCommit(field);
+  return chipState[field].slice();
+}
+
+function chipsReset() {
+  for (const field of ['to', 'cc', 'bcc']) chipsSet(field, []);
+}
+
+/**
+ * Sender picker: every connected account, defaulting to the mailbox the user
+ * is looking at (or, for a reply, the account that received the message).
+ */
+function renderComposeFrom(preferredId) {
+  const select = $('#compose-from');
+  if (!select || !state.compose) return;
+  const accounts = state.accounts || [];
+  if (!accounts.length) {
+    select.innerHTML = '<option value="">未添加账号</option>';
+    select.disabled = true;
+    state.compose.accountId = null;
+    return;
+  }
+  select.disabled = false;
+  select.innerHTML = accounts
+    .map((acc) => {
+      const label =
+        acc.displayName && acc.displayName !== acc.email
+          ? `${acc.displayName} <${acc.email}>`
+          : acc.email;
+      return `<option value="${esc(acc.id)}">${esc(label)}</option>`;
+    })
+    .join('');
+  const chosen =
+    accounts.find((acc) => acc.id === preferredId) ||
+    accounts.find((acc) => acc.id === state.accountId) ||
+    accounts[0];
+  select.value = chosen.id;
+  state.compose.accountId = chosen.id;
+}
+
+function composeAccount() {
+  const id = state.compose?.accountId;
+  return (
+    (id && (state.accounts || []).find((acc) => acc.id === id)) ||
+    currentAccount() ||
+    (state.accounts || [])[0] ||
+    null
+  );
+}
+
+function bindChipField(field) {
+  const input = $(`#compose-${field}`);
+  const wrap = chipFieldEl(field);
+  if (!input || !wrap || input.dataset.chipsBound) return;
+  input.dataset.chipsBound = '1';
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ',' || event.key === ';' || event.key === '，' || event.key === '；') {
+      // Enter must lock the address, not submit/close anything.
+      event.preventDefault();
+      chipsCommit(field);
+      return;
+    }
+    if (event.key === 'Tab') {
+      if (input.value.trim()) {
+        event.preventDefault();
+        chipsCommit(field);
+      }
+      return;
+    }
+    if (event.key === 'Backspace' && !input.value && chipState[field].length) {
+      event.preventDefault();
+      chipState[field].pop();
+      chipsRender(field);
+    }
+  });
+  input.addEventListener('blur', () => chipsCommit(field));
+  input.addEventListener('paste', (event) => {
+    const text = event.clipboardData?.getData('text') || '';
+    if (!/[,;，；\s]/.test(text.trim())) return;
+    event.preventDefault();
+    chipsAdd(field, text);
+  });
+  wrap.addEventListener('click', (event) => {
+    const remove = event.target.closest('[data-chip-remove]');
+    if (remove) {
+      chipState[field].splice(Number(remove.dataset.chipRemove), 1);
+      chipsRender(field);
+      return;
+    }
+    // Clicking the empty area of the pill row focuses the text box.
+    if (event.target === wrap || event.target.classList.contains('chip-list')) {
+      input.focus();
+    }
+  });
+}
+
 function openCompose({ mode = 'new', thread = null } = {}) {
   const layer = $('#compose');
   const card = $('#compose-card');
@@ -2262,23 +2493,27 @@ function openCompose({ mode = 'new', thread = null } = {}) {
     quoteHtml,
     signatureHtml: sig.trim() ? signatureHtml(sig) : '',
     aiCandidate: '',
+    // Reply/forward goes out from the mailbox that received the mail; a new
+    // message from the account currently being browsed.
+    accountId: mode === 'new' ? state.accountId : thread?.accountId || state.accountId,
   };
 
   $('#compose-title').textContent = composeTitleFor(mode);
-  $('#compose-to').value =
+  chipsReset();
+  chipsSet(
+    'to',
     mode === 'new'
-      ? ''
+      ? []
       : mode === 'forward'
-        ? ''
-        : [last?.reply_to?.email || last?.from?.email, ...(mode === 'reply-all' ? (last?.to || []).map((a) => a.email).filter((e) => e && e !== me?.email) : [])]
-            .filter(Boolean)
-            .join(', ');
+        ? []
+        : [last?.reply_to?.email || last?.from?.email, ...(mode === 'reply-all' ? (last?.to || []).map((a) => a.email).filter((e) => e && e !== me?.email) : [])].filter(Boolean),
+  );
   const subject = last?.subject || '';
   $('#compose-subject').value =
     mode === 'new' ? '' : mode === 'forward' ? (subject.startsWith('Fwd:') ? subject : `Fwd: ${subject}`) : subject.startsWith('Re:') ? subject : `Re: ${subject}`;
-  $('#compose-cc').value = mode === 'reply-all' ? (last?.cc || []).map((a) => a.email).join(', ') : '';
-  $('#compose-bcc').value = '';
-  $('#compose-cc-row').hidden = !$('#compose-cc').value;
+  chipsSet('cc', mode === 'reply-all' ? (last?.cc || []).map((a) => a.email) : []);
+  chipsSet('bcc', []);
+  $('#compose-cc-row').hidden = !chipState.cc.length;
   $('#compose-bcc-row').hidden = true;
   $('#btn-compose-cc').textContent = $('#compose-cc-row').hidden ? '抄送 / 密送' : '收起抄送';
 
@@ -2286,14 +2521,18 @@ function openCompose({ mode = 'new', thread = null } = {}) {
   // message — a reply starts from the quoted thread).
   const stash = mode === 'new' ? state.composeStash : null;
   if (stash) {
-    $('#compose-to').value = stash.to || '';
-    $('#compose-cc').value = stash.cc || '';
-    $('#compose-bcc').value = stash.bcc || '';
+    chipsSet('to', stash.to || []);
+    chipsSet('cc', stash.cc || []);
+    chipsSet('bcc', stash.bcc || []);
+    $('#compose-cc-row').hidden = !chipState.cc.length;
+    $('#compose-bcc-row').hidden = !chipState.bcc.length;
+    $('#btn-compose-cc').textContent = $('#compose-cc-row').hidden ? '抄送 / 密送' : '收起抄送';
     $('#compose-subject').value = stash.subject || '';
     editor.innerHTML = stash.html || '<div><br></div>';
     state.compose.files = stash.files || [];
     state.compose.quoteHtml = stash.quoteHtml || '';
     state.compose.signatureHtml = stash.signatureHtml || '';
+    state.compose.accountId = stash.accountId || state.compose.accountId;
     state.composeStash = null;
     toast('已恢复上次未发送的内容', 'ok', 2600);
   } else {
@@ -2301,7 +2540,8 @@ function openCompose({ mode = 'new', thread = null } = {}) {
   }
 
   editor.dataset.empty = composeIsEmpty(editor) ? 'true' : 'false';
-  $('#compose-status').textContent = me ? `发件人：${me.email}` : '未选择账号';
+  renderComposeFrom(state.compose.accountId);
+  $('#compose-status').textContent = '';
   $('#btn-compose-discard').disabled = !composeHasAnyContent(editor);
   renderComposeFiles();
   syncComposeChrome();
@@ -2311,18 +2551,21 @@ function openCompose({ mode = 'new', thread = null } = {}) {
 /** Closing keeps the text around: an accidental close should not lose a draft. */
 function closeCompose() {
   const editor = composeEditor();
-  const to = $('#compose-to')?.value || '';
+  const to = recipientList('to');
+  const cc = recipientList('cc');
+  const bcc = recipientList('bcc');
   const subject = $('#compose-subject')?.value || '';
-  if (editor && (to.trim() || subject.trim() || !composeIsEmpty(editor))) {
+  if (editor && (to.length || cc.length || bcc.length || subject.trim() || !composeIsEmpty(editor))) {
     state.composeStash = {
       to,
-      cc: $('#compose-cc').value,
-      bcc: $('#compose-bcc').value,
+      cc,
+      bcc,
       subject,
       html: editor.innerHTML,
       quoteHtml: state.compose?.quoteHtml || '',
       signatureHtml: state.compose?.signatureHtml || '',
       files: state.compose?.files || [],
+      accountId: state.compose?.accountId || null,
     };
   }
   $('#compose').hidden = true;
@@ -2337,6 +2580,7 @@ function resetCompose() {
   $('#compose').hidden = true;
   closeComposePops();
   $('#btn-compose-discard').disabled = true;
+  chipsReset();
   state.compose = { mode: 'new', thread: null, minimized: false, files: [] };
   renderComposeFiles();
 }
@@ -2400,15 +2644,15 @@ async function uploadComposeFiles() {
 }
 
 async function sendMail() {
-  const account = currentAccount();
+  const account = composeAccount();
   if (!account) {
     toast('请先添加一个账号', 'error');
     return;
   }
   const editor = composeEditor();
-  const to = splitAddresses($('#compose-to').value);
-  const cc = splitAddresses($('#compose-cc').value);
-  const bcc = splitAddresses($('#compose-bcc').value);
+  const to = recipientList('to');
+  const cc = recipientList('cc');
+  const bcc = recipientList('bcc');
   if (!to.length) {
     toast('请填写收件人', 'error');
     $('#compose-to').focus();
@@ -2440,7 +2684,7 @@ async function sendMail() {
 }
 
 async function saveComposeDraft() {
-  const account = currentAccount();
+  const account = composeAccount();
   if (!account) {
     toast('请先添加一个账号', 'error');
     return;
@@ -2453,9 +2697,9 @@ async function saveComposeDraft() {
       body: {
         id: '',
         accountId: account.id,
-        to: $('#compose-to').value,
-        cc: $('#compose-cc').value,
-        bcc: $('#compose-bcc').value,
+        to: recipientList('to').join(', '),
+        cc: recipientList('cc').join(', '),
+        bcc: recipientList('bcc').join(', '),
         subject: $('#compose-subject').value,
         body: composePlainText(),
       },
@@ -2474,7 +2718,7 @@ function localDatetimeValue(date) {
 }
 
 async function scheduleCompose() {
-  const account = currentAccount();
+  const account = composeAccount();
   if (!account) {
     toast('请先添加一个账号', 'error');
     return;
@@ -2489,7 +2733,7 @@ async function scheduleCompose() {
     toast('发送时间要晚于当前时间 30 秒以上', 'error');
     return;
   }
-  const to = splitAddresses($('#compose-to').value);
+  const to = recipientList('to');
   if (!to.length) {
     toast('请填写收件人', 'error');
     return;
@@ -2507,8 +2751,8 @@ async function scheduleCompose() {
       body: {
         ...composePayload(account, {
           to,
-          cc: splitAddresses($('#compose-cc').value),
-          bcc: splitAddresses($('#compose-bcc').value),
+          cc: recipientList('cc'),
+          bcc: recipientList('bcc'),
           attachments,
         }),
         sendAt: when.toISOString(),
@@ -2803,6 +3047,15 @@ function bindComposeEvents() {
     });
     $('#btn-compose-cc').textContent = opening ? '收起抄送' : '抄送 / 密送';
     if (opening) $('#compose-cc').focus();
+  });
+
+  // Multi-recipient pills: Enter/Tab/comma/semicolon commit, Backspace on an
+  // empty box removes the last one, and a pasted list splits into pills.
+  for (const field of ['to', 'cc', 'bcc']) bindChipField(field);
+
+  // The sender picker is rebuilt on every compose open; keep the selection.
+  $('#compose-from').addEventListener('change', (event) => {
+    if (state.compose) state.compose.accountId = event.target.value || null;
   });
 
   // Formatting. `mousedown` is cancelled on the format buttons so the editor
@@ -3833,6 +4086,14 @@ function bindEvents() {
   });
 
   // Single row checkbox (change fires even when the click lands on the label).
+  // Infinite scroll: near the bottom, append the next page (and backfill older
+  // mail from the server once the local window runs out).
+  $('#thread-list').addEventListener('scroll', () => {
+    const list = $('#thread-list');
+    if (list.scrollTop + list.clientHeight < list.scrollHeight - 260) return;
+    loadMoreThreads();
+  });
+
   $('#thread-list').addEventListener('change', (event) => {
     const label = event.target.closest('[data-check]');
     if (!label) return;
@@ -3878,6 +4139,7 @@ function bindEvents() {
   $('#btn-back').addEventListener('click', () => {
     $('#mail').classList.remove('reading');
     $('#reader').hidden = true;
+    $('#btn-not-junk').hidden = true;
     state.activeId = null;
     state.thread = null;
     renderList();
@@ -3885,6 +4147,10 @@ function bindEvents() {
 
   $('#btn-archive').addEventListener('click', () => state.activeId && moveThread(state.activeId, 'archive'));
   $('#btn-trash').addEventListener('click', () => state.activeId && moveThread(state.activeId, 'trash'));
+  // Put a misfiled message back in the inbox (shown only inside 垃圾邮件).
+  $('#btn-not-junk').addEventListener('click', () => {
+    if (state.activeId) moveThread(state.activeId, 'inbox', { message: '已移回收件箱' });
+  });
   $('#btn-unread').addEventListener('click', () => {
     const last = state.thread?.messages.at(-1);
     if (last) {

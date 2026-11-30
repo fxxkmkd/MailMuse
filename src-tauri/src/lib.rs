@@ -188,6 +188,7 @@ pub fn run() {
             api::test_account,
             api::sync_account_cmd,
             api::folders,
+            api::backfill_folder,
             api::list_threads,
             api::get_thread,
             api::set_flags,

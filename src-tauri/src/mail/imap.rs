@@ -287,6 +287,22 @@ pub fn fetch_recent(
     out
 }
 
+/// `EXISTS` for INBOX without downloading anything.
+///
+/// One SELECT round-trip, used at startup to notice that the local copy holds
+/// fewer messages than the server does (a truncated window from an older
+/// build) and that a refresh is warranted.
+pub fn inbox_total(acc: &Account, cred: &Credential) -> Result<u32, String> {
+    let mut session = open(acc, cred)?;
+    send_id(&mut session);
+    let info = session
+        .select("INBOX")
+        .map_err(|e| format!("打开收件箱失败: {e}"))?;
+    let total = info.exists;
+    let _ = session.logout();
+    Ok(total)
+}
+
 /// Fetch a system folder by role — or any folder by its decoded name — in one
 /// session: LIST once, resolve, then select and pull.
 ///
@@ -301,14 +317,76 @@ pub fn fetch_folder(
 ) -> Result<(Vec<RemoteMessage>, u32, String), String> {
     let mut session = open(acc, cred)?;
     send_id(&mut session);
-    let out = folder_pairs(&mut session).and_then(|pairs| {
-        let (wire, _) = match_folder(&pairs, wanted)
-            .cloned()
+    let out = folder_entries(&mut session).and_then(|entries| {
+        let wire = match_folder(&entries, wanted)
+            .map(|e| e.wire.clone())
             .ok_or_else(|| format!("服务器上没有找到 {wanted} 文件夹"))?;
         fetch_from(&mut session, &wire, limit).map(|(rows, total)| (rows, total, wire))
     });
     let _ = session.logout();
     out
+}
+
+/// Fetch mail older than `before_uid` in the given folder — the paging
+/// backfill that lets a user scroll past the newest window.
+///
+/// Returns the wire name as well, because the caller persists it as
+/// `Message.mailbox` and later replays it into `SELECT` / `UID STORE`.
+pub fn fetch_before(
+    acc: &Account,
+    cred: &Credential,
+    wanted: &str,
+    before_uid: u32,
+    limit: u32,
+) -> Result<(Vec<RemoteMessage>, String), String> {
+    if before_uid <= 1 {
+        return Ok((Vec::new(), String::new()));
+    }
+    let mut session = open(acc, cred)?;
+    send_id(&mut session);
+    let out = folder_entries(&mut session).and_then(|entries| {
+        let wire = match_folder(&entries, wanted)
+            .map(|e| e.wire.clone())
+            .ok_or_else(|| format!("服务器上没有找到 {wanted} 文件夹"))?;
+        session
+            .select(&wire)
+            .map_err(|e| format!("打开文件夹 {wire} 失败: {e}"))?;
+        // `UID 1:n` is the set *older* than the oldest message we already have.
+        // Servers keep UIDs monotonically increasing per mailbox, so this is
+        // stable even when messages were expunged in between.
+        let mut uids = session
+            .uid_search(format!("UID 1:{}", before_uid - 1))
+            .map_err(|e| format!("检索更早邮件失败: {e}"))?
+            .into_iter()
+            .filter(|uid| *uid < before_uid)
+            .collect::<Vec<_>>();
+        uids.sort_unstable();
+        if uids.is_empty() {
+            return Ok((Vec::new(), wire));
+        }
+        let start = uids.len().saturating_sub(limit.max(1) as usize);
+        let set = uids[start..]
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let fetches = session
+            .uid_fetch(set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+            .map_err(|e| format!("拉取更早邮件失败: {e}"))?;
+        Ok((parse_fetches(fetches.iter()), wire))
+    });
+    let _ = session.logout();
+    out
+}
+
+/// Inclusive message-sequence range covering the newest `limit` messages.
+///
+/// IMAP sequence ranges include both endpoints, so `total - limit` would ask
+/// for `limit + 1` messages. Getting this wrong is how the background poll
+/// earned its "every mailbox only ever has 31 messages" reputation.
+fn recency_range(total: u32, limit: u32) -> String {
+    let start = (total + 1).saturating_sub(limit.max(1)).max(1);
+    format!("{start}:{total}")
 }
 
 /// Select `mailbox` and pull the last `limit` full messages from it.
@@ -325,8 +403,11 @@ fn fetch_from(
         return Ok((Vec::new(), 0));
     }
 
-    let start = total.saturating_sub(limit).max(1);
-    let range = format!("{start}:*");
+    // Sequence numbers, not UIDs: `start:total` is inclusive on **both** ends,
+    // so the start of a `limit`-message window is `total - limit + 1`. The old
+    // `total - limit` + `start:*` pair asked for one message too many, which is
+    // how a "30 newest" background poll quietly fetched 31.
+    let range = recency_range(total, limit);
     // `BODY.PEEK[]` is the whole RFC 822 message, fetched without the implicit
     // `\Seen` side effect of `RFC822`/`BODY[]`. That side effect was the reason
     // every message looked read after a sync; and pulling only `BODY[1]` (as
@@ -357,8 +438,10 @@ pub fn fetch_new_since(
     after_uid: u32,
 ) -> Result<(Vec<RemoteMessage>, u32), String> {
     if after_uid == 0 {
-        // No baseline yet: the caller must do a full (recent) sync first.
-        return fetch_recent(acc, cred, mailbox, 30);
+        // No baseline yet: the caller must do a full (recent) sync first. The
+        // window matches the configured first page so a missing cursor cannot
+        // silently shrink the local mailbox.
+        return fetch_recent(acc, cred, mailbox, 120);
     }
     let mut session = open(acc, cred)?;
     send_id(&mut session);
@@ -425,21 +508,95 @@ fn parse_fetches<'a, I: Iterator<Item = &'a imap::types::Fetch<'a>>>(
         .collect()
 }
 
-/// All folder names, so the sidebar can mirror the real account. Names are
-/// decoded from the wire's modified UTF-7 (`&g0l6Pw-` → 草稿) — the sidebar
-/// should never print raw base64.
-pub fn list_folders(acc: &Account, cred: &Credential) -> Result<Vec<String>, String> {
+/// A folder as the sidebar needs it: decoded name + canonical role.
+#[derive(Debug, Clone)]
+pub struct FolderRow {
+    pub name: String,
+    pub role: String,
+}
+
+/// One `LIST` entry, keeping the wire name (what `SELECT`/`COPY` need), the
+/// decoded name (what the user reads), the role and selectability.
+#[derive(Debug, Clone)]
+pub(crate) struct FolderEntry {
+    pub wire: String,
+    pub name: String,
+    pub role: String,
+    pub selectable: bool,
+}
+
+/// RFC 6154 `SPECIAL-USE` flags win over name matching: a server that marks
+/// `\Junk` on `[Gmail]/&V4NXPpCuTvY-` (or on a completely custom label) tells
+/// us exactly which mailbox is the spam folder, no guessing required.
+fn role_from_attrs(attrs: &[imap_proto::NameAttribute<'_>]) -> Option<&'static str> {
+    use imap_proto::NameAttribute as A;
+    for attr in attrs {
+        match attr {
+            A::Junk => return Some("spam"),
+            A::Sent => return Some("sent"),
+            A::Drafts => return Some("drafts"),
+            A::Trash => return Some("trash"),
+            A::Archive | A::All => return Some("archive"),
+            A::Flagged => return Some("starred"),
+            A::Extension(raw) => {
+                // `\Spam`, `\SentMail`, `\Important`… arrive as extensions
+                // because RFC 6154 only standardized a subset.
+                match raw.trim_start_matches('\\').to_ascii_lowercase().as_str() {
+                    "junk" | "spam" => return Some("spam"),
+                    "sent" | "sentmail" | "sent items" => return Some("sent"),
+                    "drafts" => return Some("drafts"),
+                    "trash" => return Some("trash"),
+                    "all" | "archive" => return Some("archive"),
+                    "flagged" | "starred" => return Some("starred"),
+                    "important" => return Some("important"),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Run `LIST *` once and describe every mailbox the server has.
+fn list_entries(session: &mut Session) -> Result<Vec<FolderEntry>, String> {
+    let list = session
+        .list(None, Some("*"))
+        .map_err(|e| format!("读取文件夹列表失败: {e}"))?;
+    let mut out = Vec::with_capacity(list.len());
+    for name in list.iter() {
+        let wire = name.name().to_string();
+        let decoded = providers::decode_modified_utf7(&wire);
+        if decoded.is_empty() {
+            continue;
+        }
+        if out.iter().any(|e: &FolderEntry| e.wire == wire) {
+            continue;
+        }
+        let selectable = !name
+            .attributes()
+            .iter()
+            .any(|a| matches!(a, imap_proto::NameAttribute::NoSelect));
+        let role = role_from_attrs(name.attributes())
+            .map(str::to_string)
+            .unwrap_or_else(|| providers::role_for_folder(&decoded));
+        out.push(FolderEntry { wire, name: decoded, role, selectable });
+    }
+    Ok(out)
+}
+
+/// Folders the sidebar should show: selectable, and neither a server-internal
+/// mailbox nor one that already has a fixed top-level row.
+pub fn list_folders(acc: &Account, cred: &Credential) -> Result<Vec<FolderRow>, String> {
     let mut session = open(acc, cred)?;
     send_id(&mut session);
-    let names = session
-        .list(None, Some("*"))
-        .map_err(|e| format!("读取文件夹列表失败: {e}"))?
-        .iter()
-        .map(|n| providers::decode_modified_utf7(n.name()))
-        .filter(|n| !n.is_empty())
-        .collect::<Vec<_>>();
+    let entries = list_entries(&mut session)?;
     let _ = session.logout();
-    Ok(names)
+    Ok(entries
+        .into_iter()
+        .filter(|e| e.selectable && !providers::is_hidden_folder(&e.name, &e.role))
+        .map(|e| FolderRow { name: e.name, role: e.role })
+        .collect())
 }
 
 pub fn test(acc: &Account, cred: &Credential) -> Result<Vec<String>, String> {
@@ -447,56 +604,49 @@ pub fn test(acc: &Account, cred: &Credential) -> Result<Vec<String>, String> {
     if folders.is_empty() {
         return Err("连接成功但未读取到任何文件夹".into());
     }
-    Ok(folders)
+    Ok(folders.into_iter().map(|f| f.name).collect())
 }
 
-/// `(wire name, decoded name)` for every folder on the server.
-///
-/// The two differ for anything non-ASCII: the wire name is RFC 3501 modified
-/// UTF-7 (`&g0l6Pw-`), which is what `SELECT` / `UID COPY` / `APPEND` must
-/// send, while the decoded form (`草稿`) is what the user reads.
-fn folder_pairs(session: &mut Session) -> Result<Vec<(String, String)>, String> {
-    let list = session
-        .list(None, Some("*"))
-        .map_err(|e| format!("读取文件夹列表失败: {e}"))?;
-    Ok(list
-        .iter()
-        .map(|n| {
-            let wire = n.name().to_string();
-            let decoded = providers::decode_modified_utf7(&wire);
-            (wire, decoded)
-        })
-        .filter(|(_, decoded)| !decoded.is_empty())
-        .collect())
+/// Every `LIST` entry, hidden ones included, so role/name resolution still
+/// finds mailboxes the sidebar deliberately does not show.
+fn folder_entries(session: &mut Session) -> Result<Vec<FolderEntry>, String> {
+    list_entries(session)
 }
 
 /// Match a role (`spam`) or a decoded folder name against the LIST output.
 ///
-/// Aliases are matched on the decoded form, so 垃圾邮件 finds a folder the
-/// server reports as `&V4NXPpCuTvY-`. A raw name — a custom label clicked in
-/// the tree — matches either form.
-fn match_folder<'a>(pairs: &'a [(String, String)], wanted: &str) -> Option<&'a (String, String)> {
+/// The `SPECIAL-USE` attribute is the strongest signal, then the alias table
+/// (so 垃圾邮件 finds a folder the server reports as `&V4NXPpCuTvY-`), then a
+/// literal name match for custom labels clicked in the tree.
+fn match_folder<'a>(entries: &'a [FolderEntry], wanted: &str) -> Option<&'a FolderEntry> {
     let role = providers::role_for_folder(wanted);
-    let aliases = providers::folder_aliases(&role);
-    if !aliases.is_empty() {
-        for alias in &aliases {
-            if let Some(pair) = pairs.iter().find(|(_, d)| d.eq_ignore_ascii_case(alias)) {
-                return Some(pair);
+    if role != "custom" {
+        // Only selectable mailboxes can be opened; a `\Noselect` container that
+        // happens to carry `\All` must not shadow the real archive folder.
+        if let Some(found) = entries.iter().find(|e| e.role == role && e.selectable) {
+            return Some(found);
+        }
+        for alias in providers::folder_aliases(&role) {
+            if let Some(found) = entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(alias) && e.selectable)
+            {
+                return Some(found);
             }
         }
-        for alias in &aliases {
-            if let Some(pair) = pairs
-                .iter()
-                .find(|(_, d)| d.to_lowercase().ends_with(&alias.to_lowercase()))
-            {
-                return Some(pair);
+        for alias in providers::folder_aliases(&role) {
+            if let Some(found) = entries.iter().find(|e| {
+                e.selectable && e.name.to_lowercase().ends_with(&alias.to_lowercase())
+            }) {
+                return Some(found);
             }
         }
     }
-    pairs
-        .iter()
-        .find(|(wire, decoded)| decoded.eq_ignore_ascii_case(wanted) || wire.eq_ignore_ascii_case(wanted))
+    entries.iter().find(|e| {
+        e.name.eq_ignore_ascii_case(wanted) || e.wire.eq_ignore_ascii_case(wanted)
+    })
 }
+
 
 /// Resolve a role ("sent", "trash"…) to a folder that exists on this server.
 ///
@@ -512,9 +662,9 @@ pub fn resolve_folder(acc: &Account, cred: &Credential, role: &str) -> Result<St
 /// Same as [`resolve_folder`] but reuses an already authenticated session so
 /// callers that are about to write do not pay for a second login.
 pub fn resolve_folder_on(session: &mut Session, role: &str) -> Result<(String, String), String> {
-    let pairs = folder_pairs(session)?;
-    match_folder(&pairs, role)
-        .cloned()
+    let entries = folder_entries(session)?;
+    match_folder(&entries, role)
+        .map(|e| (e.wire.clone(), e.name.clone()))
         .ok_or_else(|| format!("服务器上没有找到 {role} 文件夹"))
 }
 
@@ -665,24 +815,27 @@ mod tests {
         assert_eq!(generic, "XOAUTH2 认证失败: Invalid credentials");
     }
 
+    fn entry(wire: &str, name: &str, role: &str) -> FolderEntry {
+        FolderEntry {
+            wire: wire.to_string(),
+            name: name.to_string(),
+            role: role.to_string(),
+            selectable: true,
+        }
+    }
+
     /// The sidebar sends a role or a *decoded* label; IMAP commands need the
     /// wire name. This is the mapping that used to be missing, so 垃圾邮件
     /// opened an empty list and moving to a Chinese folder failed outright.
     #[test]
     fn resolves_roles_and_decoded_names_to_wire_names() {
-        let pairs = vec![
-            (
-                "[Gmail]/&V4NXPpCuTvY-".to_string(),
-                "[Gmail]/垃圾邮件".to_string(),
-            ),
-            (
-                "[Gmail]/&XfJSIJZkkK5O9g-".to_string(),
-                "[Gmail]/已删除邮件".to_string(),
-            ),
-            ("Sent".to_string(), "Sent".to_string()),
-            ("&g0l6Pw-".to_string(), "草稿".to_string()),
+        let entries = vec![
+            entry("[Gmail]/&V4NXPpCuTvY-", "[Gmail]/垃圾邮件", "spam"),
+            entry("[Gmail]/&XfJSIJZkkK5O9g-", "[Gmail]/已删除邮件", "trash"),
+            entry("Sent", "Sent", "sent"),
+            entry("&g0l6Pw-", "草稿", "drafts"),
         ];
-        let wire = |wanted: &str| match_folder(&pairs, wanted).map(|(wire, _)| wire.clone());
+        let wire = |wanted: &str| match_folder(&entries, wanted).map(|e| e.wire.clone());
 
         // Role names.
         assert_eq!(wire("spam").as_deref(), Some("[Gmail]/&V4NXPpCuTvY-"));
@@ -697,5 +850,47 @@ mod tests {
         // A name the server does not have resolves to nothing (caller falls
         // back to an error instead of selecting a made-up mailbox).
         assert!(wire("不存在的文件夹").is_none());
+    }
+
+    /// The window math behind "each mailbox only shows 31 messages".
+    #[test]
+    fn recency_window_asks_for_exactly_limit_messages() {
+        // 30-message window over 31 messages: 2..=31, not 1..=31.
+        assert_eq!(recency_range(31, 30), "2:31");
+        assert_eq!(recency_range(372, 300), "73:372");
+        // A small mailbox is fetched whole, never with a negative/zero start.
+        assert_eq!(recency_range(5, 100), "1:5");
+        assert_eq!(recency_range(1, 1), "1:1");
+        // Sanity: the range size always equals min(total, limit).
+        for (total, limit) in [(31u32, 30u32), (120, 300), (4000, 300), (7, 7)] {
+            let range = recency_range(total, limit);
+            let (start, end) = range.split_once(':').expect("start:end");
+            let count = end.parse::<u32>().unwrap() - start.parse::<u32>().unwrap() + 1;
+            assert_eq!(count, total.min(limit), "{total}/{limit}");
+        }
+    }
+
+    /// RFC 6154: an attribute-marked folder wins over its display name, so a
+    /// server that labels spam `ABC123` (or in any language) still resolves.
+    #[test]
+    fn special_use_flags_override_folder_names() {
+        use imap_proto::NameAttribute as A;
+        use std::borrow::Cow;
+        assert_eq!(role_from_attrs(&[A::Junk]), Some("spam"));
+        assert_eq!(role_from_attrs(&[A::Sent]), Some("sent"));
+        assert_eq!(role_from_attrs(&[A::Drafts]), Some("drafts"));
+        assert_eq!(role_from_attrs(&[A::Trash]), Some("trash"));
+        assert_eq!(role_from_attrs(&[A::All]), Some("archive"));
+        assert_eq!(role_from_attrs(&[A::Flagged]), Some("starred"));
+        // Vendors publish their own spellings as extensions.
+        assert_eq!(
+            role_from_attrs(&[A::Extension(Cow::Borrowed("\\Spam"))]),
+            Some("spam")
+        );
+        assert_eq!(
+            role_from_attrs(&[A::Extension(Cow::Borrowed("\\Junk"))]),
+            Some("spam")
+        );
+        assert_eq!(role_from_attrs(&[A::NoSelect]), None);
     }
 }

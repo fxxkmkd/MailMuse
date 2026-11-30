@@ -158,6 +158,7 @@
         <button class="icon-btn" id="btn-archive" title="归档 (e)"><svg><use href="#i-archive"/></svg></button>
         <button class="icon-btn" id="btn-trash" title="删除 (#)"><svg><use href="#i-trash"/></svg></button>
         <button class="icon-btn" id="btn-unread" title="标为未读"><svg><use href="#i-inbox"/></svg></button>
+        <button class="icon-btn" id="btn-not-junk" title="不是垃圾邮件（移回收件箱）" hidden><svg><use href="#i-inbox"/></svg></button>
         <span class="divider"></span>
         <button class="icon-btn" id="btn-ai-panel" title="AI 助手"><svg><use href="#i-spark"/></svg></button>
         <button class="icon-btn" id="btn-translate" title="翻译整封邮件"><svg><use href="#i-globe"/></svg></button>
@@ -213,16 +214,25 @@
     <div class="compose-fields">
       <div class="compose-field">
         <label for="compose-to">收件人</label>
-        <input id="compose-to" placeholder="姓名或邮箱，逗号分隔" autocomplete="off" spellcheck="false">
+        <div class="chip-field" data-chips="to">
+          <div class="chip-list"></div>
+          <input id="compose-to" placeholder="输入邮箱后按回车" autocomplete="off" spellcheck="false">
+        </div>
         <button class="compose-cc-toggle" id="btn-compose-cc" title="添加抄送 / 密送">抄送 / 密送</button>
       </div>
       <div class="compose-field" id="compose-cc-row" hidden>
         <label for="compose-cc">抄送</label>
-        <input id="compose-cc" placeholder="可选" autocomplete="off" spellcheck="false">
+        <div class="chip-field" data-chips="cc">
+          <div class="chip-list"></div>
+          <input id="compose-cc" placeholder="可选" autocomplete="off" spellcheck="false">
+        </div>
       </div>
       <div class="compose-field" id="compose-bcc-row" hidden>
         <label for="compose-bcc">密送</label>
-        <input id="compose-bcc" placeholder="可选" autocomplete="off" spellcheck="false">
+        <div class="chip-field" data-chips="bcc">
+          <div class="chip-list"></div>
+          <input id="compose-bcc" placeholder="可选" autocomplete="off" spellcheck="false">
+        </div>
       </div>
       <div class="compose-field">
         <label for="compose-subject">主题</label>
@@ -329,6 +339,10 @@
         </div>
       </div>
 
+      <label class="compose-from" title="选择发件账号">
+        <span>发件人</span>
+        <select id="compose-from"></select>
+      </label>
       <span class="compose-status" id="compose-status"></span>
       <button class="icon-btn" id="btn-compose-discard" title="放弃草稿"><svg><use href="#i-trash"/></svg></button>
     </footer>

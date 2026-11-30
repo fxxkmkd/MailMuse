@@ -324,9 +324,28 @@ fn decode_base64_modified(encoded: &[u8]) -> Option<Vec<u16>> {
 pub fn folder_aliases(role: &str) -> Vec<&'static str> {
     match role {
         "inbox" => vec!["INBOX", "Inbox"],
-        "sent" => vec!["Sent", "Sent Items", "Sent Messages", "Sent Mail", "[Gmail]/Sent Mail", "已发送", "已发送邮件"],
+        "sent" => vec![
+            "Sent",
+            "Sent Items",
+            "Sent Messages",
+            "Sent Mail",
+            "[Gmail]/Sent Mail",
+            "[Gmail]/已发邮件",
+            "已发送",
+            "已发送邮件",
+            "已发邮件",
+        ],
         "drafts" => vec!["Drafts", "[Gmail]/Drafts", "草稿箱", "草稿"],
-        "trash" => vec!["Trash", "Deleted Items", "Deleted Messages", "[Gmail]/Trash", "已删除", "已删除邮件"],
+        "trash" => vec![
+            "Trash",
+            "Deleted Items",
+            "Deleted Messages",
+            "Deleted",
+            "[Gmail]/Trash",
+            "[Gmail]/已删除邮件",
+            "已删除",
+            "已删除邮件",
+        ],
         "spam" => vec![
             "Junk",
             "Spam",
@@ -344,9 +363,84 @@ pub fn folder_aliases(role: &str) -> Vec<&'static str> {
         // they duplicate the top-level virtual views, so they map to a role
         // and are kept out of the custom-folder tree.
         "starred" => vec!["Starred", "[Gmail]/Starred", "已加星标"],
-        "important" => vec!["Important", "[Gmail]/Important", "重要"],
+        "important" => vec!["Important", "[Gmail]/Important", "重要", "重要邮件"],
         _ => vec![],
     }
+}
+
+/// Mailboxes that exist only for the server's own bookkeeping.
+///
+/// Outlook/Exchange in particular publishes a dozen of them over IMAP —
+/// `Sync Issues/Conflict` journals, `Conversation History`, the scheduling
+/// `Outbox`, `Notes`, `Calendar`, … — and Gmail leaves an empty `[Gmail]`
+/// container behind. None of them holds mail a user wants to read, and they
+/// used to fill the sidebar with noise.
+///
+/// Matching is done on the decoded name, lowercased, against both the leaf
+/// segment and the whole path so `Sync Issues/Server Failures` (and its
+/// localized equivalents) disappear with its parent.
+const RESERVED_MAILBOXES: &[&str] = &[
+    "sync issues",
+    "同步问题",
+    "conflicts",
+    "冲突",
+    "local failures",
+    "本地故障",
+    "server failures",
+    "服务器故障",
+    "conversation history",
+    "对话历史记录",
+    "outbox",
+    "发件箱",
+    "notes",
+    "便笺",
+    "calendar",
+    "日历",
+    "contacts",
+    "联系人",
+    "tasks",
+    "任务",
+    "journal",
+    "日记",
+    "recoverable items",
+    "可恢复的项目",
+    "deletions",
+    "purges",
+    "versions",
+    "substratehint",
+    "peoplecentrichistory",
+    "freebusy data",
+    "free/busy",
+];
+
+/// True for servers' internal plumbing mailboxes. See [`RESERVED_MAILBOXES`].
+pub fn is_reserved_folder(name: &str) -> bool {
+    let decoded = decode_modified_utf7(name);
+    let lower = decoded.trim().to_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    // The bare Gmail root is a structural container, never a real mailbox.
+    if lower == "[gmail]" || lower == "gmail" {
+        return true;
+    }
+    let leaf = lower.rsplit('/').next().unwrap_or(&lower).trim();
+    if RESERVED_MAILBOXES.contains(&leaf) {
+        return true;
+    }
+    // `Sync Issues/Conflicts`, `同步问题/服务器故障`: hide the whole subtree
+    // even when the child's leaf name is not in the list.
+    RESERVED_MAILBOXES
+        .iter()
+        .any(|reserved| lower.starts_with(&format!("{reserved}/")))
+}
+
+/// Whether a listed folder should be offered in the sidebar's custom-folder
+/// section. Anything that maps onto a fixed top-level row (收件箱 / 已发送 /
+/// 垃圾邮件 …) is already represented there, so repeating it as a raw server
+/// name would render the same mailbox twice.
+pub fn is_hidden_folder(name: &str, role: &str) -> bool {
+    role != "custom" || is_reserved_folder(name)
 }
 
 /// Map a server folder name back to a role the UI understands. Modified UTF-7
@@ -414,5 +508,55 @@ mod tests {
         assert_eq!(role_for_folder("[Gmail]/&XfJSoGYfaAc-"), "starred"); // 已加星标
         assert_eq!(role_for_folder("&YkBnCZCuTvY-"), "archive"); // 所有邮件
         assert_eq!(role_for_folder("&XfJSIJZkkK5O9g-"), "trash"); // 已删除邮件
+        assert_eq!(role_for_folder("[Gmail]/已发邮件"), "sent");
+        assert_eq!(role_for_folder("Deleted"), "trash");
+    }
+
+    #[test]
+    fn reserved_server_mailboxes_are_hidden() {
+        for name in [
+            "Sync Issues",
+            "Sync Issues/Conflicts",
+            "Sync Issues/Local Failures",
+            "Sync Issues/Server Failures",
+            "同步问题",
+            "同步问题/服务器故障",
+            "Conversation History",
+            "对话历史记录",
+            "Outbox",
+            "发件箱",
+            "Notes",
+            "便笺",
+            "Calendar",
+            "日历",
+            "Contacts",
+            "联系人",
+            "Tasks",
+            "任务",
+            "Journal",
+            "日记",
+            "[Gmail]",
+        ] {
+            assert!(is_reserved_folder(name), "{name} should be reserved");
+        }
+        // Real folders must never be swallowed — a wrong guess hides mail.
+        for name in [
+            "INBOX",
+            "[Gmail]/All Mail",
+            "工作",
+            "Receipts/2026",
+            "Draft notes",
+            "My Calendar Archive",
+        ] {
+            assert!(!is_reserved_folder(name), "{name} must stay visible");
+        }
+    }
+
+    #[test]
+    fn only_custom_folders_reach_the_sidebar() {
+        assert!(is_hidden_folder("[Gmail]/已发邮件", "sent"));
+        assert!(is_hidden_folder("Deleted", "trash"));
+        assert!(is_hidden_folder("Sync Issues", "custom"));
+        assert!(!is_hidden_folder("工作/2026", "custom"));
     }
 }

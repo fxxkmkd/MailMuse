@@ -1539,7 +1539,10 @@ pub async fn sync_account_cmd(
             .map(|m| m.folder_role.to_ascii_lowercase())
             .collect();
         for role in ["sent", "drafts", "spam", "trash", "archive"] {
-            if indexed.contains(role) {
+            // 垃圾邮件 is refreshed on every manual sync even when it is already
+            // indexed: a spam filing that happened on the server after the last
+            // pull is exactly the mail the user is looking for.
+            if role != "spam" && indexed.contains(role) {
                 continue;
             }
             if let Err(err) = crate::mail::sync::sync_folder(inner.clone(), &id, role).await {
@@ -1555,6 +1558,33 @@ pub async fn sync_account_cmd(
 pub async fn folders(state: tauri::State<'_, Arc<AppState>>, id: String) -> ApiResult<Value> {
     let list = sync::folders(&state, &id).await?;
     Ok(Value::Array(list))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderRef {
+    pub account_id: String,
+    #[serde(default)]
+    pub folder: String,
+}
+
+/// Pull the next window of older mail in a folder into the local store.
+///
+/// The list is paged from local data, so without this the user could never
+/// scroll past whatever the initial sync happened to fetch.
+#[tauri::command]
+pub async fn backfill_folder(
+    state: tauri::State<'_, Arc<AppState>>,
+    params: FolderRef,
+) -> ApiResult<Value> {
+    let folder = if params.folder.is_empty() {
+        "inbox".to_string()
+    } else {
+        params.folder
+    };
+    let fetched =
+        crate::mail::sync::backfill(state.inner().clone(), &params.account_id, &folder).await?;
+    Ok(json!({ "fetched": fetched, "hasMore": fetched > 0 }))
 }
 
 /* -------------------------------------------------------------------- mail */
@@ -1728,7 +1758,9 @@ pub async fn list_threads(
 
     let total = list.len();
     let offset = params.offset.unwrap_or(0);
-    let limit = params.limit.unwrap_or(50).clamp(1, 200);
+    // Paged, not capped: the front-end asks for the next page as the user
+    // scrolls, and 200 was low enough to hide mail in a busy mailbox.
+    let limit = params.limit.unwrap_or(100).clamp(1, 500);
     let page: Vec<Value> = list
         .iter()
         .skip(offset)
@@ -3623,6 +3655,9 @@ mod wire_args {
             "delete_account" | "test_account" | "sync_account_cmd" | "folders" => {
                 parse::<WithId>(args.clone(), command)
             }
+            // Takes a single `params: FolderRef`, so the payload is wrapped
+            // (`{ params: { accountId, folder } }`) exactly like `list_threads`.
+            "backfill_folder" => parse::<FolderRef>(wrapped("params")?, command),
             "save_attachment" | "open_attachment" => parse::<WithAttachment>(args.clone(), command),
             "download_raw" | "save_raw" => parse::<WithMessageId>(args.clone(), command),
 
@@ -3728,5 +3763,51 @@ mod list_filter_tests {
         assert_eq!(out.len(), 1);
         let out = apply_list_filters(vec![inbox], Some("all"), None, None);
         assert_eq!(out.len(), 1);
+    }
+
+    /// Two accounts with very different mailbox sizes must stay independent and
+    /// come back complete — no shared cursor, no silent window cap. This is the
+    /// regression guard for "every mailbox only shows 31 messages".
+    #[test]
+    fn accounts_of_different_sizes_are_independent_and_complete() {
+        fn build(account: &str, count: u32) -> Vec<Message> {
+            (1..=count)
+                .map(|uid| {
+                    let mut m = msg("INBOX", "inbox", true, false);
+                    m.id = format!("{account}::INBOX::{uid}");
+                    m.account_id = account.to_string();
+                    m.uid = uid;
+                    m.message_id = format!("<{account}-{uid}@example.test>");
+                    m.subject = format!("{account} message {uid}");
+                    m
+                })
+                .collect()
+        }
+
+        let small = crate::threads::group(build("acc_a", 31));
+        let large = crate::threads::group(build("acc_b", 250));
+        assert_eq!(small.len(), 31);
+        assert_eq!(large.len(), 250, "a large mailbox must not be truncated");
+
+        // Every message is reachable through the folder filter, account by
+        // account: no cross-account bleed, nothing dropped.
+        let small_view = apply_list_filters(small.clone(), Some("inbox"), None, None);
+        let large_view = apply_list_filters(large.clone(), Some("inbox"), None, None);
+        assert_eq!(small_view.len(), 31);
+        assert_eq!(large_view.len(), 250);
+        assert!(large_view.iter().all(|t| t.account_id == "acc_b"));
+        assert!(small_view.iter().all(|t| t.account_id == "acc_a"));
+
+        // Paging through the large mailbox yields every thread exactly once.
+        let limit = 100usize;
+        let mut seen = std::collections::HashSet::new();
+        let mut offset = 0usize;
+        while offset < large_view.len() {
+            for t in large_view.iter().skip(offset).take(limit) {
+                assert!(seen.insert(t.id.clone()), "duplicate row across pages");
+            }
+            offset += limit;
+        }
+        assert_eq!(seen.len(), 250);
     }
 }

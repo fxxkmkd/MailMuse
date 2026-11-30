@@ -207,7 +207,9 @@ pub struct SyncSettings {
 impl Default for SyncSettings {
     fn default() -> Self {
         Self {
-            initial_limit: 120,
+            // A first page big enough that a normal mailbox is fully local;
+            // anything older arrives through the paging backfill.
+            initial_limit: 300,
             mark_read_on_open: true,
             fetch_html: true,
             idle: true,

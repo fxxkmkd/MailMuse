@@ -43,6 +43,21 @@ fn backoff(step: usize) -> Duration {
     Duration::from_secs(BACKOFF_STEPS[step.min(BACKOFF_STEPS.len() - 1)])
 }
 
+/// Highest inbox UID already persisted for this account (0 when the profile
+/// has never been synced). The IDLE cursor and the poll's incremental path
+/// both start from here, which is what keeps a restart from re-downloading the
+/// whole window.
+pub(crate) fn newest_inbox_uid(state: &Arc<AppState>, account_id: &str) -> u32 {
+    state
+        .store
+        .messages_for_account(account_id)
+        .into_iter()
+        .filter(|m| m.folder_role.eq_ignore_ascii_case("inbox"))
+        .map(|m| m.uid)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Blocking: returns once the selected mailbox changes.
 fn wait_for_change(acc: &Account, cred: &imap::Credential) -> Result<(), String> {
     let mut session = imap::open(acc, cred)?;
@@ -114,9 +129,11 @@ pub fn ensure(state: &Arc<AppState>) {
 
 async fn watch(state: Arc<AppState>, account_id: String) {
     let mut step = 0usize;
-    // Highest UID already persisted for this mailbox. 0 = no baseline yet, so
-    // the first wake-up falls back to the bounded full sync.
-    let mut last_uid: u32 = 0;
+    // Highest UID already persisted for this mailbox. Seeded from the store so
+    // a restart does not re-download the whole window, and so the first IDLE
+    // wake-up only fetches genuinely new mail.
+    let mut last_uid: u32 = newest_inbox_uid(&state, &account_id);
+    let mut first_round = true;
     loop {
         let account = match accounts::get(&state, &account_id) {
             Ok(account) => account,
@@ -137,6 +154,58 @@ async fn watch(state: Arc<AppState>, account_id: String) {
                 continue;
             }
         };
+
+        // Seed / repair the local window before settling into IDLE.
+        //
+        // Two cases matter here:
+        //   * a brand-new profile, which would otherwise sit at whatever the
+        //     first catch-up fetched (the "every mailbox only has 31 messages"
+        //     report);
+        //   * a profile written by an older build whose window was truncated —
+        //     the server advertises more messages than we hold, so one bounded
+        //     refresh fills the gap.
+        // Both are one round-trip (SELECT) when nothing needs doing.
+        if first_round || last_uid == 0 {
+            first_round = false;
+            let local = state
+                .store
+                .messages_for_account(&account_id)
+                .into_iter()
+                .filter(|m| m.folder_role.eq_ignore_ascii_case("inbox"))
+                .count();
+            let behind = if local == 0 {
+                true
+            } else {
+                let acc = account.clone();
+                let credential = cred.clone();
+                matches!(
+                    tokio::task::spawn_blocking(move || imap::inbox_total(&acc, &credential)).await,
+                    Ok(Ok(total)) if total as usize > local
+                )
+            };
+            if behind {
+                match sync::sync_account(state.clone(), &account_id, None).await {
+                    Ok(report) => {
+                        sync::emit_new(&state, &report);
+                        last_uid = newest_inbox_uid(&state, &account_id);
+                        if last_uid == 0 {
+                            tokio::time::sleep(backoff(step)).await;
+                            step += 1;
+                            continue;
+                        }
+                    }
+                    Err(err) => {
+                        crate::trace::log(&format!(
+                            "idle | {account_id} 首次同步失败: {}",
+                            err.message
+                        ));
+                        tokio::time::sleep(backoff(step)).await;
+                        step += 1;
+                        continue;
+                    }
+                }
+            }
+        }
 
         let acc = account.clone();
         // A clone of the credential goes into the blocking wait; the original
@@ -192,8 +261,11 @@ async fn watch(state: Arc<AppState>, account_id: String) {
                 }
 
                 // Phase 2 — bounded catch-up for flags/moves (usually finds
-                // nothing new after phase 1, so it stays silent).
-                if let Ok(report) = sync::sync_account(state.clone(), &account_id, Some(30)).await {
+                // nothing new after phase 1). This must **not** go through
+                // `sync_account`: that takes the per-account guard we are
+                // already holding, and a tokio mutex is not reentrant, so the
+                // watcher would block forever after its first notification.
+                if let Ok(report) = sync::refresh_window(state.clone(), &account_id, 30).await {
                     sync::emit_new(&state, &report);
                 }
             }

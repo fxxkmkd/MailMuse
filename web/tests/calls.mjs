@@ -77,6 +77,8 @@ export const calls = [
     },
   ],
   ['/mail/thread', { query: { accountId: ACCOUNT, id: 't_1' } }],
+  // Scrolled past the synced window: pull one older page for this folder.
+  ['/mail/backfill', { method: 'POST', query: { accountId: ACCOUNT, folder: 'inbox' } }],
   ['/mail/flags', { method: 'POST', body: { id: 'm_1', seen: true, flagged: false } }],
   ['/mail/move', { method: 'POST', body: { id: 'm_1', folder: 'archive' } }],
   [

@@ -93,6 +93,12 @@ export function toCommand(path, { method = 'GET', body, query } = {}) {
       },
     ],
     'mail/thread': ['get_thread', { params: { accountId: q.accountId, id: q.id } }],
+    // Pull older mail into the local store when the list is scrolled past the
+    // window the last sync fetched.
+    'mail/backfill': [
+      'backfill_folder',
+      { params: { accountId: q.accountId ?? body?.accountId, folder: q.folder ?? body?.folder } },
+    ],
     'mail/flags': ['set_flags', { body: body || {} }],
     'mail/move': ['move_message', { body: body || {} }],
     'mail/send': ['send_mail', { body: body || {} }],

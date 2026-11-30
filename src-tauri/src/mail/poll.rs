@@ -73,7 +73,7 @@ async fn run(state: Arc<AppState>, account_id: String) {
         if !needs_polling(&state, &account_id) {
             return;
         }
-        match sync::sync_account(state.clone(), &account_id, Some(20)).await {
+        match sync::sync_incremental(state.clone(), &account_id).await {
             Ok(report) => sync::emit_new(&state, &report),
             Err(err) => {
                 // Polling failures are routine (offline laptop, sleeping
@@ -102,7 +102,10 @@ pub async fn sync_all(state: Arc<AppState>) {
     for id in ids {
         let state = state.clone();
         tasks.push(tauri::async_runtime::spawn(async move {
-            match sync::sync_account(state.clone(), &id, Some(30)).await {
+            // Incremental, not a fixed "recent N" window: the old focus sync
+            // re-fetched the same 30 bodies every time the window was focused
+            // and never grew the local mailbox past them.
+            match sync::sync_incremental(state.clone(), &id).await {
                 Ok(report) => sync::emit_new(&state, &report),
                 Err(err) => crate::trace::log(&format!("poll | sync_all {id}: {}", err.message)),
             }

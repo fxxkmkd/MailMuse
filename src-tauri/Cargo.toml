@@ -1,6 +1,6 @@
 [package]
 name = "mailmuse"
-version = "0.2.24"
+version = "0.2.25"
 description = "Local-first, open-source mail client with bring-your-own-model AI"
 authors = ["MailMuse"]
 edition = "2021"
@@ -44,6 +44,9 @@ rand = "0.8"
 url = "2"
 percent-encoding = "2"
 imap = "3.0.0-alpha.15"
+# Re-exported by `imap` but not as a public path; needed to read RFC 6154
+# `SPECIAL-USE` LIST attributes (\Junk, \Sent, …).
+imap-proto = "0.16"
 native-tls = "0.2"
 # OS-level TCP keepalive on the raw mail transports (SO_KEEPALIVE with a
 # concrete time/interval/retry budget — `std::net` only offers the on/off

@@ -704,6 +704,10 @@ export const DEMO = {
 
       'mail/thread': ({ query }) => ({ ...threadDetail(findThread(query?.id)), ai: { autoSummary: true } }),
 
+      // The demo backend has every message in memory: paging older mail is a
+      // no-op, but the route must exist so the scroll handler does not throw.
+      'mail/backfill': () => ({ fetched: 0, hasMore: false }),
+
       'mail/flags': ({ body }) => {
         for (const t of demoThreads) {
           for (const m of t.messages) {

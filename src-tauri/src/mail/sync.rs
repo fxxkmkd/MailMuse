@@ -65,9 +65,159 @@ async fn sync_account_locked(
         accounts::credential(&state, &account).await?
     };
 
-    let (remote, total, mailbox) = match transport.as_str() {
+    let (remote, total, mailbox) = fetch_role(&state, &account, &cred, "inbox", limit).await?;
+
+    let role = providers::role_for_folder(&mailbox);
+    // persist() does synchronous disk IO (jsonl reads/writes + blob writes).
+    // Running it on the async runtime blocks every other request on that
+    // worker; move it to the blocking pool so a large sync does not stall the
+    // server. The state Arc is cloned into the task so the closure is 'static.
+    let state_for_persist = state.clone();
+    let account_id_for_persist = account.id.clone();
+    let mailbox_for_persist = mailbox.clone();
+    let role_for_persist = role.clone();
+    let new_messages = tokio::task::spawn_blocking(move || {
+        persist(
+            &state_for_persist,
+            &account_id_for_persist,
+            &mailbox_for_persist,
+            &role_for_persist,
+            remote,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))?;
+
+    // 垃圾邮件 is the one folder the background pipeline must not skip: a
+    // misfiled invoice never shows up in INBOX, so "sync everything the user
+    // cares about" has to include it. Throttled per account to keep the 20 s
+    // poll from re-downloading the junk folder on every tick.
+    pull_junk(&state, &account, &cred, limit).await;
+
+    let mut updated = account.clone();
+    updated.last_sync_at = Some(now_iso());
+    updated.status = "ok".into();
+    updated.status_message.clear();
+    let _ = state.store.accounts.put(updated);
+
+    Ok(SyncReport {
+        account_id: account_id.to_string(),
+        mailbox,
+        transport,
+        fetched: total as usize,
+        total,
+        new_messages,
+    })
+}
+
+/// One cheap poll for the background loop: append only UIDs newer than the
+/// newest one we already hold.
+///
+/// The adaptive poll used to call [`sync_account`] with a fixed "recent N"
+/// window, which made every tick re-download the same handful of bodies and,
+/// on a freshly installed profile, left the store holding only that window —
+/// the "每个邮箱都只有 31 封" bug. A UID cursor keeps the local mailbox growing
+/// instead of circling a fixed slice of it.
+pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResult<SyncReport> {
+    let lock = state.sync_lock(account_id);
+    let _guard = lock.lock().await;
+    let account = accounts::get(&state, account_id)?;
+    // POP3 / EWS / MAPI have no UID cursor to advance: a stable UID/UIDL hash
+    // makes a bounded recent fetch idempotent. Seed the full window on an empty
+    // profile, then keep polls cheap.
+    if account.usable_transport() != "imap" {
+        let local = state.store.messages_for_account(account_id).len();
+        let limit = if local == 0 { None } else { Some(60) };
+        return sync_account_locked(state, account_id, limit).await;
+    }
+
+    let after = state
+        .store
+        .messages_for_account(account_id)
+        .into_iter()
+        .filter(|m| m.folder_role.eq_ignore_ascii_case("inbox"))
+        .map(|m| m.uid)
+        .max()
+        .unwrap_or(0);
+    if after == 0 {
+        // Nothing indexed yet (fresh profile or a brand-new account): seed the
+        // full configured window instead of a token slice.
+        return sync_account_locked(state, account_id, None).await;
+    }
+
+    let cred = accounts::credential(&state, &account).await?;
+    let acc = account.clone();
+    let credential = cred.clone();
+    let (rows, _highest) = tokio::task::spawn_blocking(move || {
+        imap::fetch_new_since(&acc, &credential, "INBOX", after)
+    })
+    .await
+    .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
+    .map_err(ApiError::upstream)?;
+
+    let remote = rows
+        .into_iter()
+        .map(|m| (m.uid, m.flags, m.parsed))
+        .collect::<Vec<_>>();
+    let report = ingest_remote(state.clone(), account_id, "INBOX", remote).await?;
+    pull_junk(&state, &account, &cred, 120).await;
+    Ok(report)
+}
+
+/// Re-read the newest `limit` messages of INBOX so server-side flag and move
+/// changes (read on the phone, archived on the web) reach the list.
+///
+/// The caller **must** already hold the per-account sync guard: the IDLE
+/// watcher uses this instead of [`sync_account`] precisely because taking the
+/// same tokio mutex twice deadlocks.
+pub async fn refresh_window(
+    state: Arc<AppState>,
+    account_id: &str,
+    limit: u32,
+) -> ApiResult<SyncReport> {
+    let account = accounts::get(&state, account_id)?;
+    let cred = accounts::credential(&state, &account).await?;
+    let (remote, total, mailbox) = fetch_role(&state, &account, &cred, "inbox", limit).await?;
+    let role = providers::role_for_folder(&mailbox);
+    let state_for_persist = state.clone();
+    let account_id_for_persist = account.id.clone();
+    let mailbox_for_persist = mailbox.clone();
+    let new_messages = tokio::task::spawn_blocking(move || {
+        persist(
+            &state_for_persist,
+            &account_id_for_persist,
+            &mailbox_for_persist,
+            &role,
+            remote,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))?;
+
+    Ok(SyncReport {
+        account_id: account.id,
+        mailbox,
+        transport: "imap".into(),
+        fetched: total as usize,
+        total,
+        new_messages,
+    })
+}
+
+/// Fetch one folder by canonical role, whichever transport the account uses.
+///
+/// Returns `(messages, server total, mailbox name to persist)`. Only INBOX is
+/// reachable on POP3/MAPI, and those transports ignore `role`.
+async fn fetch_role(
+    state: &Arc<AppState>,
+    account: &crate::model::Account,
+    cred: &imap::Credential,
+    role: &str,
+    limit: u32,
+) -> ApiResult<(Vec<(u32, Flags, mime::Parsed)>, u32, String)> {
+    match account.usable_transport() {
         "ews" => {
-            let items = ews::find_items(&state.http(), &account, &cred, "inbox", limit).await?;
+            let items = ews::find_items(&state.http(), account, cred, role, limit).await?;
             // EWS GetItem is one SOAP call per batch: cap the bodies we pull to
             // a sane per-request ceiling instead of the old hard-coded 25, but
             // still avoid asking the server for hundreds of full MIME blobs in
@@ -80,7 +230,7 @@ async fn sync_account_locked(
                 .take(EWS_BODY_BATCH)
                 .collect();
             let mut bodies: HashMap<String, ews::EwsItem> = HashMap::new();
-            if let Ok(full) = ews::get_items(&state.http(), &account, &cred, &ids).await {
+            if let Ok(full) = ews::get_items(&state.http(), account, cred, &ids).await {
                 for item in full {
                     bodies.insert(item.item_id.clone(), item);
                 }
@@ -101,7 +251,15 @@ async fn sync_account_locked(
                     ews::to_parsed(&merged),
                 ));
             }
-            (converted, items.len() as u32, "Inbox".to_string())
+            let name = match role {
+                "spam" => "Junk Email",
+                "sent" => "Sent Items",
+                "drafts" => "Drafts",
+                "trash" => "Deleted Items",
+                "archive" => "Archive",
+                _ => "Inbox",
+            };
+            Ok((converted, items.len() as u32, name.to_string()))
         }
         "mapi" => {
             // 惰性探测：只在用户手动同步 MAPI 账号时（首次）触发 MAPILogon。
@@ -133,11 +291,11 @@ async fn sync_account_locked(
                     )
                 })
                 .collect::<Vec<_>>();
-            (converted, total, "Inbox".to_string())
+            Ok((converted, total, "Inbox".to_string()))
         }
         "pop3" => {
             let acc = account.clone();
-            let credential = cred;
+            let credential = cred.clone();
             let fetched =
                 tokio::task::spawn_blocking(move || pop3::fetch_recent(&acc, &credential, limit))
                     .await
@@ -147,13 +305,19 @@ async fn sync_account_locked(
                 .into_iter()
                 .map(|r| (r.uid, r.flags, r.parsed))
                 .collect::<Vec<_>>();
-            (converted, total, "INBOX".to_string())
+            Ok((converted, total, "INBOX".to_string()))
         }
         _ => {
             let acc = account.clone();
-            let credential = cred;
-            let (fetched, total) = tokio::task::spawn_blocking(move || {
-                imap::fetch_recent(&acc, &credential, "INBOX", limit)
+            let credential = cred.clone();
+            let wanted = role.to_string();
+            let (fetched, total, mailbox) = tokio::task::spawn_blocking(move || {
+                if wanted == "inbox" {
+                    imap::fetch_recent(&acc, &credential, "INBOX", limit)
+                        .map(|(rows, total)| (rows, total, "INBOX".to_string()))
+                } else {
+                    imap::fetch_folder(&acc, &credential, &wanted, limit)
+                }
             })
             .await
             .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))??;
@@ -161,45 +325,136 @@ async fn sync_account_locked(
                 .into_iter()
                 .map(|r| (r.uid, r.flags, r.parsed))
                 .collect::<Vec<_>>();
-            (converted, total, "INBOX".to_string())
+            Ok((converted, total, mailbox))
         }
-    };
+    }
+}
 
-    let role = providers::role_for_folder(&mailbox);
-    // persist() does synchronous disk IO (jsonl reads/writes + blob writes).
-    // Running it on the async runtime blocks every other request on that
-    // worker; move it to the blocking pool so a large sync does not stall the
-    // server. The state Arc is cloned into the task so the closure is 'static.
+/// Sync the spam folder as part of a normal inbox sync.
+///
+/// Throttled per account: the adaptive poll runs every 20 s in the foreground,
+/// and re-downloading the junk folder that often would be pure waste. Errors
+/// are logged and swallowed — a broken junk folder must never fail the inbox
+/// sync the user is actually waiting for.
+async fn pull_junk(
+    state: &Arc<AppState>,
+    account: &crate::model::Account,
+    cred: &imap::Credential,
+    limit: u32,
+) {
+    let transport = account.usable_transport();
+    if transport == "pop3" || transport == "mapi" {
+        return;
+    }
+    let key = format!("{}\u{1}bg-junk", account.id);
+    if !state.claim_folder_sync(&key, std::time::Duration::from_secs(180)) {
+        return;
+    }
+    match fetch_role(state, account, cred, "spam", limit).await {
+        Ok((remote, _total, mailbox)) => {
+            if remote.is_empty() {
+                return;
+            }
+            let role = "spam".to_string();
+            let state_for_persist = state.clone();
+            let account_id = account.id.clone();
+            let mailbox_for_persist = mailbox.clone();
+            let persisted = tokio::task::spawn_blocking(move || {
+                persist(&state_for_persist, &account_id, &mailbox_for_persist, &role, remote)
+            })
+            .await;
+            match persisted {
+                Ok(count) if count > 0 => {
+                    crate::trace::log(&format!(
+                        "sync | {} 垃圾邮件新增 {count} 封",
+                        account.email
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    crate::trace::log(&format!("sync | 垃圾邮件持久化失败: {err}"));
+                }
+            }
+        }
+        Err(err) => {
+            // Let the next tick retry: an expired token or a dropped socket
+            // should not silence the folder for three minutes.
+            state.release_folder_sync(&key);
+            crate::trace::log(&format!(
+                "sync | {} 垃圾邮件同步失败: {}",
+                account.email, err.message
+            ));
+        }
+    }
+}
+
+/// Pull the next window of *older* mail for a folder into the local store.
+///
+/// The initial sync only keeps the newest `initialLimit` messages; without this
+/// a mailbox with thousands of messages could never be browsed past that
+/// window even though the list is paged. The front-end calls it when the user
+/// scrolls to the end of a folder.
+pub async fn backfill(state: Arc<AppState>, account_id: &str, folder: &str) -> ApiResult<usize> {
+    let account = accounts::get(&state, account_id)?;
+    if account.usable_transport() != "imap" {
+        return Ok(0);
+    }
+    let role = providers::role_for_folder(folder);
+    let wanted_name = providers::decode_modified_utf7(folder);
+    // A custom folder has no role of its own (`role_for_folder` says "custom"
+    // for all of them), so only the mailbox name may be used there — matching
+    // on "custom" would take the cursor from an unrelated label.
+    let by_role = role != "custom";
+    // Oldest UID we already hold for this folder — the paging cursor.
+    let before = state
+        .store
+        .messages_for_account(account_id)
+        .into_iter()
+        .filter(|m| {
+            (by_role && m.folder_role.eq_ignore_ascii_case(&role))
+                || m.mailbox.eq_ignore_ascii_case(folder)
+                || providers::decode_modified_utf7(&m.mailbox).eq_ignore_ascii_case(&wanted_name)
+        })
+        .map(|m| m.uid)
+        .min();
+    let Some(before) = before else {
+        // Nothing indexed yet: the normal folder sync seeds the newest window.
+        return Ok(0);
+    };
+    if before <= 1 {
+        return Ok(0);
+    }
+
+    let cred = accounts::credential(&state, &account).await?;
+    let acc = account.clone();
+    let wanted = folder.to_string();
+    let (rows, mailbox) = tokio::task::spawn_blocking(move || {
+        imap::fetch_before(&acc, &cred, &wanted, before, 200)
+    })
+    .await
+    .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
+    .map_err(ApiError::upstream)?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let fetched = rows.len();
+    let persisted_role = providers::role_for_folder(&mailbox);
     let state_for_persist = state.clone();
     let account_id_for_persist = account.id.clone();
     let mailbox_for_persist = mailbox.clone();
-    let role_for_persist = role.clone();
-    let new_messages = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         persist(
             &state_for_persist,
             &account_id_for_persist,
             &mailbox_for_persist,
-            &role_for_persist,
-            remote,
+            &persisted_role,
+            rows.into_iter().map(|m| (m.uid, m.flags, m.parsed)).collect(),
         )
     })
     .await
     .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))?;
-
-    let mut updated = account.clone();
-    updated.last_sync_at = Some(now_iso());
-    updated.status = "ok".into();
-    updated.status_message.clear();
-    let _ = state.store.accounts.put(updated);
-
-    Ok(SyncReport {
-        account_id: account_id.to_string(),
-        mailbox,
-        transport,
-        fetched: total as usize,
-        total,
-        new_messages,
-    })
+    Ok(fetched)
 }
 
 /// Persist remote messages that were already fetched (the IDLE watcher's
@@ -473,15 +728,12 @@ pub async fn folders(state: &AppState, account_id: &str) -> ApiResult<Vec<serde_
     }
     let cred = accounts::credential(state, &account).await?;
     let acc = account.clone();
-    let names = tokio::task::spawn_blocking(move || imap::list_folders(&acc, &cred))
+    let rows = tokio::task::spawn_blocking(move || imap::list_folders(&acc, &cred))
         .await
         .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))??;
 
-    Ok(names
+    Ok(rows
         .into_iter()
-        .map(|name| {
-            let role = providers::role_for_folder(&name);
-            json!({ "name": name, "role": role })
-        })
+        .map(|f| json!({ "name": f.name, "role": f.role }))
         .collect())
 }
