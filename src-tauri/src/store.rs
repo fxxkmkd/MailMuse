@@ -133,6 +133,19 @@ where
         guard.values().cloned().collect()
     }
 
+    /// Walk the live rows without cloning them.
+    ///
+    /// [`all`](Self::all) clones the whole table; for `messages` that means
+    /// copying every body and HTML part. Recipient suggestions only need the
+    /// address headers and run while the user types, so paying that per
+    /// keystroke is not acceptable.
+    pub fn for_each(&self, mut f: impl FnMut(&T)) {
+        let guard = self.rows.read().unwrap_or_else(|e| e.into_inner());
+        for row in guard.values() {
+            f(row);
+        }
+    }
+
     pub fn get(&self, id: &str) -> Option<T> {
         let guard = self.rows.read().unwrap_or_else(|e| e.into_inner());
         guard.get(id).cloned()

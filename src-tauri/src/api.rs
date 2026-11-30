@@ -2376,6 +2376,26 @@ pub async fn get_contact_by_email(
     Ok(json!({ "contact": found.map(|c| c.to_value()) }))
 }
 
+/// One entry per address, already ordered best-first.
+///
+/// The compose window asks this on every (debounced) keystroke, so the caller
+/// gets a small, pre-ranked list instead of the whole book to filter itself.
+/// `query` is whatever is in the input — commas and all; only the fragment
+/// being typed is matched.
+#[tauri::command]
+pub async fn suggest_recipients(
+    state: tauri::State<'_, Arc<AppState>>,
+    query: String,
+    limit: Option<usize>,
+) -> ApiResult<Value> {
+    let limit = limit.unwrap_or(crate::contacts::SUGGEST_LIMIT);
+    let rows = crate::contacts::suggest(&state.store, &query, limit);
+    Ok(json!({
+        "suggestions": rows.iter().map(|s| s.to_value()).collect::<Vec<_>>(),
+        "total": rows.len(),
+    }))
+}
+
 /// Whole address book as vCard 3.0 text. The webview turns it into a download;
 /// nothing is written to disk here.
 #[tauri::command]
@@ -4132,6 +4152,16 @@ mod wire_args {
         content: String,
     }
 
+    /// `suggest_recipients(query, limit)` binds two flat scalars, the second
+    /// optional so a caller can take the default result count.
+    #[derive(Deserialize, Serialize)]
+    struct SuggestQuery {
+        #[serde(default)]
+        query: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    }
+
     #[derive(Deserialize, Serialize)]
     #[serde(rename_all = "camelCase")]
     struct PatchBody {
@@ -4291,6 +4321,7 @@ mod wire_args {
 
             // contacts & priority
             "list_contacts" => parse::<ContactsQuery>(args.clone(), command),
+            "suggest_recipients" => parse::<SuggestQuery>(args.clone(), command),
             "upsert_contact" => parse::<ContactInput>(wrapped("body")?, command),
             "delete_contact" => parse::<WithId>(args.clone(), command),
             "get_contact_by_email" => parse::<WithEmail>(args.clone(), command),

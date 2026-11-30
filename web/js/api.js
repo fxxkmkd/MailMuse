@@ -121,6 +121,13 @@ export function toCommand(path, { method = 'GET', body, query } = {}) {
         : { query: q.query ?? '', group: q.group ?? '' },
     ],
     'contacts/lookup': ['get_contact_by_email', { email: q.email }],
+    // Compose autocomplete: contacts, people you wrote to, people who wrote to
+    // you — merged and ranked by the backend, so the dropdown never has to
+    // sort or de-duplicate on the main thread.
+    'contacts/suggest': [
+      'suggest_recipients',
+      { query: q.query ?? '', limit: q.limit ? Number(q.limit) : undefined },
+    ],
     'contacts/export': ['export_contacts_vcf', {}],
     'contacts/import': ['import_contacts_vcf', { content: body?.content ?? '' }],
 

@@ -1879,30 +1879,50 @@ a { color: var(--accent); }
 
 .chip-field { position: relative; }
 .ac-list {
-  position: absolute; left: 0; right: 0; top: calc(100% + 4px);
-  z-index: 40;
+  position: absolute; left: 0; right: 0; top: calc(100% + 6px);
+  z-index: 60;
+  padding: 4px;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  box-shadow: var(--shadow-md);
-  overflow: hidden;
-  max-height: 240px; overflow-y: auto;
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-lg);
+  max-height: 272px; overflow-y: auto;
 }
 .ac-item {
-  display: flex; align-items: center; gap: 8px;
-  width: 100%; padding: 7px 10px;
-  background: transparent; border: 0; text-align: left;
-  font-size: 12.5px; color: var(--text);
+  display: flex; align-items: center; gap: 10px;
+  width: 100%; padding: 7px 9px;
+  background: transparent; border: 0; border-radius: var(--radius-sm);
+  text-align: left; color: var(--text);
 }
 .ac-item:hover, .ac-item.active { background: var(--accent-soft); }
-.ac-item .ac-name { font-weight: 600; }
-.ac-item .ac-mail { color: var(--muted); font-size: 12px; }
-.ac-item .ac-group {
-  margin-left: auto; flex: none;
-  padding: 1px 8px; border-radius: 999px;
-  background: var(--surface-2); color: var(--text-2);
-  font-size: 11px;
+
+/* Round initial avatar. The hue is derived from the address in app.js and is
+   a solid mid-tone, so white initials read the same in light and dark. */
+.ac-avatar {
+  flex: none; width: 28px; height: 28px; border-radius: 50%;
+  display: grid; place-items: center;
+  color: #fff; font-size: 12.5px; font-weight: 600; line-height: 1;
+  user-select: none;
 }
+
+.ac-body { display: flex; flex-direction: column; gap: 1px; flex: 1; min-width: 0; }
+.ac-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ac-name {
+  min-width: 0; font-size: 13px; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ac-name strong { font-weight: 700; color: var(--accent); }
+.ac-mail {
+  font-size: 11.5px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ac-group {
+  margin-left: auto; flex: none;
+  padding: 1px 7px; border-radius: 999px;
+  background: var(--surface-2); color: var(--text-2);
+  font-size: 10.5px; line-height: 1.6;
+}
+.ac-group.is-source { background: transparent; border: 1px solid var(--border); color: var(--muted); }
 
 /* --------------------------------------------------------- contacts modal -- */
 

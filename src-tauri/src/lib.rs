@@ -223,6 +223,7 @@ pub fn run() {
             api::upsert_contact,
             api::delete_contact,
             api::get_contact_by_email,
+            api::suggest_recipients,
             api::export_contacts_vcf,
             api::import_contacts_vcf,
             api::update_message_priority

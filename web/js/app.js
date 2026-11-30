@@ -2481,26 +2481,74 @@ function chipListEl(field) {
   return document.querySelector(`.chip-field[data-chips="${field}"] .chip-list`);
 }
 
+/** The address inside a pill value, which may be `Name <mail@host>`. */
+function chipAddress(value) {
+  const raw = String(value || '').trim();
+  const open = raw.lastIndexOf('<');
+  return open >= 0 && raw.endsWith('>') ? raw.slice(open + 1, -1).trim() : raw;
+}
+
+/** What the pill shows: the person's name when there is one, else the address.
+ *  Same as Gmail — the full `Name <mail>` stays in the tooltip. */
+function chipLabel(value) {
+  const raw = String(value || '').trim();
+  const open = raw.lastIndexOf('<');
+  if (open > 0 && raw.endsWith('>')) {
+    const name = raw.slice(0, open).trim().replace(/^"|"$/g, '');
+    if (name) return name;
+  }
+  return raw;
+}
+
 function chipsRender(field) {
   const list = chipListEl(field);
   if (!list) return;
   list.innerHTML = chipState[field]
     .map(
-      (value, index) => `<span class="chip ${EMAIL_RE.test(value) ? '' : 'invalid'}" title="${esc(value)}">
-        <span class="chip-name">${esc(value)}</span>
+      (value, index) => `<span class="chip ${EMAIL_RE.test(chipAddress(value)) ? '' : 'invalid'}" title="${esc(value)}">
+        <span class="chip-name">${esc(chipLabel(value))}</span>
         <button type="button" class="chip-remove" data-chip-remove="${index}" aria-label="移除 ${esc(value)}">×</button>
       </span>`,
     )
     .join('');
 }
 
-/** Split on comma / semicolon / whitespace so a pasted list lands as pills. */
+/**
+ * Split one header line into addresses.
+ *
+ * Separators inside `<>` or a quoted display name do not count (`"Doe, John"
+ * <j@x.com>` is one recipient), and plain whitespace only separates when every
+ * piece looks like a bare address — otherwise "Priya Raman" would become two
+ * pills the moment the composer folded it. Iteration is per code point, so the
+ * full-width `，` / `；` a Chinese IME produces are handled the same way.
+ */
+function splitRecipients(raw) {
+  const text = String(raw || '');
+  const parts = [];
+  let buf = '';
+  let depth = 0;
+  let quoted = false;
+  for (const ch of text) {
+    if (ch === '"') quoted = !quoted;
+    else if (!quoted && ch === '<') depth += 1;
+    else if (!quoted && ch === '>' && depth > 0) depth -= 1;
+    if (!quoted && depth === 0 && (ch === ',' || ch === ';' || ch === '，' || ch === '；')) {
+      if (buf.trim()) parts.push(buf.trim());
+      buf = '';
+      continue;
+    }
+    buf += ch;
+  }
+  if (buf.trim()) parts.push(buf.trim());
+  return parts.flatMap((part) => {
+    if (part.includes('<') || part.includes('"')) return [part];
+    const pieces = part.split(/\s+/).filter(Boolean);
+    return pieces.length > 1 && pieces.every((p) => p.includes('@')) ? pieces : [part];
+  });
+}
+
 function chipsAdd(field, raw) {
-  const parts = String(raw || '')
-    .split(/[,;，；\s]+/)
-    .map((part) => part.trim())
-    .filter(Boolean);
-  for (const part of parts) {
+  for (const part of splitRecipients(raw)) {
     if (!chipState[field].some((value) => value.toLowerCase() === part.toLowerCase())) {
       chipState[field].push(part);
     }
@@ -2605,7 +2653,13 @@ function bindChipField(field) {
       chipsRender(field);
     }
   });
-  input.addEventListener('blur', () => chipsCommit(field));
+  // Leaving the field closes the suggestion list as well as committing the
+  // half-typed address; a click on a suggestion never gets here because its
+  // `mousedown` is cancelled above.
+  input.addEventListener('blur', () => {
+    acHide(field);
+    chipsCommit(field);
+  });
   input.addEventListener('paste', (event) => {
     const text = event.clipboardData?.getData('text') || '';
     if (!/[,;，；\s]/.test(text.trim())) return;
@@ -3225,6 +3279,15 @@ function bindComposeEvents() {
   // Multi-recipient pills: Enter/Tab/comma/semicolon commit, Backspace on an
   // empty box removes the last one, and a pasted list splits into pills.
   for (const field of ['to', 'cc', 'bcc']) bindChipField(field);
+
+  // Clicking the empty space around a field (or anywhere else) dismisses the
+  // suggestion list; the field itself is excluded so a click into it is a
+  // no-op rather than a close-then-reopen.
+  document.addEventListener('mousedown', (event) => {
+    if (!acState.field) return;
+    const wrap = chipFieldEl(acState.field);
+    if (wrap && !wrap.contains(event.target)) acHide(acState.field);
+  });
 
   // The sender picker is rebuilt on every compose open; keep the selection.
   $('#compose-from').addEventListener('change', (event) => {
@@ -4336,9 +4399,22 @@ async function applyContactGroup(group) {
   }
 }
 
-/* ------------------------------------------------ compose autocomplete (To/Cc) */
+/* ------------------------------------------ compose autocomplete (To/Cc/Bcc) */
 
-const acState = { field: null, items: [], index: -1 };
+/**
+ * Live recipient suggestions.
+ *
+ * `suggest_recipients` merges three sources the webview cannot see on its own —
+ * the address book, people this mailbox has written to, and people who wrote to
+ * it — and returns them already ranked. Requests are debounced by 120 ms and
+ * tagged with a sequence number, so a slow answer for "pr" can never overwrite
+ * the newer one for "priya".
+ */
+const acState = { field: null, items: [], index: -1, fragment: '', timer: 0, seq: 0 };
+const AC_DEBOUNCE_MS = 120;
+/** Soft, mid-saturation hues: white initials stay legible in both themes. */
+const AC_HUES = [210, 262, 320, 348, 18, 36, 152, 178];
+const AC_SOURCE_LABEL = { sent: '已发送', received: '来信' };
 
 function acBox(field) {
   const wrap = chipFieldEl(field);
@@ -4354,21 +4430,74 @@ function acBox(field) {
 }
 
 function acHide(field) {
+  clearTimeout(acState.timer);
   const box = field ? acBox(field) : null;
   if (box) box.hidden = true;
   acState.field = null;
   acState.items = [];
   acState.index = -1;
+  acState.fragment = '';
+  // Anything still in flight is now stale; bump the token so its answer lands
+  // on the floor instead of reopening the list the user just dismissed.
+  acState.seq += 1;
 }
 
-/** Filter the local address book against what is typed. Deliberately client
- *  side: the whole book is already in memory, so no round trip per keystroke. */
-function acCandidates(query) {
+/** The piece of the field the caret is in: everything after the last comma. */
+function acFragment(value) {
+  const parts = String(value || '').split(/[,;，；]/);
+  return (parts[parts.length - 1] || '').trim();
+}
+
+/** Local book only — used when the backend call fails, so the typing
+ *  experience degrades to what it was instead of going silent. */
+function acLocal(query) {
   const needle = contactKey(query);
   if (!needle) return [];
   return state.contacts.list
-    .filter((c) => contactKey(c.email).includes(needle) || String(c.displayName || '').toLowerCase().includes(needle))
-    .slice(0, 6);
+    .filter(
+      (c) =>
+        contactKey(c.email).includes(needle) ||
+        String(c.displayName || '').toLowerCase().includes(needle),
+    )
+    .slice(0, 8)
+    .map((c) => ({ email: c.email, displayName: c.displayName || '', source: 'contact', group: c.group || '' }));
+}
+
+async function acQuery(field, fragment) {
+  const seq = ++acState.seq;
+  let items = [];
+  try {
+    const out = await api('/contacts/suggest', { query: { query: fragment, limit: 8 } });
+    items = Array.isArray(out?.suggestions) ? out.suggestions : [];
+  } catch {
+    items = acLocal(fragment);
+  }
+  const input = $(`#compose-${field}`);
+  // Dropped if a newer keystroke, a pick or a blur happened meanwhile.
+  if (seq !== acState.seq || !input) return;
+  if (acFragment(input.value).toLowerCase() !== fragment.toLowerCase()) return;
+  acState.field = field;
+  acState.fragment = fragment;
+  acState.items = items;
+  acState.index = items.length ? 0 : -1;
+  acRender(field, items, acState.index);
+}
+
+function acAvatarColor(email) {
+  const key = contactKey(email);
+  let hash = 0;
+  for (let i = 0; i < key.length; i += 1) hash = (hash * 31 + key.charCodeAt(i)) % 100003;
+  return `hsl(${AC_HUES[hash % AC_HUES.length]} 46% 47%)`;
+}
+
+/** Escape, then wrap the matched run in <strong>. Slicing is by JS string
+ *  indices (UTF-16), which never cuts a character in half the way a byte
+ *  offset would. */
+function acHighlight(text, needle) {
+  const raw = String(text || '');
+  const at = needle ? raw.toLowerCase().indexOf(needle.toLowerCase()) : -1;
+  if (at < 0) return esc(raw);
+  return `${esc(raw.slice(0, at))}<strong>${esc(raw.slice(at, at + needle.length))}</strong>${esc(raw.slice(at + needle.length))}`;
 }
 
 function acRender(field, items, index) {
@@ -4377,20 +4506,32 @@ function acRender(field, items, index) {
   box.hidden = !items.length;
   if (!items.length) return;
   box.innerHTML = items
-    .map(
-      (c, i) => `<button type="button" class="ac-item ${i === index ? 'active' : ''}" data-ac-index="${i}">
-        <span class="ac-name">${esc(c.displayName || c.email)}</span>
-        <span class="ac-mail">${esc(c.email)}</span>
-        <span class="ac-group">${esc(c.group)}</span>
-      </button>`,
-    )
+    .map((person, i) => {
+      const name = person.displayName || person.email;
+      const initial = name.trim().charAt(0).toUpperCase() || '?';
+      const group = person.group && person.group !== '默认' ? person.group : '';
+      const tag = group || AC_SOURCE_LABEL[person.source] || '';
+      return `<button type="button" class="ac-item ${i === index ? 'active' : ''}" data-ac-index="${i}">
+        <span class="ac-avatar" style="background:${acAvatarColor(person.email)}">${esc(initial)}</span>
+        <span class="ac-body">
+          <span class="ac-line">
+            <span class="ac-name">${acHighlight(name, acState.fragment)}</span>
+            ${tag ? `<span class="ac-group ${group ? '' : 'is-source'}">${esc(tag)}</span>` : ''}
+          </span>
+          <span class="ac-mail">${esc(person.email)}</span>
+        </span>
+      </button>`;
+    })
     .join('');
 }
 
+/** Put the picked person into the field as `Name <mail>` and leave the caret
+ *  ready for the next one — the pill row is the comma. */
 function acPick(field, index) {
   const person = acState.items[index];
   if (!person) return;
-  chipsAdd(field, person.email);
+  const name = String(person.displayName || '').replace(/[<>,;"，；]/g, ' ').replace(/\s+/g, ' ').trim();
+  chipsAdd(field, name ? `${name} <${person.email}>` : person.email);
   const input = $(`#compose-${field}`);
   if (input) {
     input.value = '';
@@ -4411,6 +4552,11 @@ function acKeydown(field, event) {
     return true;
   }
   if (event.key === 'Enter' || event.key === 'Tab') {
+    // The rows on screen can predate the last keystroke (debounce window).
+    // Never commit somebody the user has already typed past — fall through so
+    // the normal "commit what is typed" path runs instead.
+    const input = $(`#compose-${field}`);
+    if (!input || acFragment(input.value).toLowerCase() !== acState.fragment.toLowerCase()) return false;
     event.preventDefault();
     acPick(field, acState.index >= 0 ? acState.index : 0);
     return true;
@@ -4423,14 +4569,18 @@ function acKeydown(field, event) {
   return false;
 }
 
+/** Keystroke → debounce → query. One character is enough. */
 function acUpdate(field) {
   const input = $(`#compose-${field}`);
   if (!input) return;
-  const items = acCandidates(input.value);
+  const fragment = acFragment(input.value);
+  clearTimeout(acState.timer);
+  if (!fragment) {
+    acHide(field);
+    return;
+  }
   acState.field = field;
-  acState.items = items;
-  acState.index = items.length ? 0 : -1;
-  acRender(field, items, acState.index);
+  acState.timer = setTimeout(() => acQuery(field, fragment), AC_DEBOUNCE_MS);
 }
 
 /* ---------------------------------------------------------- priority actions */

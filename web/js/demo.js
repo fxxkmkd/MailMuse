@@ -661,13 +661,34 @@ const findThread = (id) => demoThreads.find((t) => t.id === id) || demoThreads[0
 
 /* ------------------------------------------------------------------ routes */
 
+/** Local parts that mark machine mail — mirrors `MACHINE_LOCALS` in
+ *  `src-tauri/src/contacts.rs`. */
+const DEMO_MACHINE_LOCALS = [
+  'noreply', 'no-reply', 'no_reply', 'donotreply', 'do-not-reply',
+  'notification', 'notifications', 'notify', 'bounce', 'bounces',
+  'mailer-daemon', 'postmaster', 'automated', 'auto-reply', 'autoreply',
+  'calendar-notification', 'deploy', 'webhook', 'alerts', 'digest', 'newsletter',
+];
+
+const isDemoMachineAddress = (email) => {
+  const local = String(email || '').split('@')[0].toLowerCase();
+  return DEMO_MACHINE_LOCALS.some((m) => local.startsWith(m));
+};
+
 /** Demo address book, seeded from the demo threads so the reader shows real
  *  badges instead of every sender being a stranger. */
 const demoContacts = [];
+let demoSeedIndex = 0;
 for (const thread of demoThreads) {
   for (const mail of thread.messages) {
     const email = String(mail.from?.email || '').toLowerCase();
     if (!email || demoContacts.some((c) => c.email === email)) continue;
+    demoSeedIndex += 1;
+    // Nobody saves deployment bots to their address book, and every fifth
+    // human is deliberately left out: they are only correspondents, which is
+    // what makes the compose dropdown show "来信" next to real contacts.
+    if (isDemoMachineAddress(email)) continue;
+    if (demoSeedIndex % 5 === 0) continue;
     const vip = demoContacts.length % 4 === 0;
     demoContacts.push({
       id: String(demoContacts.length + 1),
@@ -680,6 +701,56 @@ for (const thread of demoThreads) {
       updatedAt: Date.now() - demoContacts.length * 86400000,
     });
   }
+}
+
+/** Same three sources and the same ranking as `contacts::suggest` in Rust. */
+function demoSuggest(raw, limit) {
+  const parts = String(raw || '').split(/[,;，；]/);
+  const needle = (parts[parts.length - 1] || '').trim().toLowerCase();
+  if (!needle) return [];
+  const table = new Map();
+  const add = (email, name, group, source, band, weight, vip) => {
+    const key = String(email || '').trim().toLowerCase();
+    if (!key.includes('@')) return;
+    const label = String(name || '').trim();
+    if (!key.includes(needle) && !label.toLowerCase().includes(needle)) return;
+    const row = table.get(key);
+    if (!row) {
+      table.set(key, { email: key, displayName: label, group, source, band, weight, vip });
+      return;
+    }
+    if (band < row.band) Object.assign(row, { band, source, weight, vip, group });
+    else if (band === row.band) {
+      row.weight += weight;
+      row.vip = row.vip || vip;
+      if (!row.group) row.group = group;
+    }
+    if (!row.displayName && label) row.displayName = label;
+  };
+
+  for (const c of demoContacts) {
+    add(c.email, c.displayName, c.group, 'contact', 0, c.interactionCount, c.isVip);
+  }
+  for (const thread of demoThreads) {
+    for (const mail of thread.messages) {
+      if (mail.folderRole === 'sent') {
+        for (const person of [...(mail.to || []), ...(mail.cc || [])]) {
+          add(person.email, person.name, '', 'sent', 1, 1, false);
+        }
+        continue;
+      }
+      const email = String(mail.from?.email || '').toLowerCase();
+      const local = email.split('@')[0] || '';
+      const machine = isDemoMachineAddress(email);
+      if (machine && !(needle.length > 1 && local.startsWith(needle))) continue;
+      add(email, mail.from?.name, '', 'received', 2, 1, false);
+    }
+  }
+
+  return [...table.values()]
+    .sort((a, b) => a.band - b.band || Number(b.vip) - Number(a.vip) || b.weight - a.weight || a.email.localeCompare(b.email))
+    .slice(0, Math.min(Math.max(limit, 1), 50))
+    .map(({ email, displayName, source, group }) => ({ email, displayName, source, group }));
 }
 
 export const DEMO = {
@@ -871,6 +942,9 @@ export const DEMO = {
       },
       'contacts/lookup': ({ query }) => ({
         contact: demoContacts.find((c) => c.email === String(query?.email || '').toLowerCase()) || null,
+      }),
+      'contacts/suggest': ({ query }) => ({
+        suggestions: demoSuggest(query?.query, Number(query?.limit) || 8),
       }),
       'contacts/export': () => ({
         filename: 'MailMuse-contacts-demo.vcf',

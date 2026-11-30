@@ -6,8 +6,10 @@
 //! parameters (`EMAIL;TYPE=INTERNET:`) and the handful of escapes that matter
 //! (`\\`, `\;`, `\,`, `\n`); no third-party parser is involved.
 
-use crate::model::{Address, Contact};
+use crate::model::{Address, Contact, Message};
 use crate::store::Store;
+
+use std::collections::HashMap;
 
 /// The natural key: trimmed and lowercased. Every write goes through this.
 pub fn normalize_email(email: &str) -> String {
@@ -151,6 +153,289 @@ pub fn list(store: &Store, query: Option<&str>, group: Option<&str>) -> Vec<Cont
             .then(a.email.cmp(&b.email))
     });
     rows
+}
+
+/* ---------------------------------------------------------------- suggest */
+
+/// Local parts that mark machine mail.
+///
+/// Nobody reads the replies to these, so they are bad autocomplete candidates
+/// and worse address-book entries. They are still reachable — see
+/// [`prefix_hit`] — for the one case where the user is deliberately typing
+/// `bounce@`.
+const MACHINE_LOCALS: [&str; 22] = [
+    "noreply",
+    "no-reply",
+    "no_reply",
+    "donotreply",
+    "do-not-reply",
+    "do_not_reply",
+    "notification",
+    "notifications",
+    "notify",
+    "bounce",
+    "bounces",
+    "mailer-daemon",
+    "postmaster",
+    "automated",
+    "auto-reply",
+    "autoreply",
+    "calendar-notification",
+    "deploy",
+    "webhook",
+    "alerts",
+    "digest",
+    "newsletter",
+];
+
+/// Where a suggestion came from, best first. Lower sorts higher.
+const BAND_CONTACT: u8 = 0;
+const BAND_SENT: u8 = 1;
+const BAND_RECEIVED: u8 = 2;
+
+/// Default result count: a dropdown tall enough to be useful, short enough that
+/// nothing needs scrolling.
+pub const SUGGEST_LIMIT: usize = 8;
+
+#[derive(Debug, Clone)]
+pub struct Suggestion {
+    pub email: String,
+    pub display_name: String,
+    pub source: &'static str,
+    pub group: String,
+}
+
+impl Suggestion {
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "email": self.email,
+            "displayName": self.display_name,
+            "source": self.source,
+            "group": self.group,
+        })
+    }
+}
+
+/// Accumulator for one address while three sources are merged into it.
+struct Candidate {
+    email: String,
+    name: String,
+    group: String,
+    source: &'static str,
+    band: u8,
+    weight: i64,
+    vip: bool,
+}
+
+/// One observation about an address, from a contact row or a message header.
+struct Hit<'a> {
+    email: &'a str,
+    name: &'a str,
+    group: &'a str,
+    source: &'static str,
+    band: u8,
+    weight: i64,
+    vip: bool,
+}
+
+/// The fragment the caret is actually in.
+///
+/// The field can hold `a@x.com, b@y.co` (a paste), or the user may call this
+/// with the whole line; only the last comma/semicolon-separated piece is being
+/// typed, so only that one should be matched. Byte slicing is never used —
+/// these are Chinese commas as often as ASCII ones, and `str` indexing by byte
+/// would panic mid-character.
+fn last_fragment(query: &str) -> String {
+    query
+        .rsplit([',', ';', '，', '；'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase()
+}
+
+fn local_part(email: &str) -> &str {
+    email.split('@').next().unwrap_or_default()
+}
+
+fn is_machine_local(email: &str) -> bool {
+    let local = local_part(email);
+    MACHINE_LOCALS.iter().any(|marker| local.starts_with(marker))
+}
+
+/// Is the user already spelling out the machine address on purpose?
+///
+/// One character is not intent — `n` should not surface `noreply@`. Counted in
+/// characters, not bytes, so a Chinese needle is not treated as three.
+fn prefix_hit(email: &str, needle: &str) -> bool {
+    needle.chars().count() > 1 && local_part(email).starts_with(needle)
+}
+
+/// Sent copies are the `已发送` folder under whatever name the server uses.
+fn is_sent_copy(message: &Message) -> bool {
+    if message.folder_role.eq_ignore_ascii_case("sent") {
+        return true;
+    }
+    let mailbox = message.mailbox.to_lowercase();
+    ["sent", "已发送", "已寄出"].iter().any(|marker| mailbox.contains(marker))
+}
+
+/// Mail the user actually corresponded with: not junk, not deleted, not a
+/// draft, not their own copy.
+fn counts_as_correspondence(message: &Message) -> bool {
+    let role = if message.folder_role.is_empty() {
+        "inbox"
+    } else {
+        message.folder_role.as_str()
+    };
+    !matches!(
+        role.to_ascii_lowercase().as_str(),
+        "spam" | "junk" | "trash" | "drafts" | "draft" | "sent" | "outbox"
+    )
+}
+
+fn add(table: &mut HashMap<String, Candidate>, hit: Hit<'_>, needle: &str) {
+    let key = normalize_email(hit.email);
+    if key.is_empty() || !key.contains('@') {
+        return;
+    }
+    let name = hit.name.trim();
+    if !key.contains(needle) && !name.to_lowercase().contains(needle) {
+        return;
+    }
+    match table.get_mut(&key) {
+        Some(row) => {
+            // A better source replaces the verdict but keeps the name: contact
+            // rows are sometimes nameless while the mail header is not.
+            if hit.band < row.band {
+                row.band = hit.band;
+                row.source = hit.source;
+                row.weight = hit.weight;
+                row.vip = hit.vip;
+                row.group = hit.group.trim().to_string();
+            } else if hit.band == row.band {
+                row.weight += hit.weight;
+                row.vip = row.vip || hit.vip;
+                if row.group.is_empty() {
+                    row.group = hit.group.trim().to_string();
+                }
+            }
+            if row.name.is_empty() && !name.is_empty() {
+                row.name = name.to_string();
+            }
+        }
+        None => {
+            table.insert(
+                key.clone(),
+                Candidate {
+                    email: key,
+                    name: name.to_string(),
+                    group: hit.group.trim().to_string(),
+                    source: hit.source,
+                    band: hit.band,
+                    weight: hit.weight,
+                    vip: hit.vip,
+                },
+            );
+        }
+    }
+}
+
+/// Addresses worth offering for what is being typed right now.
+///
+/// Three sources, merged by address: the local book (strongest — the user said
+/// so explicitly), people the user has written to, and people who have written
+/// to the user. Within a source the ranking is "vip, then how much traffic,
+/// then alphabetical", so the order is stable between keystrokes instead of
+/// shuffling as rows come out of a `HashMap`.
+///
+/// This walks the message table once per call; it is a read of already-loaded
+/// rows, no disk I/O, and only address headers are touched. An inverted index
+/// would be faster still, but it would need invalidation on every sync and the
+/// keystroke path is already debounced.
+pub fn suggest(store: &Store, query: &str, limit: usize) -> Vec<Suggestion> {
+    let needle = last_fragment(query);
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let limit = limit.clamp(1, 50);
+
+    let mut table: HashMap<String, Candidate> = HashMap::new();
+
+    for contact in store.contacts.all() {
+        add(
+            &mut table,
+            Hit {
+                email: &contact.email,
+                name: &contact.display_name,
+                group: &contact.group_name,
+                source: "contact",
+                band: BAND_CONTACT,
+                weight: contact.interaction_count,
+                vip: contact.is_vip,
+            },
+            &needle,
+        );
+    }
+
+    store.messages.for_each(|message| {
+        if is_sent_copy(message) {
+            for person in message.to.iter().chain(message.cc.iter()) {
+                add(
+                    &mut table,
+                    Hit {
+                        email: &person.email,
+                        name: &person.name,
+                        group: "",
+                        source: "sent",
+                        band: BAND_SENT,
+                        weight: 1,
+                        vip: false,
+                    },
+                    &needle,
+                );
+            }
+            return;
+        }
+        if !counts_as_correspondence(message) {
+            return;
+        }
+        let email = normalize_email(&message.from.email);
+        if is_machine_local(&email) && !prefix_hit(&email, &needle) {
+            return;
+        }
+        add(
+            &mut table,
+            Hit {
+                email: &email,
+                name: &message.from.name,
+                group: "",
+                source: "received",
+                band: BAND_RECEIVED,
+                weight: 1,
+                vip: false,
+            },
+            &needle,
+        );
+    });
+
+    let mut rows: Vec<Candidate> = table.into_values().collect();
+    rows.sort_by(|a, b| {
+        a.band
+            .cmp(&b.band)
+            .then(b.vip.cmp(&a.vip))
+            .then(b.weight.cmp(&a.weight))
+            .then_with(|| a.email.cmp(&b.email))
+    });
+    rows.truncate(limit);
+    rows.into_iter()
+        .map(|row| Suggestion {
+            email: row.email,
+            display_name: row.name,
+            source: row.source,
+            group: row.group,
+        })
+        .collect()
 }
 
 /* -------------------------------------------------------------------- vCard */
@@ -410,5 +695,166 @@ mod tests {
         assert!(Contact::vip_for_group("重要VIP"));
         assert!(!Contact::vip_for_group("工作"));
         assert!(!Contact::vip_for_group("默认"));
+    }
+
+    /* ------------------------------------------------------------ suggest */
+
+    fn temp_store() -> Store {
+        let dir = std::env::temp_dir().join(format!(
+            "mailmuse-suggest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        Store::open(dir)
+    }
+
+    fn put_contact(store: &Store, email: &str, name: &str, group: &str, count: i64) -> Contact {
+        let row = Contact {
+            id: store.next_contact_id(),
+            email: email.into(),
+            display_name: name.into(),
+            group_name: group.into(),
+            note: String::new(),
+            is_vip: Contact::vip_for_group(group),
+            interaction_count: count,
+            updated_at: 0,
+        };
+        store.contacts.put(row.clone()).expect("write contact");
+        row
+    }
+
+    fn put_mail(
+        store: &Store,
+        uid: u32,
+        from: (&str, &str),
+        to: &[(&str, &str)],
+        role: &str,
+        mailbox: &str,
+    ) {
+        store
+            .messages
+            .put(Message {
+                id: format!("a::{mailbox}::{uid}"),
+                account_id: "a".into(),
+                mailbox: mailbox.into(),
+                uid,
+                message_id: String::new(),
+                in_reply_to: None,
+                references: vec![],
+                from: Address { name: from.0.into(), email: from.1.into() },
+                to: to
+                    .iter()
+                    .map(|(name, email)| Address { name: (*name).into(), email: (*email).into() })
+                    .collect(),
+                cc: vec![],
+                bcc: vec![],
+                reply_to: None,
+                subject: "s".into(),
+                date: "2026-12-01T00:00:00Z".into(),
+                snippet: String::new(),
+                text: String::new(),
+                html: None,
+                flags: crate::model::Flags::default(),
+                size: 1,
+                attachments: vec![],
+                labels: vec![],
+                snooze_until: None,
+                folder_role: role.into(),
+                flags_updated_at: None,
+                flagged_updated_at: None,
+                remote_id: String::new(),
+                change_key: String::new(),
+                priority: crate::classifier::NORMAL,
+                priority_source: "auto".into(),
+                bulk_hint: false,
+            })
+            .expect("write message");
+    }
+
+    fn emails(rows: &[Suggestion]) -> Vec<String> {
+        rows.iter().map(|r| r.email.clone()).collect()
+    }
+
+    #[test]
+    fn only_the_fragment_being_typed_is_matched() {
+        let store = temp_store();
+        put_contact(&store, "priya@acme.io", "Priya Raman", "工作", 2);
+        put_contact(&store, "adam@acme.io", "Adam West", "工作", 1);
+
+        // A whole line arrives; only the last comma-separated piece counts.
+        let rows = suggest(&store, "adam@acme.io, pri", SUGGEST_LIMIT);
+        assert_eq!(emails(&rows), vec!["priya@acme.io"]);
+        // The Chinese comma is just as common in a composed header.
+        let rows = suggest(&store, "adam@acme.io，Pri", SUGGEST_LIMIT);
+        assert_eq!(emails(&rows), vec!["priya@acme.io"]);
+    }
+
+    #[test]
+    fn contacts_outrank_correspondence_and_vips_outrank_contacts() {
+        let store = temp_store();
+        put_contact(&store, "normal@acme.io", "Normal Person", "工作", 9);
+        put_contact(&store, "vip@acme.io", "Very Important", "家人", 0);
+        put_mail(&store, 1, ("me@acme.io", "me@acme.io"), &[("Sent To", "sent@acme.io")], "sent", "Sent Items");
+        put_mail(&store, 2, ("Received From", "recv@acme.io"), &[("Me", "me@acme.io")], "inbox", "INBOX");
+
+        let rows = suggest(&store, "acme.io", SUGGEST_LIMIT);
+        assert_eq!(
+            emails(&rows),
+            vec!["vip@acme.io", "normal@acme.io", "sent@acme.io", "recv@acme.io"]
+        );
+        assert_eq!(rows[0].source, "contact");
+        assert_eq!(rows[3].source, "received");
+        assert_eq!(rows[0].group, "家人");
+    }
+
+    #[test]
+    fn one_address_appears_once_with_the_stronger_source() {
+        let store = temp_store();
+        put_contact(&store, "ada@acme.io", "Ada Lovelace", "工作", 4);
+        put_mail(&store, 1, ("Me", "me@acme.io"), &[("Ada", "Ada@Acme.IO")], "sent", "Sent Items");
+        put_mail(&store, 2, ("Ada", "ada@acme.io"), &[("Me", "me@acme.io")], "inbox", "INBOX");
+
+        let rows = suggest(&store, "ada", SUGGEST_LIMIT);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source, "contact");
+        assert_eq!(rows[0].display_name, "Ada Lovelace");
+    }
+
+    #[test]
+    fn machine_senders_stay_hidden_until_typed_out() {
+        let store = temp_store();
+        put_mail(&store, 1, ("No Reply", "noreply@acme.io"), &[("Me", "me@acme.io")], "inbox", "INBOX");
+        put_mail(&store, 2, ("Real", "real@acme.io"), &[("Me", "me@acme.io")], "inbox", "INBOX");
+
+        let rows = suggest(&store, "acme.io", SUGGEST_LIMIT);
+        assert_eq!(emails(&rows), vec!["real@acme.io"]);
+
+        // Typing the local part means the user wants it after all.
+        let rows = suggest(&store, "norep", SUGGEST_LIMIT);
+        assert_eq!(emails(&rows), vec!["noreply@acme.io"]);
+    }
+
+    #[test]
+    fn junk_and_trash_senders_are_not_suggested() {
+        let store = temp_store();
+        put_mail(&store, 1, ("Spammer", "spam@acme.io"), &[("Me", "me@acme.io")], "spam", "Junk");
+        put_mail(&store, 2, ("Deleted", "gone@acme.io"), &[("Me", "me@acme.io")], "trash", "Trash");
+        put_mail(&store, 3, ("Draft", "draft@acme.io"), &[("Me", "me@acme.io")], "drafts", "Drafts");
+
+        assert!(suggest(&store, "acme.io", SUGGEST_LIMIT).is_empty());
+    }
+
+    #[test]
+    fn the_cap_is_respected_and_empty_input_offers_nothing() {
+        let store = temp_store();
+        for i in 0..10 {
+            put_contact(&store, &format!("person{i}@acme.io"), "Person", "工作", 0);
+        }
+        assert_eq!(suggest(&store, "acme.io", 3).len(), 3);
+        assert!(suggest(&store, "", SUGGEST_LIMIT).is_empty());
+        assert!(suggest(&store, "   ", SUGGEST_LIMIT).is_empty());
     }
 }

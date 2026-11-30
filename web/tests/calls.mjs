@@ -204,6 +204,7 @@ export const calls = [
     },
   ],
   ['/contacts/lookup', { query: { email: 'ada@example.com' } }],
+  ['/contacts/suggest', { query: { query: 'ada', limit: 8 } }],
   ['/contacts/export'],
   [
     '/contacts/import',
