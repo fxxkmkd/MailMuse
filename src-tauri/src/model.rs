@@ -47,7 +47,97 @@ pub struct Attachment {
     pub content_id: Option<String>,
 }
 
+/* ------------------------------------------------------------------ contact */
+
+/// Built-in groups. `重要VIP` and `家人` are the ones that open the fast lane
+/// in [`crate::classifier`]; the rest only mean "someone I know".
+pub const CONTACT_GROUPS: [&str; 4] = ["重要VIP", "家人", "工作", "默认"];
+
+pub fn default_group() -> String {
+    "默认".into()
+}
+
+/// A local address-book row.
+///
+/// The store is append-only JSONL, so the "table" is a flat row like any other.
+/// `id` is a decimal string (`"1"`, `"2"`, …) so the file stays human-readable
+/// while behaving like the `AUTOINCREMENT` key the schema asks for: it is never
+/// reused and never recomputed from the current set.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Contact {
+    pub id: String,
+    /// Always `trim().to_lowercase()` — the natural key, one row per address.
+    pub email: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default = "default_group")]
+    pub group_name: String,
+    #[serde(default)]
+    pub note: String,
+    /// `家人` and `重要VIP` default to true; a custom group keeps whatever the
+    /// user picked.
+    #[serde(default)]
+    pub is_vip: bool,
+    #[serde(default)]
+    pub interaction_count: i64,
+    /// Unix milliseconds.
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+impl Contact {
+    /// VIP is implied by the group unless the caller overrode it.
+    pub fn vip_for_group(group: &str) -> bool {
+        matches!(group, "家人" | "重要VIP")
+    }
+
+    pub fn to_value(&self) -> Value {
+        json!({
+            "id": self.id,
+            "email": self.email,
+            "displayName": self.display_name,
+            "group": self.group_name,
+            "note": self.note,
+            "isVip": self.is_vip,
+            "interactionCount": self.interaction_count,
+            "updatedAt": self.updated_at,
+        })
+    }
+}
+
+/* -------------------------------------------------------------------- bayes */
+
+/// One token's spam/ham tally. `id` is the token itself, so a `put` on the same
+/// token updates the row instead of appending a duplicate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BayesToken {
+    pub id: String,
+    #[serde(default)]
+    pub spam_count: i64,
+    #[serde(default)]
+    pub ham_count: i64,
+}
+
+/// Global counts: `total_spam` and `total_ham`, one row each.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BayesMeta {
+    pub id: String,
+    #[serde(default)]
+    pub value: i64,
+}
+
 /* ------------------------------------------------------------------ message */
+
+pub fn default_priority() -> i64 {
+    crate::classifier::NORMAL
+}
+
+pub fn default_priority_source() -> String {
+    "auto".into()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +214,21 @@ pub struct Message {
     /// which is why a failed write re-reads the item instead of retrying blind.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub change_key: String,
+    /// 0 = 低优/推广/垃圾, 1 = 普通, 2 = 重要. Decided by `crate::classifier`
+    /// on ingest, or by the user through `update_message_priority`.
+    #[serde(default = "default_priority")]
+    pub priority: i64,
+    /// `"auto"` or `"manual"`. A manual row is never re-scored by a sync — the
+    /// user's click outranks the heuristics, forever.
+    #[serde(default = "default_priority_source")]
+    pub priority_source: String,
+    /// The raw message carried `List-Unsubscribe` or `Precedence: bulk`.
+    ///
+    /// Kept on the row (not just used once at ingest) so a later re-score — for
+    /// example when the contact list changes — reaches the same verdict without
+    /// re-parsing the blob.
+    #[serde(default)]
+    pub bulk_hint: bool,
 }
 
 impl Message {
@@ -173,6 +278,8 @@ impl Message {
             "attachments": self.attachments,
             "labels": self.labels,
             "folderRole": self.folder_role,
+            "priority": self.priority,
+            "prioritySource": self.priority_source,
         })
     }
 }
@@ -470,7 +577,16 @@ impl Thread {
             "labels": self.labels,
             "folderRole": self.folder_role,
             "isLastFromMe": last.map(|m| m.flags.answered).unwrap_or(false),
+            // Thread-level priority is the loudest child: a reply that matters
+            // makes the whole conversation worth surfacing, and a thread is
+            // only "低优" when nothing in it is normal or important.
+            "priority": self.priority(),
         })
+    }
+
+    /// Highest priority across the thread (2 > 1 > 0).
+    pub fn priority(&self) -> i64 {
+        self.messages.iter().map(|m| m.priority).max().unwrap_or(crate::classifier::NORMAL)
     }
 
     pub fn detail(&self) -> Value {

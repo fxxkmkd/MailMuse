@@ -562,6 +562,15 @@ const state = {
   discoverSeq: 0,
   loadingThreads: false,
   demo: false,
+  /** Inbox focus: 'all' | 'high' | 'low' — maps to the priority filter. */
+  focus: 'all',
+  /** Local address book. `list` is what the contacts page renders, `byEmail`
+   *  is the lookup the reader/composer use, and `counts` fills the capsules. */
+  contacts: { list: [], byEmail: new Map(), counts: {}, groups: [], query: '', group: '全部' },
+  /** Contact currently being edited (null = the form is a "new contact" form). */
+  editingContact: null,
+  /** Which address the mini popover is filing, and from where. */
+  contactPop: null,
 };
 
 const accountFor = (id) => state.accounts.find((a) => a.id === id);
@@ -634,6 +643,9 @@ async function init() {
   initVoice();
   await loadThreads({ silent: true });
   refreshUnreadCounts();
+  // Address book first so the composer's autocomplete is warm; a failure here
+  // must not block the mailbox, so it is fire-and-forget with its own toast.
+  loadContacts().catch(() => {});
   // Default landing: the unified「所有收件箱」; nothing expanded yet (the tree
   // expands when the user picks an account, Outlook-style).
 
@@ -1032,6 +1044,13 @@ function renderViews() {
   if (counter) counter.textContent = allCount || '';
   const unreadCounter = $('#folders [data-count="unread"]');
   if (unreadCounter) unreadCounter.textContent = allCount || '';
+  // The focus switch belongs to the inbox list; the virtual favorites and the
+  // other folders have their own meaning and must not show it.
+  const focusBar = $('#focus-bar');
+  if (focusBar) {
+    const inbox = isUnified ? state.folder === 'inbox' && !state.unreadOnly : state.folder === 'inbox';
+    focusBar.hidden = !inbox;
+  }
   $('#app').classList.toggle('rail-collapsed', localStorage.getItem('mailmuse.rail') === 'collapsed');
 }
 
@@ -1042,6 +1061,9 @@ function selectAccount(accountId, folder = 'inbox', { silent = false } = {}) {
   state.accountId = accountId;
   state.folder = folder || 'inbox';
   state.unreadOnly = false;
+  // 重点 / 低优 only make sense inside a mailbox; a folder switch starts fresh.
+  state.focus = 'all';
+  $$('#focus-bar .focus-tab').forEach((btn) => btn.classList.toggle('active', btn.dataset.focus === 'all'));
   state.query = '';
   const search = $('#search');
   if (search) search.value = '';
@@ -1162,6 +1184,9 @@ async function loadThreads({ silent = false, more = false } = {}) {
         folder: virtualView ? '' : state.folder,
         starred: starredView ? 'true' : '',
         unread: state.unreadOnly ? 'true' : '',
+        // 重点 / 通知/低优 are one band of the 0/1/2 score; "全部" sends nothing
+        // so the backend skips the filter entirely.
+        priority: state.focus === 'high' ? 2 : state.focus === 'low' ? 0 : '',
         q: state.query,
         limit: LIST_PAGE,
         // Paged, never truncated: scrolling past the first page asks for the
@@ -1301,13 +1326,15 @@ function renderList() {
       const others = t.participantCount > 2 ? ` +${t.participantCount - 1}` : '';
       const unread = t.unread;
       const selected = state.selected.has(t.id);
-      return `<div class="thread-row ${unread ? 'unread' : ''} ${selected ? 'selected' : ''} ${state.activeId === t.id ? 'active' : ''}" data-thread="${esc(t.id)}">
+      const prio = t.priority ?? 1;
+      return `<div class="thread-row ${unread ? 'unread' : ''} ${selected ? 'selected' : ''} ${state.activeId === t.id ? 'active' : ''} ${prio === 2 ? 'prio-high' : prio === 0 ? 'prio-low' : ''}" data-thread="${esc(t.id)}">
         <div class="row-check">
           <label class="checkbox" data-check="${esc(t.id)}"><input type="checkbox" tabindex="-1" ${selected ? 'checked' : ''}><span></span></label>
         </div>
         <div class="row-main">
           <div class="row-line1">
             ${unread ? '<i class="unread-dot" title="未读"></i>' : '<i class="unread-dot ghost" aria-hidden="true"></i>'}
+            ${prio === 2 ? '<span class="prio-badge" title="重点：来自联系人或命中重要规则">!</span>' : ''}
             <span class="sender">${esc(sender)}${esc(others)}</span>
             ${t.messageCount > 1 ? `<span class="thread-count">${t.messageCount}</span>` : ''}
           </div>
@@ -1391,6 +1418,18 @@ async function runBulkAction(action) {
     if (ids.length) {
       try {
         await api('/mail/flags', { method: 'POST', body: { ids, seen: true } });
+      } catch {
+        failed += 1;
+      }
+    }
+  } else if (action === 'important' || action === 'junk') {
+    // Same manual verdict the context menu sends, applied thread by thread so
+    // one unreachable message cannot abort the whole batch.
+    const level = action === 'important' ? 2 : 0;
+    for (const thread of picked) {
+      const id = thread.lastMessageId || thread.id;
+      try {
+        await api('/mail/priority', { method: 'POST', body: { id, priority: level } });
       } catch {
         failed += 1;
       }
@@ -1528,6 +1567,14 @@ function messageCard(m, expanded, { blockRemote = false } = {}) {
   const fromMe = m.from?.email === currentAccount()?.email;
   const toLine = (m.to || []).map((a) => a.name || a.email).join('、');
   const snippet = String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+  // Address-book badge: a known sender shows their group (click to re-file), a
+  // stranger offers a one-click "save" — the two actions the reader needs.
+  const person = fromMe ? null : contactFor(m.from?.email);
+  const contactChip = fromMe
+    ? ''
+    : person
+      ? `<button class="contact-tag" data-contact-email="${esc(person.email)}" title="点击修改分组">${esc(person.group)}</button>`
+      : `<button class="mini-btn contact-save" data-contact-email="${esc(m.from?.email || '')}" title="存为联系人">+ 存为联系人</button>`;
   const body = m.html
     ? `<iframe class="email-frame" sandbox="allow-same-origin" title="邮件正文" data-msg-frame="${esc(m.id)}" srcdoc="${esc(emailDocument(m.html, { blockRemote }))}"></iframe>`
     : `<div class="email-text">${esc(m.text)}</div>`;
@@ -1538,6 +1585,7 @@ function messageCard(m, expanded, { blockRemote = false } = {}) {
         <div class="name">${esc(m.from?.name || m.from?.email)}${fromMe ? '（我）' : ''}</div>
         <div class="meta">发给 ${esc(toLine || '我')}</div>
       </div>
+      ${contactChip}
       ${expanded || !snippet ? '' : `<span class="snippet">${esc(snippet)}</span>`}
       ${m.attachments?.length ? `<span class="attach-badge">${icon('attach')}</span>` : ''}
       <span class="date" title="${esc(fmtFull(m.date))}">${esc(fmtDate(m.date))}</span>
@@ -2530,6 +2578,9 @@ function bindChipField(field) {
   if (!input || !wrap || input.dataset.chipsBound) return;
   input.dataset.chipsBound = '1';
   input.addEventListener('keydown', (event) => {
+    // A visible suggestion list owns Up/Down/Enter/Tab/Escape; without this the
+    // Enter below would commit the half-typed address instead of the pick.
+    if (acKeydown(field, event)) return;
     if (event.key === 'Enter' || event.key === ',' || event.key === ';' || event.key === '，' || event.key === '；') {
       // Enter must lock the address, not submit/close anything.
       event.preventDefault();
@@ -2568,6 +2619,19 @@ function bindChipField(field) {
       input.focus();
     }
   });
+
+  // Address-book suggestions. `mousedown` is cancelled so the click does not
+  // blur the input (blur would commit the half-typed text first).
+  wrap.addEventListener('mousedown', (event) => {
+    if (event.target.closest('.ac-item')) event.preventDefault();
+  });
+  wrap.addEventListener('click', (event) => {
+    const item = event.target.closest('.ac-item');
+    if (!item) return;
+    event.preventDefault();
+    acPick(field, Number(item.dataset.acIndex));
+  });
+  input.addEventListener('input', () => acUpdate(field));
 }
 
 function openCompose({ mode = 'new', thread = null } = {}) {
@@ -4032,6 +4096,415 @@ async function saveSettings(patch, { quiet = false } = {}) {
   }
 }
 
+/* ---------------------------------------------------- contacts (address book) */
+
+const contactKey = (email = '') => String(email).trim().toLowerCase();
+
+/** Contact row for an address, or undefined for a stranger. */
+const contactFor = (email) => state.contacts.byEmail.get(contactKey(email || ''));
+
+/** Reload the address book and rebuild the O(1) lookup the UI reads from. */
+async function loadContacts({ quiet = true } = {}) {
+  try {
+    const data = await api('/contacts', { query: { query: '', group: '' } });
+    const rows = data?.contacts || [];
+    state.contacts.list = rows;
+    state.contacts.byEmail = new Map(rows.map((c) => [contactKey(c.email), c]));
+    state.contacts.counts = data?.counts || {};
+    if (Array.isArray(data?.groups) && data.groups.length) state.contacts.groups = data.groups;
+    return rows;
+  } catch (err) {
+    if (!quiet) toast(err.message, 'error');
+    return [];
+  }
+}
+
+function openContacts() {
+  const modal = $('#contacts-modal');
+  if (!modal) return;
+  modal.hidden = false;
+  state.editingContact = null;
+  $('#contact-form').hidden = true;
+  renderContacts();
+  loadContacts().then(() => renderContacts()).catch(() => {});
+  setTimeout(() => $('#contacts-search')?.focus(), 60);
+}
+
+function closeContacts() {
+  const modal = $('#contacts-modal');
+  if (modal) modal.hidden = true;
+  closeContactPopover();
+}
+
+const CONTACT_GROUP_LIST = () => {
+  const base = state.contacts.groups?.length ? state.contacts.groups : ['重要VIP', '家人', '工作', '默认'];
+  const extra = state.contacts.list.map((c) => c.group).filter((g) => g && !base.includes(g));
+  return [...new Set([...base, ...extra])];
+};
+
+function renderContactGroups() {
+  const host = $('#contacts-groups');
+  if (!host) return;
+  const counts = state.contacts.counts || {};
+  const all = state.contacts.list.length || counts['全部'] || 0;
+  const groups = ['全部', ...CONTACT_GROUP_LIST()];
+  host.innerHTML = groups
+    .map((group) => {
+      const n = group === '全部' ? all : counts[group] || 0;
+      return `<button class="group-pill ${state.contacts.group === group ? 'active' : ''}" data-contact-group="${esc(group)}">
+        <span>${esc(group)}</span><em>${n || ''}</em>
+      </button>`;
+    })
+    .join('');
+}
+
+function renderContacts() {
+  const list = $('#contacts-list');
+  if (!list) return;
+  renderContactGroups();
+
+  const query = state.contacts.query.trim().toLowerCase();
+  const group = state.contacts.group;
+  const rows = state.contacts.list.filter((c) => {
+    if (group !== '全部' && c.group !== group) return false;
+    if (!query) return true;
+    return (
+      contactKey(c.email).includes(query) ||
+      String(c.displayName || '').toLowerCase().includes(query) ||
+      String(c.note || '').toLowerCase().includes(query)
+    );
+  });
+
+  if (!rows.length) {
+    list.innerHTML = `<div class="contacts-empty">${query || group !== '全部' ? '没有匹配的联系人' : '通讯录还是空的：写一封信、从 vCard 导入，或者点「新建」。'}</div>`;
+    return;
+  }
+
+  list.innerHTML = rows
+    .map((c) => `<div class="contact-row" data-contact-row="${esc(c.id)}">
+      <span class="c-name">${esc(c.displayName || c.email)}</span>
+      <span class="c-mail">${esc(c.email)}</span>
+      ${c.note ? `<span class="c-note">${esc(c.note)}</span>` : ''}
+      <span class="c-side">
+        <span class="c-group ${c.isVip ? 'vip' : ''}">${esc(c.group)}</span>
+        <button class="icon-btn sm" data-contact-edit="${esc(c.id)}" title="编辑"><svg><use href="#i-pencil"/></svg></button>
+        <button class="icon-btn sm" data-contact-delete="${esc(c.id)}" title="删除"><svg><use href="#i-trash"/></svg></button>
+      </span>
+    </div>`,
+    )
+    .join('');
+}
+
+/** Fill the group `<select>`; keeps a custom group selectable when editing. */
+function renderContactGroupOptions(selected) {
+  const select = $('#contact-group');
+  if (!select) return;
+  const groups = CONTACT_GROUP_LIST();
+  if (selected && !groups.includes(selected)) groups.push(selected);
+  select.innerHTML = groups.map((g) => `<option value="${esc(g)}">${esc(g)}</option>`).join('');
+  if (selected) select.value = selected;
+}
+
+function openContactEditor(contact = null) {
+  state.editingContact = contact;
+  const form = $('#contact-form');
+  form.hidden = false;
+  $('#contact-email').value = contact?.email || '';
+  $('#contact-email').readOnly = Boolean(contact);
+  $('#contact-name').value = contact?.displayName || '';
+  $('#contact-note').value = contact?.note || '';
+  $('#contact-group-new').value = '';
+  renderContactGroupOptions(contact?.group || '默认');
+  $('#contact-name').focus();
+}
+
+async function submitContactForm(event) {
+  event.preventDefault();
+  const email = $('#contact-email').value.trim();
+  const custom = $('#contact-group-new').value.trim();
+  const group = custom || $('#contact-group').value || '默认';
+  try {
+    await api('/contacts', {
+      method: 'POST',
+      body: {
+        email,
+        displayName: $('#contact-name').value.trim(),
+        group,
+        note: $('#contact-note').value,
+        isVip: group === '家人' || group === '重要VIP',
+      },
+    });
+    toast(state.editingContact ? '联系人已更新' : '联系人已保存');
+    $('#contact-form').hidden = true;
+    state.editingContact = null;
+    await loadContacts();
+    renderContacts();
+    if (state.thread) renderThread();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function deleteContactRow(id) {
+  const row = state.contacts.list.find((c) => c.id === id);
+  const ok = await askConfirm(`删除联系人「${row?.displayName || row?.email || id}」？`, { kind: 'danger' });
+  if (!ok) return;
+  try {
+    await api(`/contacts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await loadContacts();
+    renderContacts();
+    if (state.thread) renderThread();
+    toast('已删除');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function importContactsFile(file) {
+  if (!file) return;
+  try {
+    const content = await file.text();
+    const out = await api('/contacts/import', { method: 'POST', body: { content } });
+    await loadContacts();
+    renderContacts();
+    toast(`导入完成：新增 ${out.created}，更新 ${out.updated}${out.skipped ? `，跳过 ${out.skipped}` : ''}`);
+  } catch (err) {
+    toast(err.message, 'error', 5200);
+  }
+}
+
+async function exportContacts() {
+  try {
+    const out = await api('/contacts/export');
+    triggerDownload(new Blob([out.content], { type: 'text/vcard;charset=utf-8' }), out.filename || 'contacts.vcf');
+    toast(`已导出 ${out.count} 位联系人`);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+/* ---------------------------------------------- sender popover (读信页建档) */
+
+/** Open the "pick a group" popover anchored to `anchor`. `email` is the
+ *  address being filed; `name` pre-fills a display name for a new row. */
+function openContactPopover(anchor, email, name) {
+  const pop = $('#contact-pop');
+  if (!pop) return;
+  state.contactPop = { email, name: name || '' };
+  $('#contact-pop-title').textContent = contactFor(email) ? '修改分组' : `存为联系人 · ${email}`;
+  const pinned = contactFor(email)?.group;
+  $('#contact-pop-groups').innerHTML = CONTACT_GROUP_LIST()
+    .map((g) => `<button data-contact-pick="${esc(g)}"${pinned === g ? ' class="active"' : ''}>${esc(g)}</button>`)
+    .join('');
+  const rect = anchor.getBoundingClientRect();
+  pop.hidden = false;
+  const width = pop.offsetWidth || 220;
+  pop.style.left = `${Math.min(rect.left, window.innerWidth - width - 12)}px`;
+  pop.style.top = `${Math.min(rect.bottom + 6, window.innerHeight - pop.offsetHeight - 12)}px`;
+}
+
+function closeContactPopover() {
+  const pop = $('#contact-pop');
+  if (pop) pop.hidden = true;
+  state.contactPop = null;
+}
+
+async function applyContactGroup(group) {
+  const target = state.contactPop;
+  if (!target) return;
+  try {
+    await api('/contacts', {
+      method: 'POST',
+      body: {
+        email: target.email,
+        displayName: target.name,
+        group,
+        isVip: group === '家人' || group === '重要VIP',
+      },
+    });
+    closeContactPopover();
+    await loadContacts();
+    if (state.thread) renderThread();
+    toast(`已归入「${group}」`);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+/* ------------------------------------------------ compose autocomplete (To/Cc) */
+
+const acState = { field: null, items: [], index: -1 };
+
+function acBox(field) {
+  const wrap = chipFieldEl(field);
+  if (!wrap) return null;
+  let box = wrap.querySelector('.ac-list');
+  if (!box) {
+    box = document.createElement('div');
+    box.className = 'ac-list';
+    box.hidden = true;
+    wrap.appendChild(box);
+  }
+  return box;
+}
+
+function acHide(field) {
+  const box = field ? acBox(field) : null;
+  if (box) box.hidden = true;
+  acState.field = null;
+  acState.items = [];
+  acState.index = -1;
+}
+
+/** Filter the local address book against what is typed. Deliberately client
+ *  side: the whole book is already in memory, so no round trip per keystroke. */
+function acCandidates(query) {
+  const needle = contactKey(query);
+  if (!needle) return [];
+  return state.contacts.list
+    .filter((c) => contactKey(c.email).includes(needle) || String(c.displayName || '').toLowerCase().includes(needle))
+    .slice(0, 6);
+}
+
+function acRender(field, items, index) {
+  const box = acBox(field);
+  if (!box) return;
+  box.hidden = !items.length;
+  if (!items.length) return;
+  box.innerHTML = items
+    .map(
+      (c, i) => `<button type="button" class="ac-item ${i === index ? 'active' : ''}" data-ac-index="${i}">
+        <span class="ac-name">${esc(c.displayName || c.email)}</span>
+        <span class="ac-mail">${esc(c.email)}</span>
+        <span class="ac-group">${esc(c.group)}</span>
+      </button>`,
+    )
+    .join('');
+}
+
+function acPick(field, index) {
+  const person = acState.items[index];
+  if (!person) return;
+  chipsAdd(field, person.email);
+  const input = $(`#compose-${field}`);
+  if (input) {
+    input.value = '';
+    input.focus();
+  }
+  acHide(field);
+}
+
+/** Returns true when the suggestion list consumed the key. */
+function acKeydown(field, event) {
+  if (acState.field !== field || !acState.items.length) return false;
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    const delta = event.key === 'ArrowDown' ? 1 : -1;
+    const next = (acState.index + delta + acState.items.length) % acState.items.length;
+    acState.index = next;
+    acRender(field, acState.items, next);
+    return true;
+  }
+  if (event.key === 'Enter' || event.key === 'Tab') {
+    event.preventDefault();
+    acPick(field, acState.index >= 0 ? acState.index : 0);
+    return true;
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    acHide(field);
+    return true;
+  }
+  return false;
+}
+
+function acUpdate(field) {
+  const input = $(`#compose-${field}`);
+  if (!input) return;
+  const items = acCandidates(input.value);
+  acState.field = field;
+  acState.items = items;
+  acState.index = items.length ? 0 : -1;
+  acRender(field, items, acState.index);
+}
+
+/* ---------------------------------------------------------- priority actions */
+
+/** Manual verdict on one message: trains Bayes locally and re-files it on the
+ *  server when the target folder differs from where it sits now. */
+async function setMessagePriority(messageId, level, { threadId = null, quiet = false } = {}) {
+  if (!messageId) return;
+  try {
+    const out = await api('/mail/priority', { method: 'POST', body: { id: messageId, priority: level } });
+    if (!quiet) {
+      toast(level === 0 ? '已标为垃圾并移入垃圾邮件' : level === 2 ? '已标为重要' : '已恢复普通');
+    }
+    // A move invalidates the open thread (its message is gone from this folder).
+    if (out?.movedTo && state.activeId && state.activeId === threadId) {
+      state.activeId = null;
+      state.thread = null;
+      $('#reader').hidden = true;
+      $('#mail').classList.remove('reading');
+    }
+    await loadThreads({ silent: true });
+    if (state.thread) renderThread();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function setFocus(focus) {
+  state.focus = focus;
+  $$('#focus-bar .focus-tab').forEach((btn) => btn.classList.toggle('active', btn.dataset.focus === focus));
+  loadThreads();
+}
+
+/* -------------------------------------------------------------- context menu */
+
+function closeCtxMenu() {
+  const menu = $('#ctx-menu');
+  if (menu) menu.hidden = true;
+}
+
+function openCtxMenu(event, thread) {
+  const menu = $('#ctx-menu');
+  if (!menu) return;
+  state.ctxThread = thread;
+  menu.innerHTML = `
+    <button data-ctx="important">${icon('star')}标为重要</button>
+    <button data-ctx="junk">${icon('spam')}标为垃圾</button>
+    <button data-ctx="read">${icon('check')}标为已读</button>
+    <button data-ctx="archive">${icon('archive')}归档</button>
+    <button data-ctx="trash">${icon('trash')}删除</button>`;
+  menu.hidden = false;
+  const width = menu.offsetWidth || 180;
+  const height = menu.offsetHeight || 170;
+  menu.style.left = `${Math.min(event.clientX, window.innerWidth - width - 8)}px`;
+  menu.style.top = `${Math.min(event.clientY, window.innerHeight - height - 8)}px`;
+}
+
+async function runCtxAction(action) {
+  const thread = state.ctxThread;
+  closeCtxMenu();
+  if (!thread) return;
+  const messageId = thread.lastMessageId || thread.id;
+  if (action === 'important') return setMessagePriority(messageId, 2, { threadId: thread.id });
+  if (action === 'junk') return setMessagePriority(messageId, 0, { threadId: thread.id });
+  if (action === 'read') {
+    const ids = thread.unreadMessageIds?.length ? thread.unreadMessageIds : [messageId];
+    try {
+      await api('/mail/flags', { method: 'POST', body: { ids, seen: true } });
+      await loadThreads({ silent: true });
+      refreshUnreadCountsSoon();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+    return;
+  }
+  if (action === 'archive') return moveThread(thread.id, 'archive');
+  if (action === 'trash') return moveThread(thread.id, 'trash');
+}
+
 /* ------------------------------------------------------------------ events */
 
 function bindEvents() {
@@ -4072,11 +4545,16 @@ function bindEvents() {
   $('#folders').addEventListener('click', (event) => {
     const btn = event.target.closest('.folder');
     if (!btn) return;
+    // 联系人 is a dialog, not a mail view — the nav handler below would
+    // otherwise reset the folder to the inbox behind the modal.
+    if (btn.id === 'btn-contacts') return;
     const view = btn.dataset.view;
     // Favorites always clear the account filter: they aggregate every account.
     state.accountId = null;
     state.unreadOnly = false;
     state.folder = view === 'flagged' ? 'starred' : 'inbox';
+    state.focus = 'all';
+    $$('#focus-bar .focus-tab').forEach((tab) => tab.classList.toggle('active', tab.dataset.focus === 'all'));
     if (view === 'unread') state.unreadOnly = true;
     state.query = '';
     $('#search').value = '';
@@ -4377,6 +4855,113 @@ function bindEvents() {
   });
 
   document.addEventListener('keydown', onGlobalKey);
+
+  /* ------------------------------------------------- contacts & priority */
+
+  $('#btn-contacts').addEventListener('click', openContacts);
+  $('#btn-contacts-close').addEventListener('click', closeContacts);
+  // Clicking the dimmed backdrop closes, clicking inside the card does not.
+  $('#contacts-modal').addEventListener('click', (event) => {
+    if (event.target.id === 'contacts-modal') closeContacts();
+  });
+  $('#btn-contact-new').addEventListener('click', () => openContactEditor(null));
+  $('#btn-contact-cancel').addEventListener('click', () => {
+    $('#contact-form').hidden = true;
+    state.editingContact = null;
+  });
+  $('#contact-form').addEventListener('submit', submitContactForm);
+  $('#contact-name').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      submitContactForm(event);
+    }
+  });
+  $('#contacts-list').addEventListener('click', (event) => {
+    const edit = event.target.closest('[data-contact-edit]');
+    if (edit) {
+      const row = state.contacts.list.find((c) => c.id === edit.dataset.contactEdit);
+      if (row) openContactEditor(row);
+      return;
+    }
+    const del = event.target.closest('[data-contact-delete]');
+    if (del) deleteContactRow(del.dataset.contactDelete);
+  });
+  $('#contacts-groups').addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-contact-group]');
+    if (!btn) return;
+    state.contacts.group = btn.dataset.contactGroup;
+    renderContacts();
+  });
+  $('#contacts-search').addEventListener('input', (event) => {
+    state.contacts.query = event.target.value;
+    renderContacts();
+  });
+  $('#btn-contact-import').addEventListener('click', () => $('#contacts-file').click());
+  $('#contacts-file').addEventListener('change', (event) => {
+    const file = event.target.files?.[0];
+    importContactsFile(file);
+    event.target.value = '';
+  });
+  $('#btn-contact-export').addEventListener('click', exportContacts);
+
+  // Sender popover (读信页).
+  $('#contact-pop-groups').addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-contact-pick]');
+    if (btn) applyContactGroup(btn.dataset.contactPick);
+  });
+  $('#contact-pop-cancel').addEventListener('click', closeContactPopover);
+  $('#thread-messages').addEventListener('click', (event) => {
+    const chip = event.target.closest('[data-contact-email]');
+    if (!chip) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const email = chip.dataset.contactEmail;
+    const sender = state.thread?.messages.find(
+      (m) => contactKey(m.from?.email || '') === contactKey(email),
+    )?.from;
+    openContactPopover(chip, email, sender?.name || '');
+  });
+
+  // Reader toolbar: the two manual verdicts, applied to the newest message in
+  // the open thread (the one the toolbar's other actions also target).
+  $('#btn-prio-important').addEventListener('click', () => {
+    const last = state.thread?.messages.at(-1);
+    if (last) setMessagePriority(last.id, 2, { threadId: state.thread.id });
+  });
+  $('#btn-prio-junk').addEventListener('click', () => {
+    const last = state.thread?.messages.at(-1);
+    if (last) setMessagePriority(last.id, 0, { threadId: state.thread.id });
+  });
+
+  // Inbox focus (全部 / 重点 / 通知低优).
+  $('#focus-bar').addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-focus]');
+    if (btn) setFocus(btn.dataset.focus);
+  });
+
+  // Right-click menu on a thread row.
+  $('#thread-list').addEventListener('contextmenu', (event) => {
+    const row = event.target.closest('.thread-row');
+    if (!row) return;
+    const thread = state.threads.find((t) => t.id === row.dataset.thread);
+    if (!thread) return;
+    event.preventDefault();
+    openCtxMenu(event, thread);
+  });
+  $('#ctx-menu').addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-ctx]');
+    if (btn) runCtxAction(btn.dataset.ctx);
+  });
+  document.addEventListener('mousedown', (event) => {
+    if (!event.target.closest('#ctx-menu')) closeCtxMenu();
+    if (!event.target.closest('#contact-pop') && !event.target.closest('[data-contact-email]')) {
+      closeContactPopover();
+    }
+  });
+  window.addEventListener('resize', () => {
+    closeCtxMenu();
+    closeContactPopover();
+  });
 }
 
 function detectLang(text = '') {

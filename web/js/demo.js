@@ -634,8 +634,30 @@ const findThread = (id) => demoThreads.find((t) => t.id === id) || demoThreads[0
 
 /* ------------------------------------------------------------------ routes */
 
+/** Demo address book, seeded from the demo threads so the reader shows real
+ *  badges instead of every sender being a stranger. */
+const demoContacts = [];
+for (const thread of demoThreads) {
+  for (const mail of thread.messages) {
+    const email = String(mail.from?.email || '').toLowerCase();
+    if (!email || demoContacts.some((c) => c.email === email)) continue;
+    const vip = demoContacts.length % 4 === 0;
+    demoContacts.push({
+      id: String(demoContacts.length + 1),
+      email,
+      displayName: mail.from?.name || '',
+      group: vip ? '重要VIP' : '默认',
+      note: '',
+      isVip: vip,
+      interactionCount: 3 + (demoContacts.length % 5),
+      updatedAt: Date.now() - demoContacts.length * 86400000,
+    });
+  }
+}
+
 export const DEMO = {
   isDemo: true,
+
   routes() {
     return {
       bootstrap: () => ({
@@ -747,6 +769,85 @@ export const DEMO = {
         }
         return { ok: true, local: true };
       },
+
+      // Manual priority feedback. Mirrors the backend: the verdict sticks for
+      // the month's worth of demo mail and 标为垃圾 removes it from the list.
+      'mail/priority': ({ body }) => {
+        let hit = null;
+        for (const t of demoThreads) {
+          const m = t.messages.find((msg) => msg.id === body.id);
+          if (!m) continue;
+          m.priority = body.priority;
+          m.prioritySource = 'manual';
+          hit = t;
+          if (body.priority === 0) {
+            t.messages.splice(t.messages.indexOf(m), 1);
+            if (!t.messages.length) demoThreads.splice(demoThreads.indexOf(t), 1);
+          }
+          break;
+        }
+        if (!hit) throw new Error('找不到该邮件');
+        return { ok: true, priority: body.priority, prioritySource: 'manual', movedTo: body.priority === 0 ? 'spam' : '' };
+      },
+
+      // ---------------------------------------------------------- contacts
+      contacts: ({ method, body, query }) => {
+        if (method === 'POST') {
+          const email = String(body?.email || '').trim().toLowerCase();
+          if (!email.includes('@')) throw new Error('请填写有效的邮箱地址');
+          const existing = demoContacts.find((c) => c.email === email);
+          const group = body?.group || '默认';
+          if (existing) {
+            Object.assign(existing, {
+              displayName: body?.displayName || existing.displayName,
+              group,
+              note: body?.note ?? existing.note,
+              isVip: Boolean(body?.isVip),
+              updatedAt: Date.now(),
+            });
+            return { ok: true, contact: existing };
+          }
+          const row = {
+            id: String(demoContacts.length + 1),
+            email,
+            displayName: body?.displayName || '',
+            group,
+            note: body?.note || '',
+            isVip: Boolean(body?.isVip),
+            interactionCount: 0,
+            updatedAt: Date.now(),
+          };
+          demoContacts.push(row);
+          return { ok: true, contact: row };
+        }
+        const needle = String(query?.query || '').trim().toLowerCase();
+        const group = query?.group || '全部';
+        const rows = demoContacts.filter(
+          (c) =>
+            (group === '全部' || c.group === group) &&
+            (!needle || c.email.includes(needle) || c.displayName.toLowerCase().includes(needle) || c.note.toLowerCase().includes(needle)),
+        );
+        const counts = { 全部: demoContacts.length };
+        for (const c of demoContacts) counts[c.group] = (counts[c.group] || 0) + 1;
+        return {
+          contacts: [...rows].sort((a, b) => Number(b.isVip) - Number(a.isVip) || b.interactionCount - a.interactionCount),
+          total: rows.length,
+          counts,
+          groups: ['重要VIP', '家人', '工作', '默认'],
+        };
+      },
+      'contacts/lookup': ({ query }) => ({
+        contact: demoContacts.find((c) => c.email === String(query?.email || '').toLowerCase()) || null,
+      }),
+      'contacts/export': () => ({
+        filename: 'MailMuse-contacts-demo.vcf',
+        count: demoContacts.length,
+        content: demoContacts
+          .map((c) => `BEGIN:VCARD\r\nVERSION:3.0\r\nFN:${c.displayName || c.email}\r\nEMAIL;TYPE=INTERNET:${c.email}\r\nCATEGORIES:${c.group}\r\nEND:VCARD\r\n`)
+          .join(''),
+      }),
+      'contacts/import': () => ({ ok: true, created: 1, updated: 0, skipped: 0 }),
+      'contacts/:id': ({ method }) => (method === 'DELETE' ? { ok: true, removed: true } : { ok: true }),
 
       'mail/send': () => ({ ok: true, server: '250 2.0.0 Ok: queued as DEMO' }),
 

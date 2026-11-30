@@ -101,8 +101,23 @@ export function toCommand(path, { method = 'GET', body, query } = {}) {
     ],
     'mail/flags': ['set_flags', { body: body || {} }],
     'mail/move': ['move_message', { body: body || {} }],
+    // Manual priority feedback (标为垃圾 / 标为重要): trains the model locally
+    // and pushes the message to/from the server's junk folder.
+    'mail/priority': ['update_message_priority', { body: body || {} }],
     'mail/send': ['send_mail', { body: body || {} }],
     'mail/schedule': ['schedule_mail', { body: body || {} }],
+
+    // contacts — one route, two verbs. Filters ride flat (not wrapped) because
+    // the Rust command takes them as separate parameters.
+    contacts: [
+      method === 'POST' ? 'upsert_contact' : 'list_contacts',
+      method === 'POST'
+        ? { body: body || {} }
+        : { query: q.query ?? '', group: q.group ?? '' },
+    ],
+    'contacts/lookup': ['get_contact_by_email', { email: q.email }],
+    'contacts/export': ['export_contacts_vcf', {}],
+    'contacts/import': ['import_contacts_vcf', { content: body?.content ?? '' }],
 
     // attachments
     attachments: [
@@ -149,6 +164,10 @@ export function toCommand(path, { method = 'GET', body, query } = {}) {
   // `PATCH /accounts/:id` edits displayName / signature / password.
   if (seg[0] === 'accounts' && seg.length === 2 && method === 'PATCH') {
     return ['patch_account', { id: seg[1], body: body || {} }];
+  }
+  // `DELETE /contacts/:id` — the numeric AUTOINCREMENT-style id.
+  if (seg[0] === 'contacts' && seg.length === 2 && method === 'DELETE') {
+    return ['delete_contact', { id: seg[1] }];
   }
 
   if (table[p]) return table[p];

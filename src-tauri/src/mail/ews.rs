@@ -1173,6 +1173,8 @@ pub fn to_parsed(item: &EwsItem) -> Parsed {
         } else {
             vec![]
         },
+        // The structured fallback has no raw headers, so no bulk marker.
+        bulk: false,
         size: item.body.len() as u64,
         raw: None,
     }

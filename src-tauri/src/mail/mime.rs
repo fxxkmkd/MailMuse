@@ -30,6 +30,9 @@ pub struct Parsed {
     pub html: Option<String>,
     pub attachments: Vec<Attachment>,
     pub size: u64,
+    /// `List-Unsubscribe` or `Precedence: bulk` was present. A cheap, extremely
+    /// reliable "this is a broadcast" marker for the priority classifier.
+    pub bulk: bool,
     /// Original RFC 822 bytes. Kept for every message (not just those with
     /// attachments) so "下载原文" works and attachments can be sliced out later
     /// without a second IMAP round trip.
@@ -77,6 +80,7 @@ pub fn parse(raw: &[u8]) -> Parsed {
         html: None,
         attachments: vec![],
         size: raw.len() as u64,
+        bulk: false,
         raw: if raw.len() <= RAW_KEEP_LIMIT { Some(raw.to_vec()) } else { None },
     };
 
@@ -125,6 +129,11 @@ pub fn parse(raw: &[u8]) -> Parsed {
     let mut bodies = Bodies::default();
     walk(&mail, &mut bodies, 0);
 
+    // Broad-cast markers. `Precedence` is compared, not just checked: the
+    // header also carries `first-class`, which is decidedly not bulk.
+    let bulk = !header("List-Unsubscribe").trim().is_empty()
+        || header("Precedence").trim().eq_ignore_ascii_case("bulk");
+
     // Prefer a real text/plain part; otherwise derive readable text from the
     // HTML. `html` itself is kept verbatim (sanitised in the webview), never
     // replaced by the plain-text alternative.
@@ -149,6 +158,7 @@ pub fn parse(raw: &[u8]) -> Parsed {
         html: html.map(|h| truncate_chars(&h, HTML_LIMIT)),
         attachments: bodies.attachments,
         size: raw.len() as u64,
+        bulk,
         raw: if raw.len() <= RAW_KEEP_LIMIT { Some(raw.to_vec()) } else { None },
     }
 }

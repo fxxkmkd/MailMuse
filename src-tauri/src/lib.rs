@@ -12,6 +12,8 @@ mod ai;
 mod api;
 mod auth;
 mod blob;
+mod classifier;
+mod contacts;
 mod error;
 mod mail;
 mod model;
@@ -216,7 +218,14 @@ pub fn run() {
             api::ai_test,
             api::ai_models,
             api::translate_text,
-            api::stats
+            api::stats,
+            api::list_contacts,
+            api::upsert_contact,
+            api::delete_contact,
+            api::get_contact_by_email,
+            api::export_contacts_vcf,
+            api::import_contacts_vcf,
+            api::update_message_priority
         ])
         .run(tauri::generate_context!())
         .expect("error while running MailMuse");

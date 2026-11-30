@@ -999,6 +999,10 @@ fn persist(
         .map(|a| FlagAuthority::for_transport(a.usable_transport()))
         .unwrap_or_else(FlagAuthority::read_only);
     let now = crate::util::now_ms();
+    // Contacts + Bayes tallies, loaded once for the batch and only when a row
+    // actually needs a verdict (a flag-only refresh does not).
+    let mut classifier: Option<crate::classifier::Engine> = None;
+    let junk_folder = crate::classifier::is_junk_folder(role, mailbox);
 
     for row in remote {
         let RemoteRow {
@@ -1028,6 +1032,11 @@ fn persist(
             // The message may have been filed into this folder by another
             // client; the role has to follow or the sidebar counts it wrongly.
             row.folder_role = role.to_string();
+            // …and if that folder is junk, an auto-scored row follows it down.
+            // A manual verdict is the user's, not the server's, so it stays.
+            if junk_folder && row.priority_source == "auto" {
+                row.priority = crate::classifier::LOW;
+            }
             // Self-heal rows written before `remote_id` existed (or by a build
             // that did not store it): without it, a star on an Exchange account
             // can only be applied locally.
@@ -1073,6 +1082,24 @@ fn persist(
             .or_else(|| previous.map(|old| old.change_key.clone()))
             .unwrap_or_default();
 
+        // Priority: the user's manual verdict survives every later sync; an
+        // auto verdict is recomputed from scratch so a newly added contact or a
+        // fresh Bayes sample takes effect on the next fetch of this row.
+        let (priority, priority_source) = match previous {
+            Some(old) if old.priority_source == "manual" => (old.priority, "manual".to_string()),
+            _ => {
+                let engine = classifier.get_or_insert_with(|| crate::classifier::Engine::load(store));
+                let priority = engine.priority_for(
+                    &parsed.from.email,
+                    &parsed.subject,
+                    &parsed.text,
+                    parsed.bulk,
+                    junk_folder,
+                );
+                (priority, "auto".to_string())
+            }
+        };
+
         batch.push(Message {
             id,
             account_id: account_id.to_string(),
@@ -1101,6 +1128,9 @@ fn persist(
             flagged_updated_at,
             remote_id,
             change_key,
+            priority,
+            priority_source,
+            bulk_hint: parsed.bulk,
         });
     }
 
@@ -1193,6 +1223,9 @@ mod tests {
             flagged_updated_at: None,
             remote_id: String::new(),
             change_key: String::new(),
+            priority: crate::classifier::NORMAL,
+            priority_source: "auto".into(),
+            bulk_hint: false,
         }
     }
 

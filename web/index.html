@@ -20,6 +20,7 @@
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/><path d="M10 11v6M14 11v6"/></symbol>
   <symbol id="i-spam" viewBox="0 0 24 24"><path d="M12 3l9 16H3L12 3z"/><path d="M12 9v5M12 16.5v.5"/></symbol>
   <symbol id="i-archive" viewBox="0 0 24 24"><path d="M3 5h18v4H3zM5 9v10h14V9"/><path d="M10 13h4"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9.2" cy="8.4" r="3.2"/><path d="M3.4 19.2c0-3 2.6-4.8 5.8-4.8s5.8 1.8 5.8 4.8"/><path d="M16.4 5.6a3 3 0 0 1 0 5.8"/><path d="M18.2 14.9c1.6.6 2.6 1.9 2.6 3.7"/></symbol>
   <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2 2 2 0 1 1-4 0 1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.7 1.7 0 0 0 3 15a2 2 0 1 1 0-4 1.7 1.7 0 0 0 1.5-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.7 1.7 0 0 0 10 4a2 2 0 1 1 4 0 1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.7 1.7 0 0 0 21 11a2 2 0 1 1 0 4z"/></symbol>
   <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></symbol>
   <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></symbol>
@@ -44,6 +45,7 @@
   <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2L5 13h5l-1 9 8-11h-5l1-9z"/></symbol>
   <symbol id="i-doc" viewBox="0 0 24 24"><path d="M6 3.5h8l4 4V20a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 20V3.5z"/><path d="M14 3.5V8h4"/><path d="M9 13h6M9 16.5h6"/></symbol>
   <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11"/><path d="M7.5 10.5L12 15l4.5-4.5"/><path d="M4.5 19.5h15"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 20V9"/><path d="M7.5 13.5L12 9l4.5 4.5"/><path d="M5 4.5h14"/></symbol>
   <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
   <symbol id="i-expand" viewBox="0 0 24 24"><path d="M9.5 4H4v5.5M14.5 4H20v5.5M9.5 20H4v-5.5M14.5 20H20v-5.5"/></symbol>
   <symbol id="i-collapse" viewBox="0 0 24 24"><path d="M4 9.5h5.5V4M20 9.5h-5.5V4M4 14.5h5.5V20M20 14.5h-5.5V20"/></symbol>
@@ -100,6 +102,7 @@
       <button class="folder" data-view="all" title="所有账号的收件箱"><svg><use href="#i-inbox"/></svg><span>所有收件箱</span><em class="count" data-count="all"></em></button>
       <button class="folder" data-view="unread" title="所有账号的未读邮件"><svg><use href="#i-clock"/></svg><span>未读</span><em class="count" data-count="unread"></em></button>
       <button class="folder" data-view="flagged" title="所有账号的重要邮件"><svg><use href="#i-star"/></svg><span>重要</span><em class="count" data-count="flagged"></em></button>
+      <button class="folder" id="btn-contacts" title="本地通讯录：分组、备注与 vCard 导入导出"><svg><use href="#i-users"/></svg><span>联系人</span></button>
     </nav>
 
     <div class="rail-section">
@@ -136,9 +139,18 @@
       <div class="bulk-bar" id="bulk-bar" hidden>
         <span class="bulk-count">已选 0 个会话</span>
         <button class="mini-btn" data-bulk="read">标为已读</button>
+        <button class="mini-btn" data-bulk="important">标为重要</button>
+        <button class="mini-btn" data-bulk="junk">标为垃圾</button>
         <button class="mini-btn" data-bulk="archive">归档</button>
         <button class="mini-btn" data-bulk="trash">删除</button>
         <button class="icon-btn sm" data-bulk="clear" title="取消选择"><svg><use href="#i-close"/></svg></button>
+      </div>
+      <!-- Inbox focus: the classifier scores every message 0/1/2, this
+           switches the list between all of it and one band. -->
+      <div class="focus-bar" id="focus-bar" role="group" aria-label="收件箱聚焦">
+        <button class="focus-tab active" data-focus="all">全部</button>
+        <button class="focus-tab" data-focus="high">重点</button>
+        <button class="focus-tab" data-focus="low">通知/低优</button>
       </div>
       <div class="thread-list" id="thread-list"></div>
       <div class="list-empty" id="list-empty" hidden>
@@ -159,6 +171,8 @@
         <button class="icon-btn" id="btn-trash" title="删除 (#)"><svg><use href="#i-trash"/></svg></button>
         <button class="icon-btn" id="btn-unread" title="标为未读"><svg><use href="#i-inbox"/></svg></button>
         <button class="icon-btn" id="btn-not-junk" title="不是垃圾邮件（移回收件箱）" hidden><svg><use href="#i-inbox"/></svg></button>
+        <button class="icon-btn" id="btn-prio-important" title="标为重要（重点）"><svg><use href="#i-star"/></svg></button>
+        <button class="icon-btn" id="btn-prio-junk" title="标为垃圾邮件（移入垃圾箱并标已读）"><svg><use href="#i-spam"/></svg></button>
         <span class="divider"></span>
         <button class="icon-btn" id="btn-ai-panel" title="AI 助手"><svg><use href="#i-spark"/></svg></button>
         <button class="icon-btn" id="btn-translate" title="翻译整封邮件"><svg><use href="#i-globe"/></svg></button>
@@ -380,6 +394,57 @@
     <section class="settings-body" id="settings-body"></section>
   </div>
 </div>
+
+<!-- contacts -->
+<div class="modal" id="contacts-modal" hidden>
+  <div class="modal-card contacts-card" role="dialog" aria-modal="true" aria-label="联系人">
+    <header class="contacts-head">
+      <h2>联系人</h2>
+      <div class="contacts-actions">
+        <button class="mini-btn" id="btn-contact-import"><svg><use href="#i-upload"/></svg>导入 .vcf</button>
+        <button class="mini-btn" id="btn-contact-export"><svg><use href="#i-download"/></svg>导出 .vcf</button>
+        <button class="mini-btn solid" id="btn-contact-new"><svg><use href="#i-plus"/></svg>新建</button>
+        <button class="icon-btn" id="btn-contacts-close" title="关闭"><svg><use href="#i-close"/></svg></button>
+      </div>
+    </header>
+    <div class="contacts-body">
+      <aside class="contacts-groups" id="contacts-groups"></aside>
+      <section class="contacts-main">
+        <div class="contacts-search">
+          <svg><use href="#i-search"/></svg>
+          <input id="contacts-search" type="search" placeholder="搜索姓名、邮箱或备注" autocomplete="off" spellcheck="false">
+        </div>
+        <form class="contact-form" id="contact-form" hidden>
+          <div class="contact-form-grid">
+            <label>邮箱<input id="contact-email" type="email" required placeholder="name@example.com"></label>
+            <label>备注名<input id="contact-name" placeholder="显示名称"></label>
+            <label>分组
+              <select id="contact-group"></select>
+            </label>
+            <label>新建分组<input id="contact-group-new" placeholder="留空则用上面的分组"></label>
+          </div>
+          <label class="contact-note">备注<textarea id="contact-note" rows="2" placeholder="例如：客户，周会找我对账"></textarea></label>
+          <div class="contact-form-actions">
+            <button type="button" class="mini-btn" id="btn-contact-cancel">取消</button>
+            <button type="submit" class="mini-btn solid" id="btn-contact-save">保存</button>
+          </div>
+        </form>
+        <div class="contacts-list" id="contacts-list"></div>
+      </section>
+    </div>
+  </div>
+</div>
+<input type="file" id="contacts-file" accept=".vcf,text/vcard,text/plain" hidden>
+
+<!-- mini popover used by 读信页 to file the sender -->
+<div class="contact-pop" id="contact-pop" hidden>
+  <div class="contact-pop-title" id="contact-pop-title">存为联系人</div>
+  <div class="contact-pop-groups" id="contact-pop-groups"></div>
+  <button class="mini-btn" id="contact-pop-cancel">取消</button>
+</div>
+
+<!-- right-click menu for thread rows -->
+<div class="ctx-menu" id="ctx-menu" hidden></div>
 
 <div class="toast-stack" id="toasts"></div>
 <div class="voice-bar" id="voice-bar" hidden>

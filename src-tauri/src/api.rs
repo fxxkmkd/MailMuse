@@ -1616,6 +1616,9 @@ pub struct ThreadQuery {
     pub unread: Option<bool>,
     #[serde(default)]
     pub starred: Option<bool>,
+    /// `0` 低优 / `1` 普通 / `2` 重点. Absent means "全部".
+    #[serde(default)]
+    pub priority: Option<i64>,
 }
 
 fn collect_threads(state: &AppState, account_id: Option<&str>) -> Vec<Thread> {
@@ -1692,6 +1695,7 @@ fn apply_list_filters(
     folder: Option<&str>,
     unread: Option<bool>,
     starred: Option<bool>,
+    priority: Option<i64>,
 ) -> Vec<Thread> {
     let mut list = list;
     let virtual_view = unread == Some(true) || starred == Some(true);
@@ -1703,6 +1707,12 @@ fn apply_list_filters(
     }
     if let Some(true) = starred {
         list.retain(|t| t.starred);
+    }
+    if let Some(level) = priority {
+        // Thread-level priority is the loudest child, so "重点" surfaces a
+        // conversation with one important reply and "通知/低优" only mail where
+        // nothing at all is normal or important.
+        list.retain(|t| t.priority() == level);
     }
     list
 }
@@ -1743,6 +1753,7 @@ pub async fn list_threads(
         params.folder.as_deref(),
         params.unread,
         params.starred,
+        params.priority,
     );
     let snapshot: Vec<Thread> = list.clone();
 
@@ -2203,33 +2214,48 @@ pub async fn move_message(
     // persist the old row back into the store after it has been deleted.
     let lock = state.sync_lock(&message.account_id);
     let _guard = lock.lock().await;
+    relocate_locked(state.inner(), &account, &message, &body.folder).await
+}
 
+/// Move one message to a system role. Caller holds the per-account sync guard.
+///
+/// IMAP performs a real `MOVE` and drops the local row so the next sync
+/// re-creates it where it landed; the other transports can only re-file the row
+/// locally. Shared by the move command and by `update_message_priority`, which
+/// has to push junk mail into (or out of) the server's junk folder.
+async fn relocate_locked(
+    state: &Arc<AppState>,
+    account: &crate::model::Account,
+    message: &Message,
+    role: &str,
+) -> ApiResult<Value> {
     if account.usable_transport() != "imap" {
         let mut updated = message.clone();
-        updated.folder_role = body.folder.clone();
+        updated.folder_role = role.to_string();
         state.store.messages.put(updated).map_err(ApiError::from)?;
         let _ = state.events.send(json!({
             "type": "move",
             "accountId": message.account_id,
             "messageId": message.id,
-            "folder": body.folder,
+            "folder": role,
             "at": now_iso(),
         }));
         return Ok(json!({ "ok": true, "local": true }));
     }
 
-    let cred = accounts::credential(&state, &account).await?;
+    let cred = accounts::credential(state, account).await?;
     let acc = account.clone();
     let mailbox = message.mailbox.clone();
     let uid = message.uid;
-    let role = body.folder.clone();
+    let role = role.to_string();
     let target = tokio::task::spawn_blocking({
         let acc = acc.clone();
+        let resolve = role.clone();
         let cred = match &cred {
             imap::Credential::Password(p) => imap::Credential::Password(p.clone()),
             imap::Credential::OAuth(t) => imap::Credential::OAuth(t.clone()),
         };
-        move || imap::resolve_folder(&acc, &cred, &role)
+        move || imap::resolve_folder(&acc, &cred, &resolve)
     })
     .await
     .map_err(|e| ApiError::upstream(e.to_string()))?
@@ -2249,10 +2275,217 @@ pub async fn move_message(
         "type": "move",
         "accountId": message.account_id,
         "messageId": message.id,
-        "folder": body.folder.clone(),
+        "folder": role,
         "at": now_iso(),
     }));
-    Ok(json!({ "ok": true, "movedTo": body.folder }))
+    Ok(json!({ "ok": true, "movedTo": role }))
+}
+
+/* ---------------------------------------------------- contacts & priority */
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactInput {
+    pub email: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub is_vip: Option<bool>,
+}
+
+/// Address-book rows plus the per-group counts the filter capsules show.
+#[tauri::command]
+pub async fn list_contacts(
+    state: tauri::State<'_, Arc<AppState>>,
+    query: Option<String>,
+    group: Option<String>,
+) -> ApiResult<Value> {
+    let rows = crate::contacts::list(&state.store, query.as_deref(), group.as_deref());
+    let all = state.store.contacts.all();
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    counts.insert("全部".into(), all.len());
+    for row in &all {
+        *counts.entry(row.group_name.clone()).or_insert(0) += 1;
+    }
+    Ok(json!({
+        "contacts": rows.iter().map(|c| c.to_value()).collect::<Vec<_>>(),
+        "total": rows.len(),
+        "counts": counts,
+        "groups": crate::model::CONTACT_GROUPS,
+    }))
+}
+
+#[tauri::command]
+pub async fn upsert_contact(
+    state: tauri::State<'_, Arc<AppState>>,
+    body: ContactInput,
+) -> ApiResult<Value> {
+    let row = crate::contacts::upsert(
+        &state.store,
+        &body.email,
+        &body.display_name,
+        body.group.as_deref(),
+        body.note.as_deref(),
+        body.is_vip,
+    )
+    .map_err(ApiError::bad)?;
+    Ok(json!({ "ok": true, "contact": row.to_value() }))
+}
+
+#[tauri::command]
+pub async fn delete_contact(state: tauri::State<'_, Arc<AppState>>, id: String) -> ApiResult<Value> {
+    let removed = crate::contacts::remove(&state.store, &id).map_err(ApiError::bad)?;
+    Ok(json!({ "ok": true, "removed": removed }))
+}
+
+#[tauri::command]
+pub async fn get_contact_by_email(
+    state: tauri::State<'_, Arc<AppState>>,
+    email: String,
+) -> ApiResult<Value> {
+    let found = state.store.contact_by_email(&email);
+    Ok(json!({ "contact": found.map(|c| c.to_value()) }))
+}
+
+/// Whole address book as vCard 3.0 text. The webview turns it into a download;
+/// nothing is written to disk here.
+#[tauri::command]
+pub async fn export_contacts_vcf(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Value> {
+    let rows = crate::contacts::list(&state.store, None, None);
+    if rows.is_empty() {
+        return Err(ApiError::bad("联系人还是空的，没有可导出的内容"));
+    }
+    let content = crate::contacts::export_vcf(&rows);
+    Ok(json!({
+        "filename": format!("MailMuse-contacts-{}.vcf", now_iso().get(..10).unwrap_or("export")),
+        "count": rows.len(),
+        "content": content,
+    }))
+}
+
+#[tauri::command]
+pub async fn import_contacts_vcf(
+    state: tauri::State<'_, Arc<AppState>>,
+    content: String,
+) -> ApiResult<Value> {
+    let (created, updated, skipped) =
+        crate::contacts::import_vcf(&state.store, &content).map_err(ApiError::bad)?;
+    Ok(json!({ "ok": true, "created": created, "updated": updated, "skipped": skipped }))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PriorityPatch {
+    pub id: String,
+    /// `0` 垃圾 / `2` 重要. `1` is accepted for completeness (and un-learns
+    /// nothing) but the UI never sends it.
+    pub priority: i64,
+}
+
+/// Manual priority feedback: persist the verdict, teach the model, and move the
+/// message between the inbox and the server's junk folder.
+#[tauri::command]
+pub async fn update_message_priority(
+    state: tauri::State<'_, Arc<AppState>>,
+    body: PriorityPatch,
+) -> ApiResult<Value> {
+    let level = body.priority.clamp(crate::classifier::LOW, crate::classifier::HIGH);
+    let mut message = find_message(&state, &body.id)?;
+    let account = accounts::get(&state, &message.account_id)?;
+    let lock = state.sync_lock(&message.account_id);
+    let _guard = lock.lock().await;
+
+    let in_junk = crate::classifier::is_junk_folder(&message.folder_role, &message.mailbox);
+    message.priority = level;
+    message.priority_source = "manual".into();
+    if level == crate::classifier::LOW {
+        // Junk is read by definition; leaving it bold would keep the badge lit
+        // for mail the user just dismissed.
+        message.flags.seen = true;
+    }
+
+    // Train on exactly the features ingest scored, so the next stranger with
+    // the same vocabulary lands on the same verdict.
+    let features = crate::classifier::features_for_message(&message);
+    let spam = level == crate::classifier::LOW;
+    if let Err(err) = crate::classifier::train(&state.store, &features, spam) {
+        crate::trace::log(&format!("priority | 训练失败（不影响本次标记）: {err}"));
+    }
+
+    state.store.messages.put(message.clone()).map_err(ApiError::from)?;
+
+    // Server linkage. A move supersedes the local row on IMAP (it is deleted and
+    // re-created by the next sync in its new mailbox), which is exactly what the
+    // existing 移动/归档 flow does; other transports only re-file locally.
+    let mut moved = String::new();
+    if level == crate::classifier::LOW && !in_junk {
+        let out = relocate_locked(state.inner(), &account, &message, "spam").await?;
+        moved = out.get("movedTo").and_then(|v| v.as_str()).unwrap_or("spam").to_string();
+    } else if level == crate::classifier::HIGH && in_junk {
+        let out = relocate_locked(state.inner(), &account, &message, "inbox").await?;
+        moved = out.get("movedTo").and_then(|v| v.as_str()).unwrap_or("inbox").to_string();
+    } else if level == crate::classifier::LOW {
+        push_seen(state.inner(), &account, &message).await;
+    }
+
+    Ok(json!({
+        "ok": true,
+        "priority": level,
+        "prioritySource": "manual",
+        "movedTo": moved,
+    }))
+}
+
+/// Mark one message read on the server, best effort. Local state is already
+/// written by the caller; a failure here is logged, not surfaced.
+async fn push_seen(state: &Arc<AppState>, account: &crate::model::Account, message: &Message) {
+    let cred = match accounts::credential(state, account).await {
+        Ok(cred) => cred,
+        Err(err) => {
+            crate::trace::log(&format!("priority | 取凭据失败: {}", err.message));
+            return;
+        }
+    };
+    match account.usable_transport() {
+        "imap" => {
+            let acc = account.clone();
+            let mailbox = message.mailbox.clone();
+            let uid = message.uid;
+            let result = tokio::task::spawn_blocking(move || {
+                imap::store_flags_many(&acc, &cred, &mailbox, &[uid], &["Seen"], &[])
+            })
+            .await;
+            if let Ok(Err(err)) = result {
+                crate::trace::log(&format!("priority | IMAP 标已读失败: {err}"));
+            }
+        }
+        "ews" if message.has_remote_ref() => {
+            let update = ews::FlagUpdate {
+                item_id: message.remote_id.clone(),
+                change_key: message.change_key.clone(),
+                seen: Some(true),
+                flagged: None,
+            };
+            match ews::update_items(&state.http(), account, &cred, &[update]).await {
+                Ok(results) => {
+                    for result in results {
+                        if !result.ok() {
+                            crate::trace::log(&format!(
+                                "priority | EWS 标已读失败: {}",
+                                result.error
+                            ));
+                        }
+                    }
+                }
+                Err(err) => crate::trace::log(&format!("priority | EWS 标已读失败: {err}")),
+            }
+        }
+        _ => {}
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -2411,6 +2644,14 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
     // its fast cadence for the next three minutes.
     *state.last_send_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
 
+    // Whoever you just wrote to is now somebody you know: unknown addresses are
+    // filed into 默认 silently, known ones get their interaction count bumped.
+    // Best-effort — a full disk must not turn a delivered mail into an error —
+    // and done before `to`/`cc` move into the stored Sent row.
+    let mut recipients = to.clone();
+    recipients.extend(cc.iter().cloned());
+    crate::contacts::remember_recipients(&state.store, &recipients);
+
     let sent_id = format!("{}::Sent::{}", account.id, new_id("s"));
     let sent = Message {
         id: sent_id,
@@ -2455,6 +2696,11 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
         // UI writes back to the real item instead of falling back to local-only.
         remote_id: sent_ref.as_ref().map(|r| r.item_id.clone()).unwrap_or_default(),
         change_key: sent_ref.as_ref().map(|r| r.change_key.clone()).unwrap_or_default(),
+        // Sent mail is normal by definition: it never goes through the
+        // classifier, there is nobody to protect the user from.
+        priority: crate::classifier::NORMAL,
+        priority_source: "auto".into(),
+        bulk_hint: false,
     };
     let _ = state.store.messages.put(sent);
 
@@ -3844,6 +4090,23 @@ mod wire_args {
         callback_url: String,
     }
 
+    /// `list_contacts(query, group)` binds two optional scalars by name; both
+    /// always travel (empty string = "no filter") so the key set is stable.
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ContactsQuery {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        group: Option<String>,
+    }
+
+    /// `import_contacts_vcf(content)` binds the pasted/read file text.
+    #[derive(Deserialize, Serialize)]
+    struct WithContent {
+        content: String,
+    }
+
     #[derive(Deserialize, Serialize)]
     #[serde(rename_all = "camelCase")]
     struct PatchBody {
@@ -4001,6 +4264,14 @@ mod wire_args {
             "save_attachment" | "open_attachment" => parse::<WithAttachment>(args.clone(), command),
             "download_raw" | "save_raw" => parse::<WithMessageId>(args.clone(), command),
 
+            // contacts & priority
+            "list_contacts" => parse::<ContactsQuery>(args.clone(), command),
+            "upsert_contact" => parse::<ContactInput>(wrapped("body")?, command),
+            "delete_contact" => parse::<WithId>(args.clone(), command),
+            "get_contact_by_email" => parse::<WithEmail>(args.clone(), command),
+            "import_contacts_vcf" => parse::<WithContent>(args.clone(), command),
+            "update_message_priority" => parse::<PriorityPatch>(wrapped("body")?, command),
+
             // No arguments: Tauri is invoked with `{}`.
             _ => {
                 assert_eq!(args, &json!({}), "{command}: expected no arguments");
@@ -4068,6 +4339,9 @@ mod list_filter_tests {
             flagged_updated_at: None,
             remote_id: String::new(),
             change_key: String::new(),
+            priority: crate::classifier::NORMAL,
+            priority_source: "auto".into(),
+            bulk_hint: false,
         }
     }
 
@@ -4083,19 +4357,19 @@ mod list_filter_tests {
         let list = vec![odd.clone(), inbox.clone()];
 
         // The folder filter alone keeps only the inbox thread.
-        let filtered = apply_list_filters(list.clone(), Some("inbox"), None, None);
+        let filtered = apply_list_filters(list.clone(), Some("inbox"), None, None, None);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, inbox.id);
 
         // But the 未读 virtual view must ignore the folder marker entirely —
         // this is the exact shape that returned an empty list before.
-        let unread_view = apply_list_filters(list.clone(), Some("inbox"), Some(true), None);
+        let unread_view = apply_list_filters(list.clone(), Some("inbox"), Some(true), None, None);
         assert_eq!(unread_view.len(), 1);
         assert_eq!(unread_view[0].id, odd.id);
 
         // Same for the 重要 (starred) view.
         let starred = thread(vec![msg("INBOX", "inbox", true, true)]);
-        let starred_view = apply_list_filters(vec![odd.clone(), inbox, starred.clone()], Some("inbox"), None, Some(true));
+        let starred_view = apply_list_filters(vec![odd.clone(), inbox, starred.clone()], Some("inbox"), None, Some(true), None);
         assert_eq!(starred_view.len(), 1);
         assert_eq!(starred_view[0].id, starred.id);
     }
@@ -4103,9 +4377,9 @@ mod list_filter_tests {
     #[test]
     fn empty_folder_marker_filters_nothing() {
         let inbox = thread(vec![msg("INBOX", "inbox", true, false)]);
-        let out = apply_list_filters(vec![inbox.clone()], Some(""), None, None);
+        let out = apply_list_filters(vec![inbox.clone()], Some(""), None, None, None);
         assert_eq!(out.len(), 1);
-        let out = apply_list_filters(vec![inbox], Some("all"), None, None);
+        let out = apply_list_filters(vec![inbox], Some("all"), None, None, None);
         assert_eq!(out.len(), 1);
     }
 
@@ -4118,7 +4392,7 @@ mod list_filter_tests {
         for role in ["inbox", "archive", "custom", "spam", "junk", "trash", "drafts", "sent"] {
             list.push(thread(vec![msg("M", role, false, false)]));
         }
-        let view = apply_list_filters(list.clone(), Some(""), Some(true), None);
+        let view = apply_list_filters(list.clone(), Some(""), Some(true), None, None);
         let roles: Vec<String> = view.iter().map(|t| t.folder_role.clone()).collect();
         assert_eq!(
             view.len(),
@@ -4164,8 +4438,8 @@ mod list_filter_tests {
 
         // Every message is reachable through the folder filter, account by
         // account: no cross-account bleed, nothing dropped.
-        let small_view = apply_list_filters(small.clone(), Some("inbox"), None, None);
-        let large_view = apply_list_filters(large.clone(), Some("inbox"), None, None);
+        let small_view = apply_list_filters(small.clone(), Some("inbox"), None, None, None);
+        let large_view = apply_list_filters(large.clone(), Some("inbox"), None, None, None);
         assert_eq!(small_view.len(), 31);
         assert_eq!(large_view.len(), 250);
         assert!(large_view.iter().all(|t| t.account_id == "acc_b"));

@@ -547,6 +547,7 @@ mod imp {
             html: None,
             attachments,
             size: 0,
+            bulk: false,
             raw: None,
         })
     }

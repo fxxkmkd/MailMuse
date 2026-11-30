@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::model::{Account, Draft, MailboxState, Message, ScheduledMail};
+use crate::model::{Account, BayesMeta, BayesToken, Contact, Draft, MailboxState, Message, ScheduledMail};
 
 pub trait HasId {
     fn id(&self) -> &str;
@@ -44,6 +44,24 @@ impl HasId for ScheduledMail {
 }
 
 impl HasId for MailboxState {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl HasId for Contact {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl HasId for BayesToken {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl HasId for BayesMeta {
     fn id(&self) -> &str {
         &self.id
     }
@@ -304,6 +322,12 @@ pub struct Store {
     /// Tiny (a handful of rows per account) and only written after a sync, so
     /// it never shows up in the hot path.
     pub mailbox_state: Jsonl<MailboxState>,
+    /// Local address book, one row per normalised address.
+    pub contacts: Jsonl<Contact>,
+    /// Naive-Bayes token tallies, one row per token. `id` is the token.
+    pub bayes_tokens: Jsonl<BayesToken>,
+    /// `total_spam` / `total_ham`, the sample counts the model gates on.
+    pub bayes_meta: Jsonl<BayesMeta>,
 }
 
 impl Store {
@@ -316,8 +340,42 @@ impl Store {
             drafts: Jsonl::open(dir.join("drafts.jsonl")),
             scheduled: Jsonl::open(dir.join("scheduled.jsonl")),
             mailbox_state: Jsonl::open(dir.join("mailbox_state.jsonl")),
+            contacts: Jsonl::open(dir.join("contacts.jsonl")),
+            bayes_tokens: Jsonl::open(dir.join("bayes_tokens.jsonl")),
+            bayes_meta: Jsonl::open(dir.join("bayes_meta.jsonl")),
             dir,
         }
+    }
+
+    /// One contact by address, ignoring case and surrounding spaces.
+    pub fn contact_by_email(&self, email: &str) -> Option<Contact> {
+        let key = crate::contacts::normalize_email(email);
+        if key.is_empty() {
+            return None;
+        }
+        self.contacts.all().into_iter().find(|c| c.email == key)
+    }
+
+    /// The whole address book, cheap enough to load per batch this way.
+    pub fn contact_index(&self) -> std::collections::HashMap<String, Contact> {
+        self.contacts
+            .all()
+            .into_iter()
+            .map(|c| (c.email.clone(), c))
+            .collect()
+    }
+
+    /// Next `AUTOINCREMENT`-style id: never reused, never recomputed from the
+    /// live row count (a deleted row must not free its number).
+    pub fn next_contact_id(&self) -> String {
+        let highest = self
+            .contacts
+            .all()
+            .iter()
+            .filter_map(|c| c.id.parse::<i64>().ok())
+            .max()
+            .unwrap_or(0);
+        (highest + 1).to_string()
     }
 
     /// The stored cursor for one mailbox, if it has ever been synced.

@@ -25,8 +25,10 @@ mailmuse/
       state.rs               应用状态、事件总线、每账号同步锁、未完成的 OAuth 握手
       error.rs               ApiError（序列化为 {status, error}）
       blob.rs                原始报文与附件落盘（SHA-256 键名，超限拒绝）
-      model.rs               Address / Message / Thread / Task / 摘要结构
+      model.rs               Address / Message / Thread / Contact / Task / 摘要结构
       store.rs               追加式 JSONL 存储（无原生依赖，崩溃安全）
+      contacts.rs            联系人 CRUD、收件人记忆、vCard 3.0 导入导出
+      classifier.rs          朴素贝叶斯分级（中文 2-gram + ASCII 分词）与四级优先级
       settings.rs            设置与密钥（公开展示时脱敏）
       paths.rs               数据目录解析（环境变量 > exe 同级 > cwd > 应用数据目录）
       proxy.rs               代理配置：跟随系统 / 直连 / 自定义（CONNECT、socks5h）
@@ -82,6 +84,7 @@ mailmuse/
 | POP3 | `UIDL` 与已知集合比对，跳过已下载的邮件，不 `RETR` |
 | EWS | `FindItem` 拿到头部（含 `item:Flag` / `message:IsRead`）后只对未知 item 分批 `GetItem`（每批 50）；每行同时记下 `ItemId` + `ChangeKey`，供星标/已读回写 |
 | 并发 | 一账号一 task；焦点触发全量同步时最多 4 个账号并发，慢服务器不会拖住其他账号 |
+| 分级 | 入库前过一遍 `classifier.rs`：按垃圾箱 / VIP / 强规则 / 贝叶斯四道判定写 `priority`，`priority_source=manual` 的行原样保留 |
 | 推送 | IMAP 常驻 IDLE，240 秒心跳 `DONE` + 重连退避（1/2/5/15 秒）；EWS 常驻 `StreamingSubscription`，30 分钟长连接、`ConnectionStatus=Closed` 用同一 `SubscriptionId` 续订、订阅失效按 2/5/15/30 秒重订并立刻补同步；关闭推送设置时两者都退回轮询 |
 
 ### EWS 的三次握手
@@ -112,6 +115,8 @@ mailmuse/
 - **星标的「谁说了算」按传输区分**（`FlagAuthority`）：本地刚改过、远端还没确认（24 小时宽限内）时以本地为准，避免下一次轮询把刚点的星打回去；其余情况 EWS 以服务器快照为准（手机上取消星标会同步回来），IMAP 则在服务器不回显 `\Flagged` 时保留本地星标（部分服务器只读该标记，照抄会丢星）。已读状态用同样规则，但星标与已读各有一条独立的守卫，互不续期。
 - **EWS 实时推送依赖服务器支持 `StreamingSubscription`**：老版本或受限的 on-prem 环境会拒绝订阅，此时程序自动退回 20/45 秒轮询，功能不受影响，只是延迟高一点。
 - **自动发现靠公开信息**，域名没有任何约定记录时会落空，手动填服务器即可（见 [服务器自动发现](discovery.md)）。
+- **自动分级有明确的判定顺序**：垃圾箱里的邮件一律压到「低」；命中的联系人若是 VIP 一律抬到「高」；标题/正文出现强规则词的抬到「高」；带 `bulk_hint`（`List-Unsubscribe` / `Precedence: bulk`）且不是联系人的压到「低」；其余交给朴素贝叶斯，训练样本不足 10 封时弃权，改看发件人地址是否机器生成（`noreply@` 一类）来兜底。联系人永远不会被判为「低」，最低也是普通。
+- **手动分级不会被同步覆盖**：用户点过「标为重要 / 标为垃圾」的邮件，`priority_source` 记为 `manual`，之后每次同步都保留该值；自动分级只改 `auto` 的行，垃圾箱规则也一样。
 - **定时发送依赖应用在运行**：队列存在 `data/scheduled.jsonl`，关掉进程也还在，重启后会立刻补发过期任务；发送失败不自动重试。
 - **附件上限 20 MB / 封**（合计）。每封邮件的原始报文按 48 MB 上限落盘到 `data/blobs/`，超过则只保留解析后的正文（此时无法下载原文与附件）。
 - **崩溃排查**：安装包是 GUI 子系统，没有控制台。程序会把 panic 追加到 `data/crash.log`；遇到「点了没反应」先看这个文件。
@@ -121,6 +126,8 @@ mailmuse/
 | 内容 | 位置 |
 | --- | --- |
 | 消息索引 | `data/messages.jsonl`（追加写，同 id 后写覆盖） |
+| 联系人 | `data/contacts.jsonl`（邮箱为逻辑唯一键，一行一个地址） |
+| 分级词频 | `data/bayes_tokens.jsonl`、`data/bayes_meta.jsonl`（垃圾/正常计数与合计） |
 | 文件夹游标 | `data/mailbox_state.jsonl` |
 | 账号 / 设置 / 密钥 | `data/settings.json`（公开导出时脱敏） |
 | 原始报文与附件 | `data/blobs/`（SHA-256 键名） |

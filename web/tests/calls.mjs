@@ -193,4 +193,23 @@ export const calls = [
   ['/ai/test', { method: 'POST' }],
 
   ['/translate', { method: 'POST', body: { text: 'Hello', target: 'zh-CN' } }],
+
+  // ------------------------------------------------ contacts & priority
+  ['/contacts', { query: { query: '', group: '' } }],
+  [
+    '/contacts',
+    {
+      method: 'POST',
+      body: { email: 'ada@example.com', displayName: 'Ada Lovelace', group: '工作', note: '', isVip: false },
+    },
+  ],
+  ['/contacts/lookup', { query: { email: 'ada@example.com' } }],
+  ['/contacts/export'],
+  [
+    '/contacts/import',
+    { method: 'POST', body: { content: 'BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\nEMAIL:ada@example.com\r\nEND:VCARD\r\n' } },
+  ],
+  ['/contacts/7', { method: 'DELETE' }],
+  ['/mail/priority', { method: 'POST', body: { id: 'acc_1::INBOX::42', priority: 2 } }],
+
 ];
