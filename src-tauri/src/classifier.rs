@@ -307,6 +307,9 @@ impl Engine {
         }
     }
 
+    /// Test-only seam: production always reaches an `Engine` through [`load`],
+    /// and a constructor the shipped binary never calls would be dead code.
+    #[cfg(test)]
     pub fn from_parts(contacts: HashMap<String, Contact>, bayes: BayesModel) -> Self {
         Engine { contacts, bayes }
     }
