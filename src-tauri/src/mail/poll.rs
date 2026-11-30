@@ -28,6 +28,10 @@ const FAST_INTERVAL: Duration = Duration::from_secs(20);
 /// plus one sync round-trip must stay comfortably below that.
 const SLOW_INTERVAL: Duration = Duration::from_secs(45);
 
+/// How many accounts may fetch at the same time during a focus-triggered
+/// "sync everything" burst.
+const MAX_CONCURRENT_SYNCS: usize = 4;
+
 /// Spawn one poller task per account that needs one.
 pub fn ensure(state: &Arc<AppState>) {
     for account in state.store.accounts.all() {
@@ -44,6 +48,11 @@ pub fn ensure(state: &Arc<AppState>) {
 
 /// Transports without their own push channel. (MAPI polls on manual sync
 /// only: Outlook's profile drives its own notifications.)
+///
+/// IMAP normally gets IDLE instead, but two cases need the poller as well:
+/// the user turned IDLE off, and a server that advertises IDLE yet drops the
+/// connection on every attempt. Without this fallback those accounts would sit
+/// silent until someone clicked 立即同步.
 fn needs_polling(state: &Arc<AppState>, account_id: &str) -> bool {
     let Some(account) = state.store.accounts.get(account_id) else {
         return false;
@@ -51,6 +60,16 @@ fn needs_polling(state: &Arc<AppState>, account_id: &str) -> bool {
     match account.usable_transport() {
         "pop3" => !account.pop3.host.is_empty(),
         "ews" => !account.ews.url.is_empty(),
+        "imap" => {
+            let idle_enabled = state
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get()
+                .sync
+                .idle;
+            !idle_enabled && !account.imap.host.is_empty()
+        }
         _ => false,
     }
 }
@@ -89,7 +108,10 @@ async fn run(state: Arc<AppState>, account_id: String) {
 /// Called when the main window regains focus (and conceptually "on network
 /// recovery": the moment the user looks at the app after being offline is
 /// exactly when mail queued up on the server should appear). Each account is
-/// its own task, so a dead server cannot block the others.
+/// its own task, so a dead server cannot block the others, and a semaphore
+/// caps how many run at once — ten accounts each opening a TLS session to a
+/// distant provider at the same instant is how a focus event used to look like
+/// a network outage.
 pub async fn sync_all(state: Arc<AppState>) {
     let ids: Vec<String> = state
         .store
@@ -98,10 +120,15 @@ pub async fn sync_all(state: Arc<AppState>) {
         .into_iter()
         .map(|a| a.id)
         .collect();
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SYNCS));
     let mut tasks = Vec::with_capacity(ids.len());
     for id in ids {
         let state = state.clone();
+        let permits = permits.clone();
         tasks.push(tauri::async_runtime::spawn(async move {
+            // Held for the whole sync so at most MAX_CONCURRENT_SYNCS accounts
+            // are fetching at once; the queue is FIFO, so no account starves.
+            let _permit = permits.acquire().await.ok();
             // Incremental, not a fixed "recent N" window: the old focus sync
             // re-fetched the same 30 bodies every time the window was focused
             // and never grew the local mailbox past them.

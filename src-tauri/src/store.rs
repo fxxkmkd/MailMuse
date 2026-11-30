@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::model::{Account, Draft, Message, ScheduledMail};
+use crate::model::{Account, Draft, MailboxState, Message, ScheduledMail};
 
 pub trait HasId {
     fn id(&self) -> &str;
@@ -38,6 +38,12 @@ impl HasId for Draft {
     }
 }
 impl HasId for ScheduledMail {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl HasId for MailboxState {
     fn id(&self) -> &str {
         &self.id
     }
@@ -294,6 +300,10 @@ pub struct Store {
     /// Queued "send later" messages. Only pending/failed rows live here; a
     /// delivered message is deleted (tombstoned) so the file stays tiny.
     pub scheduled: Jsonl<ScheduledMail>,
+    /// Per-mailbox `UIDVALIDITY` + highest stored UID, one row per mailbox.
+    /// Tiny (a handful of rows per account) and only written after a sync, so
+    /// it never shows up in the hot path.
+    pub mailbox_state: Jsonl<MailboxState>,
 }
 
 impl Store {
@@ -305,8 +315,33 @@ impl Store {
             messages: Jsonl::open(dir.join("messages.jsonl")),
             drafts: Jsonl::open(dir.join("drafts.jsonl")),
             scheduled: Jsonl::open(dir.join("scheduled.jsonl")),
+            mailbox_state: Jsonl::open(dir.join("mailbox_state.jsonl")),
             dir,
         }
+    }
+
+    /// The stored cursor for one mailbox, if it has ever been synced.
+    pub fn mailbox_cursor(&self, account_id: &str, mailbox: &str) -> Option<MailboxState> {
+        self.mailbox_state.get(&MailboxState::key(account_id, mailbox))
+    }
+
+    /// Record the cursor after a successful sync of `mailbox`.
+    pub fn put_mailbox_cursor(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        uid_validity: u32,
+        last_uid: u32,
+    ) {
+        let row = MailboxState {
+            id: MailboxState::key(account_id, mailbox),
+            account_id: account_id.to_string(),
+            mailbox: mailbox.to_string(),
+            uid_validity,
+            last_uid,
+            updated: crate::util::now_iso(),
+        };
+        let _ = self.mailbox_state.put(row);
     }
 
     pub fn messages_for_account(&self, account_id: &str) -> Vec<Message> {

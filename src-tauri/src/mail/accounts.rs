@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use crate::auth;
 use crate::error::{ApiError, ApiResult};
+use crate::mail::imap;
 use crate::mail::imap::Credential;
 use crate::mail::providers;
 use crate::model::{Account, OauthTokens};
@@ -196,11 +197,15 @@ pub fn update(state: &AppState, id: &str, patch: Value) -> ApiResult<Account> {
         account.color = v.to_string();
     }
     state.store.accounts.put(account.clone()).map_err(ApiError::from)?;
+    // The password / host / proxy may have changed: a pooled IMAP session was
+    // authenticated with the old settings and must not serve the next request.
+    imap::forget(&account.id);
     Ok(account)
 }
 
 pub fn remove(state: &AppState, id: &str) -> ApiResult<()> {
     get(state, id)?;
+    imap::forget(id);
     state.store.accounts.delete(id).map_err(ApiError::from)?;
     // Collect every message id first, then delete them in one batch (one file
     // open + one fsync) instead of one tombstone write per message — a large
@@ -212,6 +217,17 @@ pub fn remove(state: &AppState, id: &str) -> ApiResult<()> {
     for message in &messages {
         crate::blob::remove(&state.data_dir, &message.id);
     }
+    // Drop the sync cursors too, so re-adding the same address starts from a
+    // clean window instead of resuming another mailbox's UID numbering.
+    let cursors: Vec<String> = state
+        .store
+        .mailbox_state
+        .all()
+        .into_iter()
+        .filter(|row| row.account_id == id)
+        .map(|row| row.id)
+        .collect();
+    let _ = state.store.mailbox_state.delete_many(&cursors);
     // Sweep any blob left behind by a message that is no longer indexed. Every
     // message keeps its RFC 822 bytes now (not only the ones with attachments),
     // so the keep-set is every remaining message — filtering by attachments

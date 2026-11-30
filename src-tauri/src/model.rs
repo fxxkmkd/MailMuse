@@ -301,6 +301,40 @@ impl Account {
     }
 }
 
+/* ------------------------------------------------------------ sync cursor */
+
+/// Where one mailbox's incremental sync stands.
+///
+/// IMAP UIDs are only stable inside a single `UIDVALIDITY`: when the server
+/// bumps it (mailbox recreated, message store rebuilt, some migrations), the
+/// numbers restart and every stored UID becomes meaningless. Persisting the
+/// validity next to the cursor is what lets the sync notice that and re-seed
+/// instead of asking for `UID <huge>:*` forever and never seeing new mail.
+///
+/// One row per `{account}::{mailbox wire name}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailboxState {
+    pub id: String,
+    pub account_id: String,
+    /// Wire name, exactly as stored on `Message.mailbox`.
+    pub mailbox: String,
+    /// `UIDVALIDITY` from the server's last `SELECT` (0 = never seen).
+    #[serde(default)]
+    pub uid_validity: u32,
+    /// Highest UID written to the local store for this mailbox.
+    #[serde(default)]
+    pub last_uid: u32,
+    #[serde(default)]
+    pub updated: String,
+}
+
+impl MailboxState {
+    pub fn key(account_id: &str, mailbox: &str) -> String {
+        format!("{account_id}::{mailbox}")
+    }
+}
+
 /* -------------------------------------------------------------------- draft */
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -232,14 +232,29 @@ async fn watch(state: Arc<AppState>, account_id: String) {
                 })
                 .await;
                 match fetched {
-                    Ok(Ok((remote, highest))) => {
+                    Ok(Ok((remote, highest, uid_validity))) => {
+                        // A renewed UIDVALIDITY invalidates the cursor: drop the
+                        // local copy and let the next round re-seed it instead
+                        // of waiting for mail that will never match.
+                        if sync::mailbox_was_renewed(&state, &account_id, "INBOX", uid_validity) {
+                            last_uid = 0;
+                            continue;
+                        }
                         if highest > last_uid {
                             last_uid = highest;
+                        }
+                        if uid_validity != 0 {
+                            state.store.put_mailbox_cursor(
+                                &account_id,
+                                "INBOX",
+                                uid_validity,
+                                last_uid,
+                            );
                         }
                         if !remote.is_empty() {
                             let converted = remote
                                 .into_iter()
-                                .map(|m| (m.uid, m.flags, m.parsed))
+                                .map(|m| (m.uid, m.flags, Some(m.parsed)))
                                 .collect();
                             match sync::ingest_remote(state.clone(), &account_id, "INBOX", converted).await {
                                 Ok(report) => sync::emit_new(&state, &report),

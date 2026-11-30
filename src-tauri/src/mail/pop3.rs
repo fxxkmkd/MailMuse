@@ -185,10 +185,18 @@ fn hash_uidl(uidl: &str) -> u32 {
     hash
 }
 
+/// Download the newest `limit` messages, skipping any UID in `known`.
+///
+/// `UIDL` is one cheap command that lists every message on the server, so the
+/// poll can decide what to `RETR` before transferring anything. The old
+/// all-or-nothing version re-downloaded the last 60 whole messages on every
+/// 20-second tick, which on a 5 MB-per-message mailbox is a quarter of a
+/// gigabyte per hour of pure waste.
 pub fn fetch_recent(
     acc: &Account,
     cred: &Credential,
     limit: u32,
+    known: &std::collections::HashSet<u32>,
 ) -> Result<Vec<RemoteMessage>, String> {
     let password = match cred {
         Credential::Password(p) => p.clone(),
@@ -226,6 +234,11 @@ pub fn fetch_recent(
 
     let mut out = Vec::new();
     for (seq, uid, _uidl) in entries.iter().rev().take(limit as usize) {
+        // Already stored and POP3 has no flags to refresh: skip the transfer
+        // entirely instead of downloading the message again.
+        if known.contains(uid) {
+            continue;
+        }
         send(&mut *conn, &format!("RETR {seq}"))?;
         match expect_ok(&mut *conn, "POP3 RETR") {
             Ok(_) => {}

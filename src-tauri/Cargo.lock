@@ -2385,7 +2385,7 @@ dependencies = [
 
 [[package]]
 name = "mailmuse"
-version = "0.2.25"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

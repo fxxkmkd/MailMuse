@@ -1,8 +1,20 @@
 //! IMAP transport (blocking; called from `spawn_blocking`).
 //!
-//! One session per operation keeps the flow readable: connect → authenticate →
-//! optional ID → select → fetch. Servers like 163/126 reject clients that never
-//! send `ID`, so we always send it and ignore failures.
+//! Connections are **pooled per account** ([`with_session`]): the TLS/TCP
+//! handshake plus `LOGIN`/`XOAUTH2` costs several round-trips against providers
+//! that are an ocean away, so a client that dials a fresh session for every
+//! `LIST`, `SELECT` or `UID STORE` feels like molasses. One warm session is
+//! reused for the next operation on the same account and only dropped when it
+//! has been idle long enough that the server probably closed it.
+//!
+//! Fetching is **two-phase** (see [`fetch_window`] / [`fetch_bodies`]): the
+//! message window is read as `UID FLAGS INTERNALDATE` metadata first, and only
+//! UIDs that the local store has never seen are asked for their `BODY[]`. A
+//! routine re-sync therefore transfers a few hundred bytes instead of
+//! re-downloading the whole visible page.
+//!
+//! Servers like 163/126 reject clients that never send `ID`, so every session
+//! sends it once and ignores failures.
 //!
 //! The socket comes from [`transport::dial`] (proxy tunnel or direct), which
 //! means the `imap` crate's own `ClientBuilder` cannot be used — it dials
@@ -11,7 +23,10 @@
 //! login) is reproduced here on top of the public `imap::Client` API.
 
 use imap::types::Flag;
+use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::mail::mime;
 use crate::mail::providers;
@@ -39,6 +54,138 @@ impl imap::Authenticator for XOauth2 {
 /// `imap` 3.x erases the transport into a boxed trait object, so one alias
 /// covers TLS, STARTTLS and plaintext sessions.
 type Session = imap::Session<imap::Connection>;
+
+/* ---------------------------------------------------------- session pool */
+
+/// How long a session may sit unused before the pool throws it away.
+///
+/// Every provider drops a silent IMAP connection somewhere between five
+/// minutes and half an hour, and reusing a socket the server already closed
+/// costs a command round-trip that hangs until the 30 s read timeout. Three
+/// minutes of idle is short enough that a warm session is almost always still
+/// alive, long enough to cover a burst of clicks.
+const POOL_MAX_IDLE: Duration = Duration::from_secs(180);
+
+/// Hard cap on the lifetime of one session, so a server-side capability or
+/// policy change is eventually picked up instead of being masked forever.
+const POOL_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+
+/// At most this many idle sessions per account. Two covers "a sync is running
+/// while the user clicks a message" without tripping Gmail's ~15-connection
+/// per-account limit once several clients are open.
+const POOL_PER_ACCOUNT: usize = 2;
+
+struct Pooled {
+    session: Session,
+    born: Instant,
+    used: Instant,
+    /// The RFC 2971 `ID` command was already sent on this session.
+    id_sent: bool,
+}
+
+fn pool() -> &'static Mutex<HashMap<String, Vec<Pooled>>> {
+    static POOL: OnceLock<Mutex<HashMap<String, Vec<Pooled>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Whether a pooled session is too old to hand back: idle past
+/// [`POOL_MAX_IDLE`] (the server probably reaped it) or older than
+/// [`POOL_MAX_AGE`] (time for a fresh capability/auth exchange either way).
+fn entry_expired(born: Instant, used: Instant, now: Instant) -> bool {
+    now.duration_since(used) > POOL_MAX_IDLE || now.duration_since(born) > POOL_MAX_AGE
+}
+
+/// Take one warm session, discarding anything the server has probably reaped.
+fn take_pooled(account_id: &str) -> Option<Pooled> {
+    let mut map = pool().lock().unwrap_or_else(|e| e.into_inner());
+    let entries = map.get_mut(account_id)?;
+    let now = Instant::now();
+    while let Some(entry) = entries.pop() {
+        if entry_expired(entry.born, entry.used, now) {
+            // Dropping closes the socket; `Session` has no blocking Drop.
+            continue;
+        }
+        return Some(entry);
+    }
+    None
+}
+
+fn give_back(account_id: &str, entry: Pooled) {
+    let mut map = pool().lock().unwrap_or_else(|e| e.into_inner());
+    let entries = map.entry(account_id.to_string()).or_default();
+    if entries.len() < POOL_PER_ACCOUNT {
+        entries.push(entry);
+    }
+}
+
+/// Close every pooled session of an account.
+///
+/// Called when the account is edited or removed: the credentials, host and
+/// proxy may all have changed, and a session authenticated with the old secret
+/// must not be handed to the next operation.
+pub fn forget(account_id: &str) {
+    let mut map = pool().lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(account_id);
+}
+
+/// Run `body` on a reused session, dialing (and authenticating) only when the
+/// pool is cold.
+///
+/// A pooled socket can be dead even inside the idle window — a proxy restarted,
+/// a laptop slept, the server reaped it early. The first command then fails
+/// with a read error instead of a protocol error, so a failed attempt on a
+/// *reused* session is retried once on a fresh one. An attempt that already
+/// started from a fresh session reports its error unchanged: retrying a
+/// rejected password or a missing mailbox would only double the wait.
+pub(crate) fn with_session<T>(
+    acc: &Account,
+    cred: &Credential,
+    mut body: impl FnMut(&mut Session) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut reused = true;
+    let mut entry = match take_pooled(&acc.id) {
+        Some(entry) => entry,
+        None => {
+            reused = false;
+            Pooled {
+                session: open(acc, cred)?,
+                born: Instant::now(),
+                used: Instant::now(),
+                id_sent: false,
+            }
+        }
+    };
+    loop {
+        if !entry.id_sent {
+            send_id(&mut entry.session);
+            entry.id_sent = true;
+        }
+        match body(&mut entry.session) {
+            Ok(value) => {
+                entry.used = Instant::now();
+                give_back(&acc.id, entry);
+                return Ok(value);
+            }
+            Err(err) => {
+                if !reused {
+                    return Err(err);
+                }
+                crate::trace::log(&format!(
+                    "imap | {} 的复用会话已失效，改用新连接重试: {err}",
+                    acc.email
+                ));
+                drop(entry);
+                reused = false;
+                entry = Pooled {
+                    session: open(acc, cred)?,
+                    born: Instant::now(),
+                    used: Instant::now(),
+                    id_sent: false,
+                };
+            }
+        }
+    }
+}
 
 /// One short read separates implicit TLS from a plaintext server that speaks
 /// first (`* OK …`).
@@ -273,18 +420,132 @@ pub struct RemoteMessage {
     pub parsed: mime::Parsed,
 }
 
-/// Fetch the newest `limit` messages of a mailbox.
+/// One row of a metadata-only window fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowRow {
+    pub uid: u32,
+    pub flags: Flags,
+}
+
+/// The newest visible page of a mailbox, described without downloading a
+/// single message body.
+#[derive(Debug, Clone)]
+pub struct Window {
+    /// Wire name of the mailbox (`[Gmail]/&V4NXPpCuTvY-`), what `SELECT`,
+    /// `UID STORE` and `UID COPY` need later.
+    pub mailbox: String,
+    /// RFC 3501 `UIDVALIDITY`. UIDs are only stable *within* one validity, so
+    /// a change means every stored UID for this mailbox is meaningless.
+    pub uid_validity: u32,
+    /// `EXISTS` for the mailbox.
+    pub total: u32,
+    pub rows: Vec<WindowRow>,
+}
+
+/// Resolve a folder and read its newest page as metadata only.
+///
+/// This is phase 1 of the two-phase fetch: `UID FLAGS` costs a few dozen bytes
+/// per message, so a re-sync of a 300-message window transfers a couple of
+/// kilobytes instead of the whole mailbox. The caller then asks for bodies of
+/// the UIDs it does not have yet ([`fetch_bodies`]).
+pub fn fetch_window(
+    acc: &Account,
+    cred: &Credential,
+    wanted: &str,
+    limit: u32,
+) -> Result<Window, String> {
+    with_session(acc, cred, |session| {
+        let wire = resolve_wire(session, wanted)?;
+        let info = session
+            .select(&wire)
+            .map_err(|e| format!("打开文件夹 {wire} 失败: {e}"))?;
+        let total = info.exists;
+        let uid_validity = info.uid_validity.unwrap_or(0);
+        if total == 0 {
+            return Ok(Window {
+                mailbox: wire,
+                uid_validity,
+                total: 0,
+                rows: Vec::new(),
+            });
+        }
+        let fetches = session
+            .fetch(recency_range(total, limit), "(UID FLAGS)")
+            .map_err(|e| format!("读取邮件列表失败: {e}"))?;
+        let rows = fetches
+            .iter()
+            .filter_map(|fetch| {
+                Some(WindowRow {
+                    uid: fetch.uid?,
+                    flags: flags_of(fetch),
+                })
+            })
+            .collect();
+        Ok(Window {
+            mailbox: wire,
+            uid_validity,
+            total,
+            rows,
+        })
+    })
+}
+
+/// Phase 2: download the full RFC 822 body of the given UIDs of one mailbox.
+///
+/// Only UIDs the local store has never seen need this, which is why a routine
+/// poll of an unchanged mailbox transfers nothing at all.
+pub fn fetch_bodies(
+    acc: &Account,
+    cred: &Credential,
+    mailbox: &str,
+    uids: &[u32],
+) -> Result<Vec<RemoteMessage>, String> {
+    if uids.is_empty() {
+        return Ok(Vec::new());
+    }
+    with_session(acc, cred, |session| {
+        session
+            .select(mailbox)
+            .map_err(|e| format!("打开文件夹 {mailbox} 失败: {e}"))?;
+        // Chunked so a first sync of a large window does not turn into one
+        // gigantic command the server is allowed to answer with `BAD`.
+        let mut out = Vec::with_capacity(uids.len());
+        for chunk in uids.chunks(120) {
+            let set = chunk
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let fetches = session
+                .uid_fetch(set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+                .map_err(|e| format!("拉取邮件正文失败: {e}"))?;
+            out.extend(parse_fetches(fetches.iter()));
+        }
+        Ok(out)
+    })
+}
+
+/// Resolve the mailbox to open: `INBOX` is always selectable, everything else
+/// goes through one `LIST` so a role (`spam`) or a decoded label (垃圾邮件) maps
+/// to the wire name the server actually knows.
+fn resolve_wire(session: &mut Session, wanted: &str) -> Result<String, String> {
+    if wanted.eq_ignore_ascii_case("inbox") {
+        return Ok("INBOX".to_string());
+    }
+    let entries = folder_entries(session)?;
+    match_folder(&entries, wanted)
+        .map(|e| e.wire.clone())
+        .ok_or_else(|| format!("服务器上没有找到 {wanted} 文件夹"))
+}
+
+/// Fetch the newest `limit` messages of a mailbox, bodies included.
 pub fn fetch_recent(
     acc: &Account,
     cred: &Credential,
     mailbox: &str,
     limit: u32,
 ) -> Result<(Vec<RemoteMessage>, u32), String> {
-    let mut session = open(acc, cred)?;
-    send_id(&mut session);
-    let out = fetch_from(&mut session, mailbox, limit);
-    let _ = session.logout();
-    out
+    with_session(acc, cred, |session| fetch_from(session, mailbox, limit))
 }
 
 /// `EXISTS` for INBOX without downloading anything.
@@ -293,14 +554,12 @@ pub fn fetch_recent(
 /// fewer messages than the server does (a truncated window from an older
 /// build) and that a refresh is warranted.
 pub fn inbox_total(acc: &Account, cred: &Credential) -> Result<u32, String> {
-    let mut session = open(acc, cred)?;
-    send_id(&mut session);
-    let info = session
-        .select("INBOX")
-        .map_err(|e| format!("打开收件箱失败: {e}"))?;
-    let total = info.exists;
-    let _ = session.logout();
-    Ok(total)
+    with_session(acc, cred, |session| {
+        session
+            .select("INBOX")
+            .map(|info| info.exists)
+            .map_err(|e| format!("打开收件箱失败: {e}"))
+    })
 }
 
 /// Fetch a system folder by role — or any folder by its decoded name — in one
@@ -315,16 +574,10 @@ pub fn fetch_folder(
     wanted: &str,
     limit: u32,
 ) -> Result<(Vec<RemoteMessage>, u32, String), String> {
-    let mut session = open(acc, cred)?;
-    send_id(&mut session);
-    let out = folder_entries(&mut session).and_then(|entries| {
-        let wire = match_folder(&entries, wanted)
-            .map(|e| e.wire.clone())
-            .ok_or_else(|| format!("服务器上没有找到 {wanted} 文件夹"))?;
-        fetch_from(&mut session, &wire, limit).map(|(rows, total)| (rows, total, wire))
-    });
-    let _ = session.logout();
-    out
+    with_session(acc, cred, |session| {
+        let wire = resolve_wire(session, wanted)?;
+        fetch_from(session, &wire, limit).map(|(rows, total)| (rows, total, wire))
+    })
 }
 
 /// Fetch mail older than `before_uid` in the given folder — the paging
@@ -342,12 +595,8 @@ pub fn fetch_before(
     if before_uid <= 1 {
         return Ok((Vec::new(), String::new()));
     }
-    let mut session = open(acc, cred)?;
-    send_id(&mut session);
-    let out = folder_entries(&mut session).and_then(|entries| {
-        let wire = match_folder(&entries, wanted)
-            .map(|e| e.wire.clone())
-            .ok_or_else(|| format!("服务器上没有找到 {wanted} 文件夹"))?;
+    with_session(acc, cred, |session| {
+        let wire = resolve_wire(session, wanted)?;
         session
             .select(&wire)
             .map_err(|e| format!("打开文件夹 {wire} 失败: {e}"))?;
@@ -374,9 +623,7 @@ pub fn fetch_before(
             .uid_fetch(set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
             .map_err(|e| format!("拉取更早邮件失败: {e}"))?;
         Ok((parse_fetches(fetches.iter()), wire))
-    });
-    let _ = session.logout();
-    out
+    })
 }
 
 /// Inclusive message-sequence range covering the newest `limit` messages.
@@ -431,57 +678,73 @@ fn fetch_from(
 /// IMAP's `UID x:*` range has one famous wrinkle: when `x` is above the last
 /// message, the server still answers with the highest message, so the result
 /// is filtered to UIDs strictly above `after_uid`.
+///
+/// Returns `(rows, highest_uid, uid_validity)`.
 pub fn fetch_new_since(
     acc: &Account,
     cred: &Credential,
     mailbox: &str,
     after_uid: u32,
-) -> Result<(Vec<RemoteMessage>, u32), String> {
+) -> Result<(Vec<RemoteMessage>, u32, u32), String> {
     if after_uid == 0 {
         // No baseline yet: the caller must do a full (recent) sync first. The
         // window matches the configured first page so a missing cursor cannot
         // silently shrink the local mailbox.
-        return fetch_recent(acc, cred, mailbox, 120);
+        let (rows, total) = fetch_recent(acc, cred, mailbox, 120)?;
+        return Ok((rows, total, 0));
     }
-    let mut session = open(acc, cred)?;
-    send_id(&mut session);
+    with_session(acc, cred, |session| {
+        let info = session
+            .select(mailbox)
+            .map_err(|e| format!("打开文件夹 {mailbox} 失败: {e}"))?;
+        let total = info.exists;
+        let uid_validity = info.uid_validity.unwrap_or(0);
+        if total == 0 {
+            return Ok((Vec::new(), 0, uid_validity));
+        }
 
-    let mailbox_info = session
-        .select(mailbox)
-        .map_err(|e| format!("打开文件夹 {mailbox} 失败: {e}"))?;
-    let total = mailbox_info.exists;
-    if total == 0 {
-        let _ = session.logout();
-        return Ok((Vec::new(), 0));
-    }
+        let uids: Vec<u32> = session
+            .uid_search(format!("UID {}:*", after_uid + 1))
+            .map_err(|e| format!("检索新 UID 失败: {e}"))?
+            .into_iter()
+            .filter(|uid| *uid > after_uid)
+            .collect();
 
-    let uids: Vec<u32> = session
-        .uid_search(format!("UID {}:*", after_uid + 1))
-        .map_err(|e| format!("检索新 UID 失败: {e}"))?
-        .into_iter()
-        .filter(|uid| *uid > after_uid)
-        .collect();
+        let mut out = Vec::new();
+        let mut highest = after_uid;
+        if !uids.is_empty() {
+            let set = uids
+                .iter()
+                .map(|u| u.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let fetches = session
+                .uid_fetch(set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+                .map_err(|e| format!("拉取新邮件失败: {e}"))?;
+            out = parse_fetches(fetches.iter());
+            highest = out.iter().map(|m| m.uid).max().unwrap_or(after_uid);
+        }
 
-    let mut out = Vec::new();
-    let mut highest = after_uid;
-    if !uids.is_empty() {
-        let set = uids
-            .iter()
-            .map(|u| u.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let fetches = session
-            .uid_fetch(set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
-            .map_err(|e| format!("拉取新邮件失败: {e}"))?;
-        out = parse_fetches(fetches.iter());
-        highest = out.iter().map(|m| m.uid).max().unwrap_or(after_uid);
-    }
-
-    let _ = session.logout();
-    Ok((out, highest))
+        Ok((out, highest, uid_validity))
+    })
 }
 
-/// Shared body of the two fetch paths: flags + MIME parse per fetch item.
+/// Flags of one fetch item, shared by the metadata and body paths.
+fn flags_of(fetch: &imap::types::Fetch<'_>) -> Flags {
+    let mut flags = Flags::default();
+    for flag in fetch.flags() {
+        match flag {
+            Flag::Seen => flags.seen = true,
+            Flag::Flagged => flags.flagged = true,
+            Flag::Answered => flags.answered = true,
+            Flag::Draft => flags.draft = true,
+            _ => {}
+        }
+    }
+    flags
+}
+
+/// Shared body of the fetch paths that download full messages.
 fn parse_fetches<'a, I: Iterator<Item = &'a imap::types::Fetch<'a>>>(
     fetches: I,
 ) -> Vec<RemoteMessage> {
@@ -489,19 +752,9 @@ fn parse_fetches<'a, I: Iterator<Item = &'a imap::types::Fetch<'a>>>(
         .filter_map(|fetch| {
             let uid = fetch.uid?;
             let body = fetch.body()?;
-            let mut flags = Flags::default();
-            for flag in fetch.flags() {
-                match flag {
-                    Flag::Seen => flags.seen = true,
-                    Flag::Flagged => flags.flagged = true,
-                    Flag::Answered => flags.answered = true,
-                    Flag::Draft => flags.draft = true,
-                    _ => {}
-                }
-            }
             Some(RemoteMessage {
                 uid,
-                flags,
+                flags: flags_of(fetch),
                 parsed: mime::parse(body),
             })
         })
@@ -588,10 +841,7 @@ fn list_entries(session: &mut Session) -> Result<Vec<FolderEntry>, String> {
 /// Folders the sidebar should show: selectable, and neither a server-internal
 /// mailbox nor one that already has a fixed top-level row.
 pub fn list_folders(acc: &Account, cred: &Credential) -> Result<Vec<FolderRow>, String> {
-    let mut session = open(acc, cred)?;
-    send_id(&mut session);
-    let entries = list_entries(&mut session)?;
-    let _ = session.logout();
+    let entries = with_session(acc, cred, list_entries)?;
     Ok(entries
         .into_iter()
         .filter(|e| e.selectable && !providers::is_hidden_folder(&e.name, &e.role))
@@ -653,10 +903,9 @@ fn match_folder<'a>(entries: &'a [FolderEntry], wanted: &str) -> Option<&'a Fold
 /// Returns the **wire** name: callers hand it straight to `SELECT` / `COPY`,
 /// and those commands speak modified UTF-7 — a decoded `草稿` would be rejected.
 pub fn resolve_folder(acc: &Account, cred: &Credential, role: &str) -> Result<String, String> {
-    let mut session = open(acc, cred)?;
-    let out = resolve_folder_on(&mut session, role).map(|(wire, _)| wire);
-    let _ = session.logout();
-    out
+    with_session(acc, cred, |session| {
+        resolve_folder_on(session, role).map(|(wire, _)| wire)
+    })
 }
 
 /// Same as [`resolve_folder`] but reuses an already authenticated session so
@@ -694,37 +943,36 @@ pub fn store_flags_many(
     if uids.is_empty() {
         return Ok(());
     }
-    let mut session = open(acc, cred)?;
-    send_id(&mut session);
-    session
-        .select(mailbox)
-        .map_err(|e| format!("打开文件夹失败: {e}"))?;
+    with_session(acc, cred, |session| {
+        session
+            .select(mailbox)
+            .map_err(|e| format!("打开文件夹失败: {e}"))?;
 
-    // UID STORE accepts a comma-separated sequence set: one round-trip for the
-    // whole batch instead of one per message.
-    let set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-    if !add.is_empty() {
-        let items = add
-            .iter()
-            .map(|f| format!("\\{f}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        session
-            .uid_store(set.as_str(), format!("+FLAGS ({items})"))
-            .map_err(|e| format!("设置标记失败: {e}"))?;
-    }
-    if !remove.is_empty() {
-        let items = remove
-            .iter()
-            .map(|f| format!("\\{f}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        session
-            .uid_store(set.as_str(), format!("-FLAGS ({items})"))
-            .map_err(|e| format!("移除标记失败: {e}"))?;
-    }
-    let _ = session.logout();
-    Ok(())
+        // UID STORE accepts a comma-separated sequence set: one round-trip for
+        // the whole batch instead of one per message.
+        let set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        if !add.is_empty() {
+            let items = add
+                .iter()
+                .map(|f| format!("\\{f}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            session
+                .uid_store(set.as_str(), format!("+FLAGS ({items})"))
+                .map_err(|e| format!("设置标记失败: {e}"))?;
+        }
+        if !remove.is_empty() {
+            let items = remove
+                .iter()
+                .map(|f| format!("\\{f}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            session
+                .uid_store(set.as_str(), format!("-FLAGS ({items})"))
+                .map_err(|e| format!("移除标记失败: {e}"))?;
+        }
+        Ok(())
+    })
 }
 
 #[allow(dead_code)]
@@ -735,16 +983,14 @@ pub fn copy_message(
     uid: u32,
     target: &str,
 ) -> Result<(), String> {
-    let mut session = open(acc, cred)?;
-    send_id(&mut session);
-    session
-        .select(mailbox)
-        .map_err(|e| format!("打开文件夹失败: {e}"))?;
-    session
-        .uid_copy(uid.to_string(), target)
-        .map_err(|e| format!("复制到 {target} 失败: {e}"))?;
-    let _ = session.logout();
-    Ok(())
+    with_session(acc, cred, |session| {
+        session
+            .select(mailbox)
+            .map_err(|e| format!("打开文件夹失败: {e}"))?;
+        session
+            .uid_copy(uid.to_string(), target)
+            .map_err(|e| format!("复制到 {target} 失败: {e}"))
+    })
 }
 
 /// MOVE when the server advertises it, COPY + \Deleted otherwise.
@@ -755,40 +1001,39 @@ pub fn move_message(
     uid: u32,
     target: &str,
 ) -> Result<(), String> {
-    let mut session = open(acc, cred)?;
-    send_id(&mut session);
-    session
-        .select(mailbox)
-        .map_err(|e| format!("打开文件夹失败: {e}"))?;
+    with_session(acc, cred, |session| {
+        session
+            .select(mailbox)
+            .map_err(|e| format!("打开文件夹失败: {e}"))?;
 
-    // Try MOVE first; servers without the extension fall back to COPY + \Deleted.
-    if session.uid_mv(uid.to_string(), target).is_err() {
-        session
-            .uid_copy(uid.to_string(), target)
-            .map_err(|e| format!("复制到 {target} 失败: {e}"))?;
-        session
-            .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
-            .map_err(|e| format!("标记删除失败: {e}"))?;
-        let _ = session.expunge();
-    }
-    let _ = session.logout();
-    Ok(())
+        // Try MOVE first; servers without the extension fall back to
+        // COPY + \Deleted.
+        if session.uid_mv(uid.to_string(), target).is_err() {
+            session
+                .uid_copy(uid.to_string(), target)
+                .map_err(|e| format!("复制到 {target} 失败: {e}"))?;
+            session
+                .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
+                .map_err(|e| format!("标记删除失败: {e}"))?;
+            let _ = session.expunge();
+        }
+        Ok(())
+    })
 }
 
 #[allow(dead_code)]
 pub fn append_to_sent(acc: &Account, cred: &Credential, raw: &[u8]) -> Result<(), String> {
-    let mut session = open(acc, cred)?;
-    send_id(&mut session);
-    // APPEND needs the wire name, same as SELECT.
-    let folder = resolve_folder_on(&mut session, "sent")
-        .map(|(wire, _)| wire)
-        .unwrap_or_else(|_| "Sent".to_string());
-    session
-        .append(folder.as_str(), raw)
-        .finish()
-        .map_err(|e| format!("写入已发送文件夹失败: {e}"))?;
-    let _ = session.logout();
-    Ok(())
+    with_session(acc, cred, |session| {
+        // APPEND needs the wire name, same as SELECT.
+        let folder = resolve_folder_on(session, "sent")
+            .map(|(wire, _)| wire)
+            .unwrap_or_else(|_| "Sent".to_string());
+        session
+            .append(folder.as_str(), raw)
+            .finish()
+            .map(|_| ())
+            .map_err(|e| format!("写入已发送文件夹失败: {e}"))
+    })
 }
 
 #[cfg(test)]
@@ -875,8 +1120,7 @@ mod tests {
 
     /// The window math behind "each mailbox only shows 31 messages".
     #[test]
-    fn recency_window_asks_for_exactly_limit_messages() {
-        // 30-message window over 31 messages: 2..=31, not 1..=31.
+    fn recency_window_asks_for_exactly_limit_messages() {        // 30-message window over 31 messages: 2..=31, not 1..=31.
         assert_eq!(recency_range(31, 30), "2:31");
         assert_eq!(recency_range(372, 300), "73:372");
         // A small mailbox is fetched whole, never with a negative/zero start.
@@ -913,5 +1157,30 @@ mod tests {
             Some("spam")
         );
         assert_eq!(role_from_attrs(&[A::NoSelect]), None);
+    }
+
+    /// Reuse is what makes a second operation on the same account cost one
+    /// round-trip instead of a TLS handshake + LOGIN.
+    #[test]
+    fn a_warm_session_is_reused_and_a_stale_one_is_dropped() {
+        let now = Instant::now();
+        // Used 10 s ago, created a minute ago: still good.
+        assert!(!entry_expired(
+            now - Duration::from_secs(60),
+            now - Duration::from_secs(10),
+            now
+        ));
+        // Idle past the idle window: the server has probably closed it.
+        assert!(entry_expired(
+            now - Duration::from_secs(600),
+            now - Duration::from_secs(POOL_MAX_IDLE.as_secs() + 1),
+            now
+        ));
+        // Busy but ancient: past the hard age cap.
+        assert!(entry_expired(
+            now - Duration::from_secs(POOL_MAX_AGE.as_secs() + 1),
+            now - Duration::from_secs(5),
+            now
+        ));
     }
 }

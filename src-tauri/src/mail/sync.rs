@@ -5,8 +5,22 @@
 //! yet (`Message::flags_updated_at`), because merging the stale snapshot is
 //! what resurrected the unread badge. A local star is never dropped either,
 //! since plenty of IMAP servers do not round-trip `\Flagged` reliably.
+//!
+//! Fetching is incremental on every transport, because re-downloading the
+//! visible page on each tick is what makes a mail client feel slow:
+//!
+//! * **IMAP** — two phases. The window is read as `UID FLAGS` metadata, then
+//!   only UIDs the store has never seen are asked for their body. UIDs are
+//!   only meaningful inside one `UIDVALIDITY`, so the cursor is stored with it
+//!   and a renewed validity drops the mailbox instead of silently stalling.
+//! * **POP3** — `UIDL` is compared against the local rows; known messages are
+//!   never `RETR`-ed again.
+//! * **EWS** — `FindItem` (headers, no bodies) filters the ids already stored,
+//!   so `GetItem` only carries genuinely new mail.
+//!
+//! MAPI is the exception: Outlook's profile hands over a folder copy per call.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::{ApiError, ApiResult};
@@ -15,6 +29,14 @@ use crate::model::{Flags, Message};
 use crate::state::AppState;
 use crate::store::Store;
 use crate::util::now_iso;
+
+/// One remote row: a message body when it was downloaded, or flags only for a
+/// UID whose body the local store already holds.
+///
+/// `parsed == None` is what makes a routine re-sync cheap: the server still
+/// reports the flags, so `\Seen` and moves keep flowing in, but nothing is
+/// transferred beyond the metadata that was already read in phase 1.
+pub type RemoteRow = (u32, Flags, Option<mime::Parsed>);
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,8 +91,7 @@ async fn sync_account_locked(
 
     let (remote, total, mailbox) = fetch_role(&state, &account, &cred, "inbox", limit).await?;
 
-    let role = providers::role_for_folder(&mailbox);
-    // persist() does synchronous disk IO (jsonl reads/writes + blob writes).
+    let role = providers::role_for_folder(&mailbox);    // persist() does synchronous disk IO (jsonl reads/writes + blob writes).
     // Running it on the async runtime blocks every other request on that
     // worker; move it to the blocking pool so a large sync does not stall the
     // server. The state Arc is cloned into the task so the closure is 'static.
@@ -124,23 +145,29 @@ pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResu
     let lock = state.sync_lock(account_id);
     let _guard = lock.lock().await;
     let account = accounts::get(&state, account_id)?;
-    // POP3 / EWS / MAPI have no UID cursor to advance: a stable UID/UIDL hash
-    // makes a bounded recent fetch idempotent. Seed the full window on an empty
-    // profile, then keep polls cheap.
+    // POP3 / EWS / MAPI have no UID cursor to advance. Their fetches are still
+    // incremental — POP3 diffs `UIDL`, EWS diffs item ids — but they need a
+    // window to compare against, so the poll asks for a bounded page.
     if account.usable_transport() != "imap" {
         let local = state.store.messages_for_account(account_id).len();
         let limit = if local == 0 { None } else { Some(60) };
         return sync_account_locked(state, account_id, limit).await;
     }
 
-    let after = state
-        .store
-        .messages_for_account(account_id)
-        .into_iter()
-        .filter(|m| m.folder_role.eq_ignore_ascii_case("inbox"))
-        .map(|m| m.uid)
-        .max()
-        .unwrap_or(0);
+    // The persisted cursor is authoritative; the derived maximum is the
+    // migration path for a profile written before cursors existed.
+    let cursored = state.store.mailbox_cursor(account_id, "INBOX");
+    let after = match cursored.as_ref().map(|c| c.last_uid).filter(|uid| *uid > 0) {
+        Some(uid) => uid,
+        None => state
+            .store
+            .messages_for_account(account_id)
+            .into_iter()
+            .filter(|m| m.folder_role.eq_ignore_ascii_case("inbox"))
+            .map(|m| m.uid)
+            .max()
+            .unwrap_or(0),
+    };
     if after == 0 {
         // Nothing indexed yet (fresh profile or a brand-new account): seed the
         // full configured window instead of a token slice.
@@ -150,20 +177,104 @@ pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResu
     let cred = accounts::credential(&state, &account).await?;
     let acc = account.clone();
     let credential = cred.clone();
-    let (rows, _highest) = tokio::task::spawn_blocking(move || {
+    let (rows, highest, uid_validity) = tokio::task::spawn_blocking(move || {
         imap::fetch_new_since(&acc, &credential, "INBOX", after)
     })
     .await
     .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
     .map_err(ApiError::upstream)?;
 
+    // UIDs from before a UIDVALIDITY bump name completely different messages.
+    // Asking for `UID <huge>:*` then returns nothing forever, so the mailbox is
+    // dropped and re-seeded rather than left silently stale.
+    if mailbox_was_renewed(&state, account_id, "INBOX", uid_validity) {
+        return sync_account_locked(state, account_id, None).await;
+    }
+
     let remote = rows
         .into_iter()
-        .map(|m| (m.uid, m.flags, m.parsed))
+        .map(|m| (m.uid, m.flags, Some(m.parsed)))
         .collect::<Vec<_>>();
     let report = ingest_remote(state.clone(), account_id, "INBOX", remote).await?;
+    if uid_validity != 0 {
+        state.store.put_mailbox_cursor(
+            account_id,
+            "INBOX",
+            uid_validity,
+            highest.max(after),
+        );
+    }
     pull_junk(&state, &account, &cred, 120).await;
     Ok(report)
+}
+
+/// Which UIDs of the window still need their body downloaded: the ones whose
+/// row the local store does not hold.
+///
+/// Kept separate from [`finish_window`] so the "a re-sync downloads nothing"
+/// rule can be tested without a live server.
+fn uids_needing_bodies(window: &imap::Window, known: &HashSet<u32>) -> Vec<u32> {
+    window
+        .rows
+        .iter()
+        .filter(|row| !known.contains(&row.uid))
+        .map(|row| row.uid)
+        .collect()
+}
+
+/// Has the server handed this mailbox a new `UIDVALIDITY`?
+///
+/// The rule itself lives in [`renewal_detected`]; a zero on either side means
+/// "unknown" (a server that omits UIDVALIDITY, or a profile that never
+/// recorded one) and is never treated as a change.
+fn renewal_detected(stored: Option<u32>, remote: u32) -> bool {
+    matches!(stored, Some(stored) if stored != 0 && remote != 0 && stored != remote)
+}
+
+/// Apply [`renewal_detected`]: when the validity moved, every stored UID for
+/// this mailbox is garbage. The local copy is dropped and the cursor reset, so
+/// the caller's next full window seeds it again.
+///
+/// Returns `true` when the caller must re-fetch.
+pub(crate) fn mailbox_was_renewed(
+    state: &AppState,
+    account_id: &str,
+    mailbox: &str,
+    remote_validity: u32,
+) -> bool {
+    let Some(stored) = state.store.mailbox_cursor(account_id, mailbox) else {
+        return false;
+    };
+    if !renewal_detected(Some(stored.uid_validity), remote_validity) {
+        return false;
+    }
+    // The wire name is what `Message.mailbox` holds; compare both so a cursor
+    // recorded against a decoded name still matches its wire-named rows.
+    let stale: Vec<String> = state
+        .store
+        .messages_for_account(account_id)
+        .into_iter()
+        .filter(|m| {
+            m.mailbox.eq_ignore_ascii_case(mailbox)
+                || providers::decode_modified_utf7(&m.mailbox).eq_ignore_ascii_case(mailbox)
+        })
+        .map(|m| m.id)
+        .collect();
+    let dropped = stale.len();
+    if !stale.is_empty() {
+        let _ = state.store.messages.delete_many(&stale);
+        for id in &stale {
+            crate::blob::remove(&state.data_dir, id);
+        }
+    }
+    state
+        .store
+        .put_mailbox_cursor(account_id, mailbox, remote_validity, 0);
+    crate::trace::log(&format!(
+        "sync | {account_id} 的 {mailbox} 换了 UIDVALIDITY（{} → {remote_validity}），已清空 {dropped} 封本地邮件准备重建",
+        stored.uid_validity
+    ));
+    true
 }
 
 /// Re-read the newest `limit` messages of INBOX so server-side flag and move
@@ -196,6 +307,15 @@ pub async fn refresh_window(
     .await
     .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))?;
 
+    // An IDLE wake-up that found nothing new is still a successful sync: the
+    // settings page shows 尚未同步 whenever this is not touched, so a quiet
+    // mailbox used to look like a broken one.
+    let mut updated = account.clone();
+    updated.last_sync_at = Some(now_iso());
+    updated.status = "ok".into();
+    updated.status_message.clear();
+    let _ = state.store.accounts.put(updated);
+
     Ok(SyncReport {
         account_id: account.id,
         mailbox,
@@ -208,51 +328,22 @@ pub async fn refresh_window(
 
 /// Fetch one folder by canonical role, whichever transport the account uses.
 ///
-/// Returns `(messages, server total, mailbox name to persist)`. Only INBOX is
+/// Returns `(rows, server total, mailbox name to persist)`. Only INBOX is
 /// reachable on POP3/MAPI, and those transports ignore `role`.
+///
+/// A row is `parsed: None` when the message body is already in the local store
+/// and only its flags needed refreshing — that is what keeps a re-sync of an
+/// unchanged mailbox down to a metadata round-trip on every transport.
 async fn fetch_role(
     state: &Arc<AppState>,
     account: &crate::model::Account,
     cred: &imap::Credential,
     role: &str,
     limit: u32,
-) -> ApiResult<(Vec<(u32, Flags, mime::Parsed)>, u32, String)> {
+) -> ApiResult<(Vec<RemoteRow>, u32, String)> {
     match account.usable_transport() {
         "ews" => {
             let items = ews::find_items(&state.http(), account, cred, role, limit).await?;
-            // EWS GetItem is one SOAP call per batch: cap the bodies we pull to
-            // a sane per-request ceiling instead of the old hard-coded 25, but
-            // still avoid asking the server for hundreds of full MIME blobs in
-            // one round-trip (which times out on on-prem Exchange).
-            const EWS_BODY_BATCH: usize = 50;
-            let ids: Vec<String> = items
-                .iter()
-                .map(|i| i.item_id.clone())
-                .take(limit as usize)
-                .take(EWS_BODY_BATCH)
-                .collect();
-            let mut bodies: HashMap<String, ews::EwsItem> = HashMap::new();
-            if let Ok(full) = ews::get_items(&state.http(), account, cred, &ids).await {
-                for item in full {
-                    bodies.insert(item.item_id.clone(), item);
-                }
-            }
-            let mut converted: Vec<(u32, Flags, mime::Parsed)> = Vec::new();
-            for item in items.iter() {
-                let merged = bodies
-                    .get(&item.item_id)
-                    .cloned()
-                    .unwrap_or_else(|| item.clone());
-                // EWS has no numeric UID; the old code used `len - index`, which
-                // changes when the server reorders, so the same message got a
-                // different `id` on every sync and was duplicated in the store.
-                // A stable hash of the immutable item id is the right key.
-                converted.push((
-                    stable_uid(&item.item_id),
-                    ews::flags_for(&merged),
-                    ews::to_parsed(&merged),
-                ));
-            }
             let name = match role {
                 "spam" => "Junk Email",
                 "sent" => "Sent Items",
@@ -261,6 +352,46 @@ async fn fetch_role(
                 "archive" => "Archive",
                 _ => "Inbox",
             };
+            // Only items the store has not seen *in this folder* need a body.
+            // `FindItem` already answered with headers, so a quiet mailbox costs
+            // one SOAP call and no MIME transfer at all. New items are batched
+            // instead of capped: the old `.take(50)` left every message past the
+            // fiftieth with a placeholder body, and it was never repaired because
+            // the next sync saw the row and stopped asking.
+            let known = known_uids_in(state, &account.id, name);
+            const EWS_BODY_BATCH: usize = 50;
+            let ids: Vec<String> = items
+                .iter()
+                .filter(|i| !known.contains(&stable_uid(&i.item_id)))
+                .map(|i| i.item_id.clone())
+                .collect();
+            let mut bodies: HashMap<String, ews::EwsItem> = HashMap::new();
+            for chunk in ids.chunks(EWS_BODY_BATCH) {
+                if let Ok(full) = ews::get_items(&state.http(), account, cred, chunk).await {
+                    for item in full {
+                        bodies.insert(item.item_id.clone(), item);
+                    }
+                }
+            }
+            let mut converted: Vec<RemoteRow> = Vec::new();
+            for item in items.iter() {
+                // EWS has no numeric UID; the old code used `len - index`, which
+                // changes when the server reorders, so the same message got a
+                // different `id` on every sync and was duplicated in the store.
+                // A stable hash of the immutable item id is the right key.
+                let uid = stable_uid(&item.item_id);
+                match bodies.get(&item.item_id) {
+                    Some(full) => {
+                        converted.push((uid, ews::flags_for(full), Some(ews::to_parsed(full))))
+                    }
+                    None if known.contains(&uid) => {
+                        converted.push((uid, ews::flags_for(item), None))
+                    }
+                    // GetItem failed for a brand-new item: keep the row with the
+                    // header-only shape so the list still shows it.
+                    None => converted.push((uid, ews::flags_for(item), Some(ews::to_parsed(item)))),
+                }
+            }
             Ok((converted, items.len() as u32, name.to_string()))
         }
         "mapi" => {
@@ -289,7 +420,7 @@ async fn fetch_role(
                             seen: false,
                             ..Default::default()
                         },
-                        parsed,
+                        Some(parsed),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -298,38 +429,130 @@ async fn fetch_role(
         "pop3" => {
             let acc = account.clone();
             let credential = cred.clone();
-            let fetched =
-                tokio::task::spawn_blocking(move || pop3::fetch_recent(&acc, &credential, limit))
-                    .await
-                    .map_err(|e| ApiError::upstream(format!("POP3 任务失败: {e}")))??;
+            let known = known_uids_in(state, &account.id, "INBOX");
+            let fetched = tokio::task::spawn_blocking(move || {
+                pop3::fetch_recent(&acc, &credential, limit, &known)
+            })
+            .await
+            .map_err(|e| ApiError::upstream(format!("POP3 任务失败: {e}")))??;
             let total = fetched.len() as u32;
             let converted = fetched
                 .into_iter()
-                .map(|r| (r.uid, r.flags, r.parsed))
+                .map(|r| (r.uid, r.flags, Some(r.parsed)))
                 .collect::<Vec<_>>();
             Ok((converted, total, "INBOX".to_string()))
         }
-        _ => {
-            let acc = account.clone();
-            let credential = cred.clone();
-            let wanted = role.to_string();
-            let (fetched, total, mailbox) = tokio::task::spawn_blocking(move || {
-                if wanted == "inbox" {
-                    imap::fetch_recent(&acc, &credential, "INBOX", limit)
-                        .map(|(rows, total)| (rows, total, "INBOX".to_string()))
-                } else {
-                    imap::fetch_folder(&acc, &credential, &wanted, limit)
-                }
-            })
-            .await
-            .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))??;
-            let converted = fetched
-                .into_iter()
-                .map(|r| (r.uid, r.flags, r.parsed))
-                .collect::<Vec<_>>();
-            Ok((converted, total, mailbox))
-        }
+        _ => fetch_imap_window(state, account, cred, role, limit).await,
     }
+}
+
+/// UIDs the local store already holds **in one mailbox**.
+///
+/// POP3 and EWS synthesise their UID from a stable hash, so the set is compared
+/// against the mailbox the fetch is about to write. Scoping it matters: the id
+/// of a row is `{account}::{mailbox}::{uid}`, so a message that was filed into
+/// another folder is *not* present in this one and still needs its body.
+fn known_uids_in(state: &AppState, account_id: &str, mailbox: &str) -> HashSet<u32> {
+    state
+        .store
+        .messages_for_account(account_id)
+        .into_iter()
+        .filter(|m| m.mailbox.eq_ignore_ascii_case(mailbox))
+        .map(|m| m.uid)
+        .collect()
+}
+
+/// IMAP: metadata window first, bodies only for UIDs we do not have.
+///
+/// This is the difference between "every re-sync downloads the visible page
+/// again" (what a 300-message `initialLimit` plus a 3-minute junk refresh adds
+/// up to) and "a re-sync transfers a few kilobytes of flags".
+async fn fetch_imap_window(
+    state: &Arc<AppState>,
+    account: &crate::model::Account,
+    cred: &imap::Credential,
+    role: &str,
+    limit: u32,
+) -> ApiResult<(Vec<RemoteRow>, u32, String)> {
+    let acc = account.clone();
+    let credential = cred.clone();
+    let wanted = role.to_string();
+    let window = tokio::task::spawn_blocking(move || {
+        imap::fetch_window(&acc, &credential, &wanted, limit)
+    })
+    .await
+    .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
+    .map_err(ApiError::upstream)?;
+
+    // The mailbox may have been rebuilt on the server; UIDs then name other
+    // messages, so the local copy is dropped *before* phase 2 decides what is
+    // new. The window itself was read under the new validity, so it stays
+    // usable — no second round-trip is needed.
+    mailbox_was_renewed(state, &account.id, &window.mailbox, window.uid_validity);
+    finish_window(state, account, cred, window).await
+}
+
+/// Phase 2 of the IMAP fetch: download bodies for the new UIDs only.
+async fn finish_window(
+    state: &Arc<AppState>,
+    account: &crate::model::Account,
+    cred: &imap::Credential,
+    window: imap::Window,
+) -> ApiResult<(Vec<RemoteRow>, u32, String)> {
+    let known = known_uids_in(state, &account.id, &window.mailbox);
+    let need = uids_needing_bodies(&window, &known);
+
+    let mut bodies: HashMap<u32, mime::Parsed> = if need.is_empty() {
+        HashMap::new()
+    } else {
+        let acc = account.clone();
+        let credential = cred.clone();
+        let mailbox = window.mailbox.clone();
+        let fetched = tokio::task::spawn_blocking(move || {
+            imap::fetch_bodies(&acc, &credential, &mailbox, &need)
+        })
+        .await
+        .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
+        .map_err(ApiError::upstream)?;
+        fetched.into_iter().map(|m| (m.uid, m.parsed)).collect()
+    };
+
+    // `remove` rather than `get`: a parsed body owns its raw bytes and decoded
+    // parts, and cloning it per row would double the memory of a first sync.
+    let rows = window
+        .rows
+        .iter()
+        .map(|row| (row.uid, row.flags, bodies.remove(&row.uid)))
+        .collect::<Vec<_>>();
+
+    // Record the cursor: this window's newest UID plus the validity it was read
+    // under, so the next incremental poll and the next restart both resume here.
+    // The cursor only ever moves forward for a given validity — a "refresh the
+    // newest 30" pass must not drag it backwards and make the next poll re-read
+    // mail it already had.
+    let previous = state
+        .store
+        .mailbox_cursor(&account.id, &window.mailbox)
+        .filter(|cursor| cursor.uid_validity == window.uid_validity)
+        .map(|cursor| cursor.last_uid)
+        .unwrap_or(0);
+    let highest = window
+        .rows
+        .iter()
+        .map(|row| row.uid)
+        .max()
+        .unwrap_or(0)
+        .max(previous);
+    if window.uid_validity != 0 {
+        state.store.put_mailbox_cursor(
+            &account.id,
+            &window.mailbox,
+            window.uid_validity,
+            highest,
+        );
+    }
+
+    Ok((rows, window.total, window.mailbox))
 }
 
 /// Sync the spam folder as part of a normal inbox sync.
@@ -456,7 +679,9 @@ pub async fn backfill(state: Arc<AppState>, account_id: &str, folder: &str) -> A
             &account_id_for_persist,
             &mailbox_for_persist,
             &persisted_role,
-            rows.into_iter().map(|m| (m.uid, m.flags, m.parsed)).collect(),
+            rows.into_iter()
+                .map(|m| (m.uid, m.flags, Some(m.parsed)))
+                .collect(),
         )
     })
     .await
@@ -471,7 +696,7 @@ pub(crate) async fn ingest_remote(
     state: Arc<AppState>,
     account_id: &str,
     mailbox: &str,
-    remote: Vec<(u32, Flags, mime::Parsed)>,
+    remote: Vec<RemoteRow>,
 ) -> ApiResult<SyncReport> {
     let account = accounts::get(&state, account_id)?;
     let role = providers::role_for_folder(mailbox);
@@ -569,16 +794,12 @@ async fn sync_folder_locked(
         .sync
         .initial_limit;
     let cred = accounts::credential(&state, &account).await?;
-    let acc = account.clone();
-    let wanted = folder.to_string();
-    // `fetch_folder` resolves a role or a decoded folder name against the
-    // server's own LIST output and returns the wire name to persist.
-    let (remote, total, mailbox) = tokio::task::spawn_blocking(move || {
-        imap::fetch_folder(&acc, &cred, &wanted, limit)
-    })
-    .await
-    .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
-    .map_err(ApiError::upstream)?;
+    // Same two-phase path as INBOX: `folder` is either a role or a raw/decoded
+    // label, and `fetch_window` resolves it against the server's LIST output.
+    // Re-opening a folder the user keeps on screen therefore re-reads flags
+    // only, instead of re-downloading its whole page every two minutes.
+    let (remote, total, mailbox) =
+        fetch_imap_window(&state, &account, &cred, folder, limit).await?;
 
     let fetched = remote.len();
     let persisted_role = providers::role_for_folder(&mailbox);
@@ -592,10 +813,7 @@ async fn sync_folder_locked(
             &account_id,
             &mailbox_for_persist,
             &role_for_persist,
-            remote
-                .into_iter()
-                .map(|m| (m.uid, m.flags, m.parsed))
-                .collect(),
+            remote,
         )
     })
     .await
@@ -678,7 +896,7 @@ fn persist(
     account_id: &str,
     mailbox: &str,
     role: &str,
-    remote: Vec<(u32, Flags, mime::Parsed)>,
+    remote: Vec<RemoteRow>,
 ) -> usize {
     let store: &Store = &state.store;
     let mut new_count = 0usize;
@@ -697,6 +915,28 @@ fn persist(
     for (uid, flags, parsed) in remote {
         let id = format!("{account_id}::{mailbox}::{uid}");
         let existing = store.messages.get(&id);
+
+        // Bodies are only downloaded for UIDs the store has never seen, so a
+        // `None` here means "refresh this row's flags and nothing else". A row
+        // that is somehow missing is skipped: the next window fetch will treat
+        // its UID as unknown and download it properly, which is much better
+        // than materialising a bodyless message that looks empty forever.
+        let Some(parsed) = parsed else {
+            let Some(old) = existing else {
+                continue;
+            };
+            let (merged_flags, flags_updated_at) =
+                merge_flags(flags, Some(&old), now, remote_can_write_flags);
+            let mut row = old;
+            row.flags = merged_flags;
+            row.flags_updated_at = flags_updated_at;
+            // The message may have been filed into this folder by another
+            // client; the role has to follow or the sidebar counts it wrongly.
+            row.folder_role = role.to_string();
+            batch.push(row);
+            continue;
+        };
+
         if existing.is_none() {
             new_count += 1;
         }
@@ -875,5 +1115,53 @@ mod tests {
         old.flags.flagged = true;
         let (flags, _) = merge_flags(Flags { seen: true, ..Default::default() }, Some(&old), 1_000_000, true);
         assert!(flags.flagged);
+    }
+
+    fn window(uids: &[u32]) -> imap::Window {
+        imap::Window {
+            mailbox: "INBOX".into(),
+            uid_validity: 7,
+            total: uids.len() as u32,
+            rows: uids
+                .iter()
+                .map(|uid| imap::WindowRow {
+                    uid: *uid,
+                    flags: Flags::default(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The whole point of the two-phase fetch: a re-sync of a window the store
+    /// already holds must ask for **no** bodies at all.
+    #[test]
+    fn a_known_window_needs_no_body_download() {
+        let known: HashSet<u32> = [11, 12, 13].into_iter().collect();
+        assert!(uids_needing_bodies(&window(&[11, 12, 13]), &known).is_empty());
+    }
+
+    #[test]
+    fn only_new_uids_are_downloaded() {
+        let known: HashSet<u32> = [11, 12].into_iter().collect();
+        assert_eq!(uids_needing_bodies(&window(&[11, 12, 13, 14]), &known), vec![13, 14]);
+        // Nothing known yet (first sync): the whole window still gets bodies,
+        // otherwise the list would show empty rows.
+        assert_eq!(
+            uids_needing_bodies(&window(&[1, 2]), &HashSet::new()),
+            vec![1, 2]
+        );
+    }
+
+    /// UIDs are only stable inside one UIDVALIDITY. Without this check a
+    /// renewed mailbox keeps asking for `UID <old_cursor>:*` — which the server
+    /// answers with nothing — and new mail silently never appears again.
+    #[test]
+    fn a_renewed_uidvalidity_is_detected() {
+        assert!(renewal_detected(Some(100), 101));
+        assert!(!renewal_detected(Some(100), 100));
+        // Unknown on either side is never a change.
+        assert!(!renewal_detected(None, 100));
+        assert!(!renewal_detected(Some(100), 0));
+        assert!(!renewal_detected(Some(0), 100));
     }
 }
