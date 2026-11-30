@@ -192,7 +192,7 @@ jobs:
           prerelease: false
           # No in-app updater is configured, so do not generate `latest.json`.
           # (May be flipped to `true` once tauri-plugin-updater is wired up.)
-          uploadUpdaterJson: false
+          includeUpdaterJson: false
           # Targets come from tauri.conf.json `bundle.targets` (["msi", "nsis"]).
           # Pass `--target x86_64-pc-windows-msvc` explicitly so the artifact
           # names carry the triple and the build never depends on the runner's
