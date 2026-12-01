@@ -84,7 +84,6 @@ export const calls = [
   ['/mail/flags', { method: 'POST', body: { id: 'm_1', seen: true, flagged: false } }],
   ['/mail/flags', { method: 'POST', body: { ids: ['m_1', 'm_2'], seen: true } }],
   ['/mail/move', { method: 'POST', body: { id: 'm_1', folder: 'archive' } }],
-  ['/mail/delete', { method: 'POST', body: { id: 'm_1' } }],
   [
     '/mail/send',
     {

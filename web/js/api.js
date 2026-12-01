@@ -106,9 +106,6 @@ export function toCommand(path, { method = 'GET', body, query } = {}) {
     ],
     'mail/flags': ['set_flags', { body: body || {} }],
     'mail/move': ['move_message', { body: body || {} }],
-    // Physical delete (彻底删除 from 已删除 / 垃圾邮件): removes the local row
-    // and blob, then expunges on the server in the background.
-    'mail/delete': ['delete_message', { body: body || {} }],
     // Manual priority feedback (标为垃圾 / 标为重要): trains the model locally
     // and pushes the message to and from the junk folder on the server.
     'mail/priority': ['update_message_priority', { body: body || {} }],

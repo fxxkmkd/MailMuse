@@ -546,12 +546,6 @@ const state = {
   thread: null,
   /** Row selection (thread ids) driven by the toolbar select-all checkbox. */
   selected: new Set(),
-  /** Threads / messages with a move/delete/archive in flight. While an id sits
-   *  here, any repeat click on the same row is a no-op — this is what stops a
-   *  double-click on 删除 from firing two concurrent requests (the second one
-   *  used to race the first and fail with「找不到该邮件」). */
-  pendingThreadIds: new Set(),
-  pendingMessageIds: new Set(),
   aiTab: 'summary',
   ai: { summary: null, tasks: null, draft: null, loading: false, threadId: null },
   translation: null,
@@ -1523,13 +1517,12 @@ function clearSelection({ rerender = true } = {}) {
 async function runBulkAction(action) {
   const picked = state.threads.filter((t) => state.selected.has(t.id));
   if (!picked.length) return;
-  const threadIds = picked.map((t) => t.id);
+  let failed = 0;
 
   if (action === 'read') {
     // Every unread child of every selected thread, submitted once. Marking
     // only `lastMessageId` left the older children unread, so the thread (and
-    // its sidebar badge) stayed unread after 标为已读. Flags are not a folder
-    // move, so they keep the plain request + reload path.
+    // its sidebar badge) stayed unread after 标为已读.
     const ids = [
       ...new Set(
         picked.flatMap((t) =>
@@ -1537,7 +1530,6 @@ async function runBulkAction(action) {
         ),
       ),
     ];
-    let failed = 0;
     if (ids.length) {
       try {
         await api('/mail/flags', { method: 'POST', body: { ids, seen: true } });
@@ -1545,51 +1537,36 @@ async function runBulkAction(action) {
         failed += 1;
       }
     }
-    clearSelection({ rerender: false });
-    await loadThreads();
-    await refreshUnreadCounts();
-    if (failed) toast(`${failed} 个会话操作失败`, 'error', 6000);
-    return;
+  } else if (action === 'important' || action === 'junk') {
+    // Same manual verdict the context menu sends, applied thread by thread so
+    // one unreachable message cannot abort the whole batch.
+    const level = action === 'important' ? 2 : 0;
+    for (const thread of picked) {
+      const id = thread.lastMessageId || thread.id;
+      try {
+        await api('/mail/priority', { method: 'POST', body: { id, priority: level } });
+      } catch {
+        failed += 1;
+      }
+    }
+  } else {
+    for (const thread of picked) {
+      const id = thread.lastMessageId || thread.id;
+      try {
+        await api('/mail/move', { method: 'POST', body: { id, folder: action } });
+      } catch {
+        failed += 1;
+      }
+    }
   }
 
   clearSelection({ rerender: false });
   state.activeId = null;
   state.thread = null;
   closeReaderPane();
-
-  if (action === 'important' || action === 'junk') {
-    // Priority verdicts may re-file between inbox and junk on the server;
-    // the backend now commits locally first, so drive them through the same
-    // optimistic shell (one batch, one apiCall) instead of a serial per-row
-    // await that made the whole selection wait on N round-trips.
-    const level = action === 'important' ? 2 : 0;
-    await runOptimisticMove(threadIds, level === 0 ? 'spam' : 'inbox', {
-      message: level === 0 ? '已标为垃圾' : '已标为重要',
-      // PriorityPatch is single-message and trains Bayes per message, so fan
-      // out concurrently here rather than collapsing to one id.
-      apiCall: (messageIds) =>
-        Promise.allSettled(
-          messageIds.map((id) =>
-            api('/mail/priority', { method: 'POST', body: { id, priority: level } }),
-          ),
-        ).then((results) => {
-          const failed = results.filter((r) => r.status === 'rejected').length;
-          if (failed) throw new Error(`${failed} 个会话操作失败`);
-        }),
-    });
-    await refreshUnreadCounts();
-    return;
-  }
-
-  // Inside the bin, 删除 is a physical purge rather than a no-op move.
-  if (action === 'trash' && (state.folder === 'trash' || state.folder === 'spam')) {
-    const ok = await runOptimisticDelete(threadIds);
-    if (ok) await refreshUnreadCounts();
-    return;
-  }
-  // 删除 / 归档 / 垃圾 / 自定义文件夹：所有选中的会话一次性乐观迁移。
-  const ok = await runOptimisticMove(threadIds, action);
-  if (ok) await refreshUnreadCounts();
+  await loadThreads();
+  await refreshUnreadCounts();
+  if (failed) toast(`${failed} 个会话操作失败`, 'error', 6000);
 }
 
 async function openThread(id, { silent = false } = {}) {
@@ -1642,15 +1619,6 @@ function renderThread() {
   const inSpam = (lastMsg?.folderRole || '').toLowerCase() === 'spam';
   const notJunk = $('#btn-not-junk');
   if (notJunk) notJunk.hidden = !inSpam;
-  // Inside the bin the recycle button becomes a permanent purge: hiding the
-  // duplicate 删除/归档 actions keeps the toolbar honest about what they do.
-  const inBin = state.folder === 'trash' || state.folder === 'spam';
-  const delForever = $('#btn-delete-forever');
-  if (delForever) delForever.hidden = !inBin;
-  const trashBtn = $('#btn-trash');
-  if (trashBtn) trashBtn.hidden = inBin;
-  const archiveBtn = $('#btn-archive');
-  if (archiveBtn) archiveBtn.hidden = inBin;
   const count = t.messages.length;
   const labels = [
     ...(t.labels || []).map((l) => `<span class="tag">${esc(l)}</span>`),
@@ -2390,97 +2358,27 @@ async function toggleStar(threadId) {
   }
 }
 
-const MOVE_TOAST = {
-  trash: '已移到回收站',
-  archive: '已归档',
-  inbox: '已移回收件箱',
-  spam: '已标为垃圾',
-};
-
-/**
- * Optimistic move: remove the threads from the current list immediately, tell
- * the backend (which re-files locally and syncs the cloud in the background),
- * and roll the rows back if the call fails for a non-recoverable reason.
- *
- * A per-thread lock (`state.pendingThreadIds`) makes a double-click on the same
- * row a no-op — the second, racing request was what used to fail with
- * 「找不到该邮件」. The lock is released on success *and* failure so a later,
- * deliberate retry still works.
- */
-async function runOptimisticMove(threadIds, folder, { message = null, apiCall = null, messageById = null } = {}) {
-  const ids = (Array.isArray(threadIds) ? threadIds : [threadIds]).filter(Boolean);
-  const fresh = ids.filter((id) => !state.pendingThreadIds.has(id));
-  if (!fresh.length) return false;
-
-  // The row that actually carries the move: an explicitly supplied id (single
-  // priority verdict), else the thread's newest child, else the thread row id.
-  const targets = fresh.map((id) => {
-    const open = state.thread?.id === id ? state.thread.messages : null;
-    const messageId =
-      messageById?.[id] ||
-      open?.[open.length - 1]?.id ||
-      state.threads.find((t) => t.id === id)?.lastMessageId ||
-      id;
-    return { threadId: id, messageId };
-  }).filter((t) => t.messageId);
-
-  if (!targets.length) return false;
-  for (const t of targets) state.pendingThreadIds.add(t.threadId);
-
-  // Snapshot the rows we are about to remove so a failure can restore them.
-  const removedRows = state.threads.filter((t) => fresh.includes(t.id));
-  const wasActive = fresh.includes(state.activeId);
-  const activeSnapshot = wasActive ? state.activeId : null;
-
-  // Optimistic removal: the row disappears now, before the network answers.
-  state.threads = state.threads.filter((t) => !fresh.includes(t.id));
-  if (wasActive) {
-    state.activeId = null;
-    state.thread = null;
-    closeReaderPane();
-  }
-  renderList();
-  renderViews();
-  refreshUnreadCountsSoon();
-
-  const idsBody = targets.map((t) => t.messageId);
-  try {
-    // A custom apiCall lets other folder-mutating commands (priority, delete)
-    // reuse the same optimistic shell while keeping their own endpoint/body.
-    if (apiCall) await apiCall(idsBody, targets);
-    else await api('/mail/move', { method: 'POST', body: { ids: idsBody, folder } });
-    toast(message || MOVE_TOAST[folder] || '已移动');
-    return true;
-  } catch (err) {
-    // Roll back: put the rows where they were and re-open what we closed.
-    state.threads = state.threads.concat(removedRows).sort((a, b) => (b.lastDate || '').localeCompare(a.lastDate || ''));
-    if (activeSnapshot) {
-      state.activeId = activeSnapshot;
-    }
-    renderList();
-    renderViews();
-    toast(err.message, 'error');
-    return false;
-  } finally {
-    for (const t of targets) state.pendingThreadIds.delete(t.threadId);
-  }
-}
-
-/**
- * Optimistic permanent delete (彻底删除): the same optimistic shell as
- * `runOptimisticMove`, pointed at `/mail/delete`, which physically drops the
- * local row and expunges the cloud copy in the background.
- */
-async function runOptimisticDelete(threadIds, { message = null } = {}) {
-  return runOptimisticMove(threadIds, null, {
-    message: message || '已彻底删除',
-    apiCall: (idsBody) =>
-      api('/mail/delete', { method: 'POST', body: { ids: idsBody } }),
-  });
-}
-
 async function moveThread(threadId, folder, { message } = {}) {
-  await runOptimisticMove(threadId, folder, { message });
+  const list = state.thread?.id === threadId ? state.thread.messages : null;
+  const targetId = list?.[list.length - 1]?.id || state.threads.find((t) => t.id === threadId)?.id;
+  if (!targetId) return;
+  try {
+    await api('/mail/move', { method: 'POST', body: { id: targetId, folder } });
+    toast(
+      message ||
+        (folder === 'trash' ? '已移到回收站' : folder === 'archive' ? '已归档' : folder === 'inbox' ? '已移回收件箱' : '已移动'),
+    );
+    if (state.activeId === threadId) {
+      state.activeId = null;
+      state.thread = null;
+      closeReaderPane();
+    }
+    await loadThreads();
+    // Moving mail in or out of the counted folders changes the badge too.
+    refreshUnreadCountsSoon();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
 }
 
 async function exportEml() {
@@ -5153,38 +5051,16 @@ function acUpdate(field) {
  *  server when the target folder differs from where it sits now. */
 async function setMessagePriority(messageId, level, { threadId = null, quiet = false } = {}) {
   if (!messageId) return;
-  // Which folder a verdict re-files into: 标为垃圾 → spam, 非垃圾恢复 → inbox.
-  // 标为重要/恢复普通 inside the inbox is a pure score change and does not move
-  // the row, so it keeps the plain path below.
-  const folder =
-    level === 0
-      ? state.folder === 'spam'
-        ? null
-        : 'spam'
-      : level === 2 && state.folder === 'spam'
-        ? 'inbox'
-        : null;
-  const ownerThread = threadId || state.threads.find((t) => t.lastMessageId === messageId)?.id;
-
-  if (folder && ownerThread) {
-    // One message, not the whole thread: pin the exact id so the optimistic
-    // shell reports the same row the backend will re-file.
-    const ok = await runOptimisticMove(ownerThread, folder, {
-      message: quiet ? null : level === 0 ? '已标为垃圾并移入垃圾邮件' : '已移回收件箱',
-      messageById: { [ownerThread]: messageId },
-      apiCall: () =>
-        api('/mail/priority', { method: 'POST', body: { id: messageId, priority: level } }),
-    });
-    if (!ok) return;
-    await loadThreads({ silent: true });
-    if (state.thread) renderThread();
-    return;
-  }
-
   try {
-    await api('/mail/priority', { method: 'POST', body: { id: messageId, priority: level } });
+    const out = await api('/mail/priority', { method: 'POST', body: { id: messageId, priority: level } });
     if (!quiet) {
-      toast(level === 0 ? '已标为垃圾' : level === 2 ? '已标为重要' : '已恢复普通');
+      toast(level === 0 ? '已标为垃圾并移入垃圾邮件' : level === 2 ? '已标为重要' : '已恢复普通');
+    }
+    // A move invalidates the open thread (its message is gone from this folder).
+    if (out?.movedTo && state.activeId && state.activeId === threadId) {
+      state.activeId = null;
+      state.thread = null;
+      closeReaderPane();
     }
     await loadThreads({ silent: true });
     if (state.thread) renderThread();
@@ -5222,18 +5098,12 @@ function openCtxMenu(event, thread) {
   const menu = $('#ctx-menu');
   if (!menu) return;
   state.ctxThread = thread;
-  // Inside the bin, 删除 means a physical purge — offer 彻底删除 instead of a
-  // no-op move to the folder the row already lives in.
-  const inBin = state.folder === 'trash' || state.folder === 'spam';
-  const deleteAction = inBin
-    ? `<button data-ctx="delete-forever">${icon('trash')}彻底删除</button>`
-    : `<button data-ctx="trash">${icon('trash')}删除</button>`;
   menu.innerHTML = `
     <button data-ctx="important">${icon('star')}标为重要</button>
     <button data-ctx="junk">${icon('spam')}标为垃圾</button>
     <button data-ctx="read">${icon('check')}标为已读</button>
     <button data-ctx="archive">${icon('archive')}归档</button>
-    ${deleteAction}`;
+    <button data-ctx="trash">${icon('trash')}删除</button>`;
   menu.hidden = false;
   const width = menu.offsetWidth || 180;
   const height = menu.offsetHeight || 170;
@@ -5261,10 +5131,6 @@ async function runCtxAction(action) {
   }
   if (action === 'archive') return moveThread(thread.id, 'archive');
   if (action === 'trash') return moveThread(thread.id, 'trash');
-  if (action === 'delete-forever') {
-    const ok = await runOptimisticDelete(thread.id);
-    if (ok) await refreshUnreadCounts();
-  }
 }
 
 /* ------------------------------------------------------------------ events */
@@ -5506,11 +5372,6 @@ function bindEvents() {
 
   $('#btn-archive').addEventListener('click', () => state.activeId && moveThread(state.activeId, 'archive'));
   $('#btn-trash').addEventListener('click', () => state.activeId && moveThread(state.activeId, 'trash'));
-  $('#btn-delete-forever').addEventListener('click', async () => {
-    if (!state.activeId) return;
-    const ok = await runOptimisticDelete(state.activeId);
-    if (ok) await refreshUnreadCounts();
-  });
   // Put a misfiled message back in the inbox (shown only inside 垃圾邮件).
   $('#btn-not-junk').addEventListener('click', () => {
     if (state.activeId) moveThread(state.activeId, 'inbox', { message: '已移回收件箱' });
