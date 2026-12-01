@@ -13,6 +13,7 @@
     "core:window:allow-close",
     "core:window:allow-set-theme",
     "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
     "core:webview:allow-internal-toggle-devtools",
     "notification:default",
     "notification:allow-notify",

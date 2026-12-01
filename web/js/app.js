@@ -28,12 +28,17 @@ const translatorLabel = (id) => state.translators?.find((t) => t.id === id)?.lab
 
 const icon = (name, cls = '') => `<svg class="${cls}"><use href="#i-${name}"/></svg>`;
 
-const AVATAR_COLORS = ['#1a73e8', '#7b4dff', '#0f9d58', '#e8710a', '#c5221f', '#00838f', '#5f6368', '#a142f4'];
-function colorFor(text = '') {
+/* Macaron avatar palette: a stable hue per sender, rendered by CSS as a soft
+   tinted disc with matching dark (light themes) or bright (dark themes)
+   initials. Only the hue travels through the inline style. */
+const AVATAR_HUES = [210, 262, 320, 348, 18, 36, 152, 178];
+function hueFor(text = '') {
   let hash = 0;
-  for (const ch of text) hash = (hash * 31 + ch.charCodeAt(0)) % 9973;
-  return AVATAR_COLORS[hash % AVATAR_COLORS.length];
+  const key = String(text).trim().toLowerCase();
+  for (const ch of key) hash = (hash * 31 + ch.charCodeAt(0)) % 9973;
+  return AVATAR_HUES[hash % AVATAR_HUES.length];
 }
+const avatarStyle = (email = '') => `--av-h:${hueFor(email)}`;
 const initials = (name = '', email = '') => {
   const source = (name || email || '?').trim();
   if (!source) return '?';
@@ -635,6 +640,14 @@ async function init() {
   applyFontScale(state.settings?.appearance?.fontScale || 1);
   document.documentElement.dataset.demo = state.demo ? 'true' : 'false';
 
+  // Pane layout: the local choice wins (it is instant); a fresh install
+  // inherits whatever the settings file remembers.
+  if (!localStorage.getItem(PANE_KEY) && state.settings?.appearance?.readingPane === 'off') {
+    localStorage.setItem(PANE_KEY, 'single');
+  }
+  applyPaneLayout();
+  initWindowControls();
+
   loadExpanded();
   renderAccountTree();
   renderViews();
@@ -801,18 +814,19 @@ function setLiveBadge(on) {
 /**
  * The palette set. Each id maps to a token block in `css/app.css`; `mode` is
  * what the *native* window chrome should be — all five light palettes ask for
- * a light title bar, so a warm page never sits under a black bar. `bg`/`rail`/
- * `accent` only feed the picker's swatch preview.
+ * a light frame, so a warm page never sits under a black frame. `bg` (sidebar
+ * / window colour), `rail` (the white mail panel) and `accent` only feed the
+ * picker's swatch preview.
  */
 const THEMES = [
-  { id: 'system', label: '跟随系统', note: '跟随桌面明暗', mode: 'auto', bg: '#f5f6f8', rail: '#eaecef', accent: '#0d63af' },
-  { id: 'light', label: '经典亮色', note: '纯白 · 微软蓝', mode: 'light', bg: '#ffffff', rail: '#eaecef', accent: '#0d63af' },
-  { id: 'dark', label: '经典深色', note: '炭灰 · 暗蓝灰', mode: 'dark', bg: '#1a1a1a', rail: '#202124', accent: '#7cb6ef' },
-  { id: 'sand', label: '柔光米', note: '护眼暖米 · 琥珀', mode: 'light', bg: '#f6f1e6', rail: '#ede6d8', accent: '#8a4e00' },
-  { id: 'sage', label: '鼠尾草绿', note: '莫兰迪灰绿 · 森绿', mode: 'light', bg: '#eef3ee', rail: '#e2eae2', accent: '#2c6349' },
-  { id: 'ocean', label: '静谧蓝', note: '冰川雾蓝 · 深海蓝', mode: 'light', bg: '#eef4fa', rail: '#e1ecf7', accent: '#14568c' },
-  { id: 'lavender', label: '暮光紫', note: '薰衣草紫 · 靛紫', mode: 'light', bg: '#f3f0f8', rail: '#e9e3f3', accent: '#5b3fa8' },
-  { id: 'midnight', label: '午夜蓝', note: '深藏青 · 亮青蓝', mode: 'dark', bg: '#0f172a', rail: '#131d33', accent: '#38bdf8' },
+  { id: 'system', label: '跟随系统', note: '跟随桌面明暗', mode: 'auto', bg: '#f3f4f6', rail: '#161920', accent: '#0d63af' },
+  { id: 'light', label: '冷灰', note: '纯白 · 冷灰蓝', mode: 'light', bg: '#f3f4f6', rail: '#ffffff', accent: '#0d63af' },
+  { id: 'dark', label: '经典深色', note: '石墨 · 暗蓝灰', mode: 'dark', bg: '#101216', rail: '#161920', accent: '#7cb6ef' },
+  { id: 'sand', label: '暖纸', note: '米白 · 暖纸', mode: 'light', bg: '#f2f2ef', rail: '#fcfbf9', accent: '#8a4e00' },
+  { id: 'sage', label: '薄荷', note: '森绿 · 薄荷', mode: 'light', bg: '#f0f3f0', rail: '#fcfdfb', accent: '#2c6349' },
+  { id: 'ocean', label: '天空', note: '深海蓝 · 雾蓝', mode: 'light', bg: '#f1f2f5', rail: '#fcfdfe', accent: '#14568c' },
+  { id: 'lavender', label: '香芋', note: '靛紫 · 芋紫', mode: 'light', bg: '#f3f2f5', rail: '#fdfcfe', accent: '#5b3fa8' },
+  { id: 'midnight', label: '午夜蓝', note: '藏青 · 青蓝', mode: 'dark', bg: '#0e1526', rail: '#141d31', accent: '#38bdf8' },
 ];
 const THEME_BY_ID = new Map(THEMES.map((t) => [t.id, t]));
 const DEFAULT_THEME = 'system';
@@ -885,7 +899,7 @@ function renderThemePop() {
   if (!pop) return;
   const choice = currentThemeChoice();
   pop.innerHTML = `
-    <div class="theme-pop-head"><strong>主题</strong><span>Edge 经典配色 · 选择会记住</span></div>
+    <div class="theme-pop-head"><strong>主题</strong><span>安静底色 · 选择会记住</span></div>
     ${THEMES.map(
       (t) => `<button class="theme-option ${t.id === choice ? 'active' : ''}" data-theme-set="${t.id}"
         role="menuitemradio" aria-checked="${t.id === choice}" title="${esc(t.label)}">
@@ -905,11 +919,13 @@ function toggleThemePop(force) {
 }
 
 /**
- * Tell the OS which title bar to draw.
+ * Tell the OS which window chrome to draw.
  *
- * Windows paints the decoration, so a light theme would otherwise keep a black
- * bar. Two independent paths, both optional: the webview's own window API
- * (needs `core:window:allow-set-theme`) and a Rust command that calls
+ * The main window is frameless (`decorations: false` in tauri.conf.json), so
+ * this now only steers the native shadow/border and any OS-drawn chrome that
+ * may come back (for example when decorations are re-enabled). Two independent
+ * paths, both optional: the webview's own window API (needs
+ * `core:window:allow-set-theme`) and a Rust command that calls
  * `Window::set_theme` directly. In a plain browser both are absent and the
  * failure is swallowed on purpose — theming must never break the page.
  */
@@ -942,6 +958,101 @@ window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () 
   // Only "follow the system" reacts; an explicit palette stays put.
   if (currentThemeChoice() === 'system') applyTheme('system', { persist: false });
 });
+
+/* ------------------------------------------------------------ pane layout */
+
+const PANE_KEY = 'mailmuse.pane';
+
+/**
+ * Three-pane (list and reading pane side by side) is the default on wide
+ * windows; `single` is the classic "click opens the mail" layout. The choice
+ * lives in localStorage so it is applied before the first list render, and is
+ * mirrored into `appearance.readingPane` so it survives a reinstall.
+ */
+function threePanePreferred() {
+  return localStorage.getItem(PANE_KEY) !== 'single';
+}
+
+function applyPaneLayout() {
+  const on = threePanePreferred();
+  const mail = $('#mail');
+  mail.classList.toggle('three-pane', on);
+  const btn = $('#btn-layout');
+  if (btn) {
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.title = on ? '切换为单栏阅读' : '切换为三栏阅读';
+    btn.setAttribute('aria-label', btn.title);
+  }
+  // Switching to single pane with nothing open must hide the reader again;
+  // three pane always keeps the column (empty state while nothing is open).
+  if (on) $('#reader').hidden = false;
+  else if (!mail.classList.contains('reading')) $('#reader').hidden = true;
+}
+
+function togglePaneLayout() {
+  localStorage.setItem(PANE_KEY, threePanePreferred() ? 'single' : 'split');
+  applyPaneLayout();
+  if (state.settings?.appearance) {
+    state.settings.appearance.readingPane = threePanePreferred() ? 'right' : 'off';
+    saveSettings({}, { quiet: true }).catch(() => {});
+  }
+}
+
+/** Close the open thread. In three-pane mode the reader column stays put and
+ *  shows its placeholder instead of the layout collapsing around the list. */
+function closeReaderPane() {
+  const mail = $('#mail');
+  mail.classList.remove('reading');
+  $('#reader').hidden = !mail.classList.contains('three-pane');
+}
+
+/* ------------------------------------------------------- window controls */
+
+/**
+ * Frameless window: the topbar is the title bar (it carries
+ * `data-tauri-drag-region`), and the three caption buttons drive the window
+ * through the webview's `window` API. The controls only appear when the
+ * window really is undecorated — a browser preview keeps them hidden.
+ */
+function initWindowControls() {
+  const controls = $('#win-controls');
+  if (!controls) return;
+  const win = window.__TAURI__?.window;
+  const current = win?.getCurrentWindow?.() || win?.getCurrent?.();
+  if (!current) return;
+
+  const syncMaximized = async () => {
+    try {
+      const maximized = await current.isMaximized();
+      document.documentElement.classList.toggle('maximized', Boolean(maximized));
+      const use = $('#win-max-icon use');
+      if (use) use.setAttribute('href', maximized ? '#i-restore' : '#i-maximize');
+      $('#win-max').title = maximized ? '还原' : '最大化';
+      $('#win-max').setAttribute('aria-label', $('#win-max').title);
+    } catch {
+      // Permission missing or window gone: keep the last known state.
+    }
+  };
+
+  current
+    .isDecorated()
+    .then((decorated) => {
+      if (decorated) return;
+      controls.hidden = false;
+      $('#win-min').addEventListener('click', () => current.minimize().catch(() => {}));
+      $('#win-max').addEventListener('click', () => {
+        current.toggleMaximize().catch(() => {});
+      });
+      $('#win-close').addEventListener('click', () => current.close().catch(() => {}));
+      syncMaximized();
+      // Maximize / restore / snap all resize the window: re-read the state.
+      current.onResized?.(() => syncMaximized()).catch(() => {});
+    })
+    .catch(() => {
+      // Not running inside Tauri: nothing to control.
+    });
+}
 
 /* ------------------------------------------------------------------ renders */
 
@@ -1012,7 +1123,7 @@ function renderAccountTree() {
       return `<div class="acc-node ${active ? 'active' : ''}">
         <button class="acc-head" data-acc="${esc(acc.id)}" title="${esc(acc.email)}">
           <span class="acc-arrow ${expanded ? 'open' : ''}">▸</span>
-          <span class="account-dot" style="background:${colorFor(acc.email)}">${esc(initials(acc.displayName, acc.email))}</span>
+          <span class="account-dot" style="${avatarStyle(acc.email)}">${esc(initials(acc.displayName, acc.email))}</span>
           <span class="acc-id">
             <span class="addr">${esc(label)}</span>
             ${subtitle}
@@ -1076,8 +1187,7 @@ function selectAccount(accountId, folder = 'inbox', { silent = false } = {}) {
   clearSelection();
   state.activeId = null;
   state.thread = null;
-  $('#reader').hidden = true;
-  $('#mail').classList.remove('reading');
+  closeReaderPane();
   if (accountId && !state.expandedAccounts.includes(accountId)) {
     state.expandedAccounts = [...state.expandedAccounts, accountId];
     saveExpanded();
@@ -1327,18 +1437,19 @@ function renderList() {
   empty.hidden = true;
   list.innerHTML = state.threads
     .map((t) => {
-      const sender = t.participants?.[0]?.name || t.participants?.[0]?.email || '未知发件人';
+      const first = t.participants?.[0] || {};
+      const sender = first.name || first.email || '未知发件人';
       const others = t.participantCount > 2 ? ` +${t.participantCount - 1}` : '';
       const unread = t.unread;
       const selected = state.selected.has(t.id);
       const prio = t.priority ?? 1;
       return `<div class="thread-row ${unread ? 'unread' : ''} ${selected ? 'selected' : ''} ${state.activeId === t.id ? 'active' : ''} ${prio === 2 ? 'prio-high' : prio === 0 ? 'prio-low' : ''}" data-thread="${esc(t.id)}">
+        <span class="row-avatar" style="${avatarStyle(first.email || first.name)}" aria-hidden="true">${esc(initials(first.name, first.email))}</span>
         <div class="row-check">
           <label class="checkbox" data-check="${esc(t.id)}"><input type="checkbox" tabindex="-1" ${selected ? 'checked' : ''}><span></span></label>
         </div>
         <div class="row-main">
           <div class="row-line1">
-            ${unread ? '<i class="unread-dot" title="未读"></i>' : '<i class="unread-dot ghost" aria-hidden="true"></i>'}
             ${prio === 2 ? '<span class="prio-badge" title="重点：来自联系人或命中重要规则">!</span>' : ''}
             <span class="sender">${esc(sender)}${esc(others)}</span>
             ${t.messageCount > 1 ? `<span class="thread-count">${t.messageCount}</span>` : ''}
@@ -1350,16 +1461,19 @@ function renderList() {
         </div>
         <div class="row-side">
           ${t.otp ? `<button class="row-otp" data-copy-otp="${esc(t.otp)}" title="复制验证码 ${esc(t.otp)}">复制：${esc(t.otp)}</button>` : ''}
-          <span class="date">${esc(fmtDate(t.lastDate))}</span>
-          <span class="row-icons">
-            ${t.hasAttachments ? `<span class="attach-badge" title="含附件">${icon('attach')}</span>` : ''}
-            <button class="star-btn ${t.starred ? 'on' : ''}" data-star="${esc(t.id)}" title="加星标">${icon('star')}</button>
-          </span>
-        </div>
-        <div class="row-actions">
-          <button class="icon-btn sm" data-act="archive" data-id="${esc(t.id)}" title="归档">${icon('archive')}</button>
-          <button class="icon-btn sm" data-act="trash" data-id="${esc(t.id)}" title="删除">${icon('trash')}</button>
-          <button class="icon-btn sm" data-act="unread" data-id="${esc(t.id)}" title="标为未读">${icon('inbox')}</button>
+          <div class="row-slot">
+            <div class="row-meta">
+              ${t.hasAttachments ? `<span class="attach-badge" title="含附件">${icon('attach')}</span>` : ''}
+              <span class="date">${esc(fmtDate(t.lastDate))}</span>
+              <button class="star-btn ${t.starred ? 'on' : ''}" data-star="${esc(t.id)}" title="${t.starred ? '移除星标' : '加星标'}">${icon('star')}</button>
+            </div>
+            <div class="row-actions">
+              <button class="icon-btn sm" data-act="archive" data-id="${esc(t.id)}" title="归档">${icon('archive')}</button>
+              <button class="icon-btn sm" data-act="trash" data-id="${esc(t.id)}" title="删除">${icon('trash')}</button>
+              <button class="icon-btn sm" data-act="${unread ? 'read' : 'unread'}" data-id="${esc(t.id)}" title="${unread ? '标为已读' : '标为未读'}">${icon(unread ? 'mail-open' : 'mail')}</button>
+              <button class="icon-btn sm star-btn ${t.starred ? 'on' : ''}" data-star="${esc(t.id)}" title="${t.starred ? '移除星标' : '加星标'}">${icon('star')}</button>
+            </div>
+          </div>
         </div>
       </div>`;
     })
@@ -1454,8 +1568,7 @@ async function runBulkAction(action) {
   clearSelection({ rerender: false });
   state.activeId = null;
   state.thread = null;
-  $('#reader').hidden = true;
-  $('#mail').classList.remove('reading');
+  closeReaderPane();
   await loadThreads();
   await refreshUnreadCounts();
   if (failed) toast(`${failed} 个会话操作失败`, 'error', 6000);
@@ -1467,6 +1580,8 @@ async function openThread(id, { silent = false } = {}) {
   $('#mail').classList.add('reading');
   $('#reader').hidden = false;
   renderList();
+  // Keyboard navigation may have carried the selection outside the viewport.
+  $(`#thread-list [data-thread="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest' });
   if (!silent) $('#thread-messages').innerHTML = skeleton(3);
 
   try {
@@ -1760,7 +1875,7 @@ function messageCard(m, expanded, { blockRemote = false } = {}) {
   }
   return `<article class="message-card ${expanded ? 'expanded' : ''}" data-message="${esc(m.id)}">
     <header class="message-head">
-      <span class="avatar" style="background:${colorFor(m.from?.email || '')};width:34px;height:34px;font-size:12.5px">${esc(initials(m.from?.name, m.from?.email))}</span>
+      <span class="avatar" style="${avatarStyle(m.from?.email || '')}">${esc(initials(m.from?.name, m.from?.email))}</span>
       <div class="who">
         <div class="name">${esc(m.from?.name || m.from?.email)}${fromMe ? '（我）' : ''}</div>
         <div class="meta">发给 ${esc(toLine || '我')}</div>
@@ -2262,8 +2377,7 @@ async function moveThread(threadId, folder, { message } = {}) {
     if (state.activeId === threadId) {
       state.activeId = null;
       state.thread = null;
-      $('#reader').hidden = true;
-      $('#mail').classList.remove('reading');
+      closeReaderPane();
     }
     await loadThreads();
     // Moving mail in or out of the counted folders changes the badge too.
@@ -3833,7 +3947,7 @@ function renderAccountSettings(body) {
     ${state.accounts
       .map(
         (a) => `<div class="account-card">
-        <span class="avatar" style="background:${colorFor(a.email)}">${esc(initials(a.displayName, a.email))}</span>
+        <span class="avatar" style="${avatarStyle(a.email)}">${esc(initials(a.displayName, a.email))}</span>
         <div class="info">
           <div class="name">${esc(a.displayName || a.email)}</div>
           <div class="meta">${esc(a.providerName)} · ${esc(a.email)} · ${esc(relativeTime(a.lastSyncAt) || '尚未同步')}</div>
@@ -4406,7 +4520,7 @@ function renderAppearanceSettings(body) {
   const choice = a.theme || DEFAULT_THEME;
   body.innerHTML = `
     <h3>外观</h3>
-    <p class="sub">布局与 Gmail 一致：左侧文件夹、中间列表、右侧阅读窗格。主题参考 Microsoft Edge 内置配色，点选即生效并记住。</p>
+    <p class="sub">三栏布局：左侧文件夹、中间列表、右侧阅读窗格（宽屏下默认开启，列表工具栏右侧的按钮可随时切回单栏）。主面板保持干净的中性底色，只有侧边栏带一点主题色调。</p>
     <h4>主题</h4>
     <div class="theme-grid" id="theme-grid">
       ${THEMES.map(
@@ -4426,9 +4540,8 @@ function renderAppearanceSettings(body) {
       </div>
       <div class="field"><label>阅读窗格</label>
         <select id="set-pane">
-          <option value="right" ${a.readingPane === 'right' ? 'selected' : ''}>右侧</option>
-          <option value="bottom" ${a.readingPane === 'bottom' ? 'selected' : ''}>下方（窄屏）</option>
-          <option value="off" ${a.readingPane === 'off' ? 'selected' : ''}>关闭</option>
+          <option value="right" ${a.readingPane !== 'off' ? 'selected' : ''}>三栏：列表与正文并排</option>
+          <option value="off" ${a.readingPane === 'off' ? 'selected' : ''}>单栏：点击后进入正文</option>
         </select>
       </div>
     </div>
@@ -4779,8 +4892,6 @@ async function applyContactGroup(group) {
  */
 const acState = { field: null, items: [], index: -1, fragment: '', timer: 0, seq: 0 };
 const AC_DEBOUNCE_MS = 120;
-/** Soft, mid-saturation hues: white initials stay legible in both themes. */
-const AC_HUES = [210, 262, 320, 348, 18, 36, 152, 178];
 const AC_SOURCE_LABEL = { sent: '已发送', received: '来信' };
 
 function acBox(field) {
@@ -4851,10 +4962,7 @@ async function acQuery(field, fragment) {
 }
 
 function acAvatarColor(email) {
-  const key = contactKey(email);
-  let hash = 0;
-  for (let i = 0; i < key.length; i += 1) hash = (hash * 31 + key.charCodeAt(i)) % 100003;
-  return `hsl(${AC_HUES[hash % AC_HUES.length]} 46% 47%)`;
+  return avatarStyle(email);
 }
 
 /** Escape, then wrap the matched run in <strong>. Slicing is by JS string
@@ -4965,8 +5073,7 @@ async function setMessagePriority(messageId, level, { threadId = null, quiet = f
     if (out?.movedTo && state.activeId && state.activeId === threadId) {
       state.activeId = null;
       state.thread = null;
-      $('#reader').hidden = true;
-      $('#mail').classList.remove('reading');
+      closeReaderPane();
     }
     await loadThreads({ silent: true });
     if (state.thread) renderThread();
@@ -5047,6 +5154,7 @@ function bindEvents() {
     app.classList.toggle('rail-collapsed');
     localStorage.setItem('mailmuse.rail', app.classList.contains('rail-collapsed') ? 'collapsed' : 'expanded');
   });
+  $('#btn-layout').addEventListener('click', togglePaneLayout);
 
   // The topbar button opens the palette; the palette itself is delegated below
   // so a re-render never leaves a dead listener behind.
@@ -5190,11 +5298,14 @@ function bindEvents() {
       event.stopPropagation();
       if (act.dataset.act === 'archive') moveThread(act.dataset.id, 'archive');
       if (act.dataset.act === 'trash') moveThread(act.dataset.id, 'trash');
-      if (act.dataset.act === 'unread') {
+      if (act.dataset.act === 'unread' || act.dataset.act === 'read') {
         const t = state.threads.find((x) => x.id === act.dataset.id);
         if (t?.lastMessageId) {
-          markSeen(t.lastMessageId, false);
-          toast('已标为未读');
+          // The hover button mirrors the thread's current state: an unread row
+          // offers 标为已读, a read one 标为未读.
+          const markUnread = act.dataset.act === 'unread';
+          markSeen(t.lastMessageId, !markUnread);
+          toast(markUnread ? '已标为未读' : '已标为已读');
         }
       }
       return;
@@ -5265,8 +5376,7 @@ function bindEvents() {
   });
 
   $('#btn-back').addEventListener('click', () => {
-    $('#mail').classList.remove('reading');
-    $('#reader').hidden = true;
+    closeReaderPane();
     $('#btn-not-junk').hidden = true;
     state.activeId = null;
     state.thread = null;
@@ -5284,8 +5394,7 @@ function bindEvents() {
     if (!last) return;
     await markSeen(last.id, false);
     toast('已标为未读');
-    $('#reader').hidden = true;
-    $('#mail').classList.remove('reading');
+    closeReaderPane();
     await loadThreads();
   });
 
@@ -5618,8 +5727,7 @@ function forgetAccount(id) {
     state.activeId = null;
     state.thread = null;
     clearSelection({ rerender: false });
-    $('#reader').hidden = true;
-    $('#mail').classList.remove('reading');
+    closeReaderPane();
   }
   renderAccountTree();
   renderViews();
@@ -6317,7 +6425,10 @@ document.addEventListener('click', async (event) => {
   // Local-only privacy preference (no server round-trip needed).
   try {
     localStorage.setItem(REMOTE_IMAGES_KEY, $('#set-remote-images')?.value || 'block');
+    // 阅读窗格 = the same switch as the toolbar button.
+    localStorage.setItem(PANE_KEY, $('#set-pane').value === 'off' ? 'single' : 'split');
   } catch { /* ignore */ }
+  applyPaneLayout();
   toast('外观已保存');
   if (state.thread) renderThread();
 });

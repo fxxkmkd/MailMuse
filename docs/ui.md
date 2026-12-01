@@ -23,24 +23,38 @@
 
 顶栏最右侧的主题按钮（☀/☾）打开调色盘，设置 → 外观里是同一套选择器。选中即生效并写进 `settings.json` 与 `localStorage`（下次启动先按 localStorage 还原，避免白屏闪烁，随后以后端设置为准）。
 
-| id | 名称 | 明暗 | 底色 / 侧边栏 | 强调色 |
+设计原则是「安静的外框，干净的画布」：五套浅色主题的主面板统一是高明度中性底色（`#FFFFFF` 或带一丝暖意的 `#FCFBF9`），只有**侧边栏 / 窗口底色**带极微弱的色调倾向（HSL 饱和度均 < 15%）；强调色只出现在按钮、激活指示条、徽章和未读小圆点上，不做大面积染色。深色主题走三级明度阶梯：侧边栏 `#101216` → 列表/阅读面 `#161920` → 悬浮浮层 `#20242E`，浮层再描一圈 `1px rgba(255,255,255,.06)` 内高光。
+
+| id | 名称 | 明暗 | 侧边栏 / 窗口 · 主面板 · 浮层 | 强调色 |
 | --- | --- | --- | --- | --- |
 | `system` | 跟随系统 | 自动 | 按 `prefers-color-scheme` 解析为 light/dark | — |
-| `light` | 经典亮色 | 浅 | `#f5f6f8` / `#eaecef` | 微软蓝 `#0d63af` |
-| `dark` | 经典深色 | 深 | `#1a1a1a` / `#202124` | 暗蓝灰 `#7cb6ef` |
-| `sand` | 柔光米 | 浅 | `#f6f1e6` / `#ede6d8` | 暖琥珀 `#8a4e00` |
-| `sage` | 鼠尾草绿 | 浅 | `#eef3ee` / `#e2eae2` | 深森绿 `#2c6349` |
-| `ocean` | 静谧蓝 | 浅 | `#eef4fa` / `#e1ecf7` | 深海蓝 `#14568c` |
-| `lavender` | 暮光紫 | 浅 | `#f3f0f8` / `#e9e3f3` | 靛紫 `#5b3fa8` |
-| `midnight` | 午夜蓝 | 深 | `#0f172a` / `#131d33` | 亮青蓝 `#38bdf8` |
+| `light` | 冷灰 | 浅 | `#f3f4f6` · `#ffffff` | 微软蓝 `#0d63af` |
+| `dark` | 经典深色 | 深 | `#101216` · `#161920` · `#20242e` | 暗蓝灰 `#7cb6ef` |
+| `sand` | 暖纸 | 浅 | `#f2f2ef` · `#fcfbf9` | 暖琥珀 `#8a4e00` |
+| `sage` | 薄荷 | 浅 | `#f0f3f0` · `#fcfdfb` | 深森绿 `#2c6349` |
+| `ocean` | 天空 | 浅 | `#f1f2f5` · `#fcfdfe` | 深海蓝 `#14568c` |
+| `lavender` | 香芋 | 浅 | `#f3f2f5` · `#fdfcfe` | 靛紫 `#5b3fa8` |
+| `midnight` | 午夜蓝 | 深 | `#0e1526` · `#141d31` · `#1c2a47` | 亮青蓝 `#38bdf8` |
 
-- **一套令牌，七套取值**：`web/css/app.css` 顶部每个主题只给 `--bg / --surface / --text / --accent / --on-accent …` 赋值，组件规则一律写 `var(--…)`，所以新增主题不会漏掉某个控件。派生色（`--hover`、`--danger-soft`、`--accent-line`）由 `color-mix()` 从基础令牌算出。
-- **原生标题栏跟随**：`applyTheme()` 在写 `data-theme` 的同时调用 `window.__TAURI__.window.getCurrentWindow().setTheme('light' | 'dark')`；该能力缺失（浏览器调试）时回退到后端命令 `set_window_theme`。`capabilities/default.json` 声明了 `core:window:allow-set-theme`。
+- **一套令牌，七套取值**：`web/css/app.css` 顶部每个主题只给 `--bg / --surface / --float / --text / --accent / --on-accent …` 赋值，组件规则一律写 `var(--…)`，所以新增主题不会漏掉某个控件。派生色（`--hover`、`--danger-soft`、`--accent-line`、`--accent-soft`、`--glass`）由 `color-mix()` 从基础令牌算出。
+- **圆角阶梯**只有四档 + 一个主按钮：`--radius` 16px（主面板 / 模态 / 卡片）、`--radius-sm` 10px（列表行 / 账号卡片 / 输入框 / 菜单）、`--radius-xs` 6px（标签 / 徽章）、`--radius-pill` 9999px（搜索框 / 状态胶囊），「写邮件」主按钮单独用 12px。
+- **一体化标题栏**：`tauri.conf.json` 的主窗口设了 `decorations: false` + `shadow: true`，顶栏本身就是标题栏——整条带 `data-tauri-drag-region="deep"`，空白处拖动、双击最大化；最右侧是最小化 / 最大化（还原）/ 关闭三个按钮（`initWindowControls()` 通过 `window.__TAURI__.window` 调用，仅在 `isDecorated()` 为 false 时显示，浏览器预览里不出）。`capabilities/default.json` 为此声明了 `core:window:allow-start-dragging`、`allow-minimize`、`allow-toggle-maximize`、`allow-close`。窗口最大化时 `<html>` 加 `maximized`，主面板圆角随之归零。
+- **三栏分屏是默认布局**：侧边栏 220px + 列表 400px（≤1180px 时 380px）+ 自适应的阅读窗格。列表工具栏右侧的按钮（`#btn-layout`）切回单栏「点击后进入正文」，选择记在 `localStorage` 的 `mailmuse.pane`，并同步到 `appearance.readingPane`（`right` = 三栏，`off` = 单栏）；窗口窄于 980px 时一律按单栏渲染。三栏下没有打开邮件时，阅读窗格显示占位说明而不是留白。
+- **原生窗口跟随**：`applyTheme()` 在写 `data-theme` 的同时调用 `window.__TAURI__.window.getCurrentWindow().setTheme('light' | 'dark')`；该能力缺失（浏览器调试）时回退到后端命令 `set_window_theme`。`capabilities/default.json` 声明了 `core:window:allow-set-theme`。
 - **首屏不闪白**：`data-theme="system"` 时用 `@media (prefers-color-scheme: dark)` 先铺一套深色令牌，等存储的主题读出来再覆盖。
 - **对比度**：正文/次要文字/强调色在所有主题下对各自底色均 ≥ 4.5:1（含选中行 `--row-selected`、次要面 `--surface-2`）。
 - 写信窗口的正文区固定白底深字：那是待发送邮件的排版预览，跟着主题变色会让所见非所得。
 
-新增一套主题：复制一个 `[data-theme="…"]` 块改颜色 → 在 `web/js/app.js` 的 `THEMES` 里加一条（`mode` 决定原生标题栏明暗，`bg/rail/accent` 只用于色板预览）。后端把 `appearance.theme` 当普通字符串存，无需改动。
+## 列表行与阅读窗格
+
+- **行即卡片**：列表行之间没有横线，每行左右各留 8px 外边距，只在悬停 / 选中时出现 10px 圆角的高亮背景；当前打开的行在左缘有一小段强调色指示条。
+- **马卡龙头像**：每行左侧一枚 34px 的圆形首字母头像，色相由发件地址哈希得到（`avatarStyle()` 只输出 `--av-h`），浅色主题是低饱和底 + 同色系深字（`--av-bg / --av-fg`），深色主题是半透明彩色底 + 亮字。设置页与读信页的头像、写信补全里的头像走同一套色。
+- **未读状态**：未读行的头像左上角叠一枚 8px 强调色小圆点（2px 表面底色描边），发件人与主题 600 字重；已读行回到 400 字重与次要灰度。
+- **右侧操作区不遮挡**：静止时右上是等宽数字（`tabular-nums`）的时间与星标；鼠标悬停该行时两者淡出，原位淡入归档 / 删除 / 标为已读或未读 / 标星四个紧凑按钮。两套内容占同一个网格格子，列宽随 `min-width` 平滑让位，所以正文摘要会自动截断，不会被浮窗盖住。
+- **悬停时头像让位给复选框**（Gmail 式）：鼠标移到行上，复选框淡入覆盖头像；行被选中后复选框常驻。
+- 滚动条统一 6px、透明轨道、半透明圆角滑块，容器悬停时才加深。右键菜单、收件人补全、主题面板、Toast 等浮层统一 `--glass` + `backdrop-filter: blur(12px)`。
+
+新增一套主题：复制一个 `[data-theme="…"]` 块改颜色 → 在 `web/js/app.js` 的 `THEMES` 里加一条（`mode` 决定原生窗口明暗，`bg/rail/accent` 只用于色板预览）。后端把 `appearance.theme` 当普通字符串存，无需改动。
 
 ## 语音
 
