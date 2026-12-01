@@ -2224,8 +2224,24 @@ async fn write_ews_flags(
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MoveRequest {
+    /// Single-message form. The optimistic UI submits only `ids` for a thread
+    /// or a multi-select, so both fields are optional and merged by the handler.
+    #[serde(default)]
     pub id: String,
+    /// Batch form: every message of a thread, or a whole multi-select. `id` and
+    /// `ids` are merged (and de-duplicated) by the handler, same as `set_flags`.
+    #[serde(default)]
+    pub ids: Vec<String>,
     pub folder: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteRequest {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub ids: Vec<String>,
 }
 
 #[tauri::command]
@@ -2233,69 +2249,198 @@ pub async fn move_message(
     state: tauri::State<'_, Arc<AppState>>,
     body: MoveRequest,
 ) -> ApiResult<Value> {
-    let message = find_message(&state, &body.id)?;
-    let account = accounts::get(&state, &message.account_id)?;
-    // Serialise with sync: a fetch that started before the move must not
-    // persist the old row back into the store after it has been deleted.
-    let lock = state.sync_lock(&message.account_id);
-    let _guard = lock.lock().await;
-    relocate_locked(state.inner(), &account, &message, &body.folder).await
+    let mut ids: Vec<String> = Vec::new();
+    for id in body.ids.iter().chain(std::iter::once(&body.id)) {
+        let id = id.trim();
+        if !id.is_empty() && !ids.iter().any(|existing| existing.as_str() == id) {
+            ids.push(id.to_string());
+        }
+    }
+    if ids.is_empty() {
+        return Err(ApiError::bad("缺少邮件 id"));
+    }
+
+    // Resolve every target before touching anything: a stale id must not leave
+    // half a thread moved.
+    let mut targets: Vec<Message> = Vec::with_capacity(ids.len());
+    for id in &ids {
+        targets.push(find_message(&state, id)?);
+    }
+
+    // Group per account and run under the per-account sync lock: the local
+    // re-file and the event must not interleave with a poll that snapshotted
+    // the pre-move state.
+    let mut by_account: std::collections::BTreeMap<String, Vec<Message>> =
+        std::collections::BTreeMap::new();
+    for message in targets {
+        by_account
+            .entry(message.account_id.clone())
+            .or_default()
+            .push(message);
+    }
+
+    let mut moved: Vec<String> = Vec::new();
+    for (account_id, messages) in by_account {
+        let account = accounts::get(&state, &account_id)?;
+        let lock = state.sync_lock(&account_id);
+        let _guard = lock.lock().await;
+
+        for message in &messages {
+            // Local commit first: the row re-files instantly so the target view
+            // (归档 / 垃圾邮件 / 自定义文件夹) answers without waiting on the
+            // cloud round-trip. The remote write is queued behind it.
+            relocate_local(state.inner(), &message, &body.folder)?;
+            moved.push(message.id.clone());
+        }
+
+        // Background cloud sync: never blocks the UI response. Best-effort and
+        // idempotent — a UID that is already gone remotely counts as done.
+        let inner = state.inner().clone();
+        let account = account.clone();
+        let role = body.folder.clone();
+        let messages = messages.clone();
+        tokio::spawn(async move {
+            for message in &messages {
+                if let Err(err) = push_move_to_cloud(&inner, &account, message, &role).await {
+                    crate::trace::log(&format!(
+                        "move | {} 后台同步失败（本地已归档）: {}",
+                        message.id,
+                        err.message
+                    ));
+                }
+            }
+        });
+    }
+
+    Ok(json!({ "ok": true, "moved": moved }))
 }
 
-/// Move one message to a system role. Caller holds the per-account sync guard.
-///
-/// IMAP performs a real `MOVE` and drops the local row so the next sync
-/// re-creates it where it landed; the other transports can only re-file the row
-/// locally. Shared by the move command and by `update_message_priority`, which
-/// has to push junk mail into (or out of) the server's junk folder.
-async fn relocate_locked(
+#[tauri::command]
+pub async fn delete_message(
+    state: tauri::State<'_, Arc<AppState>>,
+    body: DeleteRequest,
+) -> ApiResult<Value> {
+    let mut ids: Vec<String> = Vec::new();
+    for id in body.ids.iter().chain(std::iter::once(&body.id)) {
+        let id = id.trim();
+        if !id.is_empty() && !ids.iter().any(|existing| existing.as_str() == id) {
+            ids.push(id.to_string());
+        }
+    }
+    if ids.is_empty() {
+        return Err(ApiError::bad("缺少邮件 id"));
+    }
+
+    // Resolve every target first so a stale id cannot leave half a selection
+    // deleted.
+    let mut targets: Vec<Message> = Vec::with_capacity(ids.len());
+    for id in &ids {
+        targets.push(find_message(&state, id)?);
+    }
+
+    let mut by_account: std::collections::BTreeMap<String, Vec<Message>> =
+        std::collections::BTreeMap::new();
+    for message in targets {
+        by_account
+            .entry(message.account_id.clone())
+            .or_default()
+            .push(message);
+    }
+
+    let mut deleted: Vec<String> = Vec::new();
+    for (account_id, messages) in by_account {
+        let account = accounts::get(&state, &account_id)?;
+        let lock = state.sync_lock(&account_id);
+        let _guard = lock.lock().await;
+
+        for message in &messages {
+            // Physical local removal: the row and its blob are gone for good,
+            // so the 已删除 view answers instantly instead of waiting for the
+            // next sync.
+            let _ = state.store.messages.delete(&message.id);
+            crate::blob::remove(&state.data_dir, &message.id);
+            deleted.push(message.id.clone());
+            let _ = state.events.send(json!({
+                "type": "delete",
+                "accountId": message.account_id,
+                "messageId": message.id,
+                "at": now_iso(),
+            }));
+        }
+
+        // Cloud expunge in the background: best-effort and idempotent.
+        let inner = state.inner().clone();
+        let account = account.clone();
+        let messages = messages.clone();
+        tokio::spawn(async move {
+            for message in &messages {
+                if let Err(err) = push_delete_to_cloud(&inner, &account, message).await {
+                    crate::trace::log(&format!(
+                        "delete | {} 后台删除同步失败（本地已清除）: {}",
+                        message.id,
+                        err.message
+                    ));
+                }
+            }
+        });
+    }
+
+    Ok(json!({ "ok": true, "deleted": deleted }))
+}
+
+/// Expunge one message on the server. Best-effort: a UID already gone is the
+/// target state.
+async fn push_delete_to_cloud(
     state: &Arc<AppState>,
     account: &crate::model::Account,
     message: &Message,
-    role: &str,
-) -> ApiResult<Value> {
-    if account.usable_transport() != "imap" {
-        let mut updated = message.clone();
-        updated.folder_role = role.to_string();
-        state.store.messages.put(updated).map_err(ApiError::from)?;
-        let _ = state.events.send(json!({
-            "type": "move",
-            "accountId": message.account_id,
-            "messageId": message.id,
-            "folder": role,
-            "at": now_iso(),
-        }));
-        return Ok(json!({ "ok": true, "local": true }));
+) -> ApiResult<()> {
+    match account.usable_transport() {
+        "imap" => {
+            let cred = accounts::credential(state, account).await?;
+            let acc = account.clone();
+            let mailbox = message.mailbox.clone();
+            let uid = message.uid;
+            let cred = match &cred {
+                imap::Credential::Password(p) => imap::Credential::Password(p.clone()),
+                imap::Credential::OAuth(t) => imap::Credential::OAuth(t.clone()),
+            };
+            let result = tokio::task::spawn_blocking(move || {
+                imap::remove_from_mailbox(&acc, &cred, &mailbox, uid)
+            })
+            .await
+            .map_err(|e| ApiError::upstream(e.to_string()))?;
+            match result {
+                Ok(()) => Ok(()),
+                Err(err) if looks_gone(&err) => Ok(()),
+                Err(err) => Err(ApiError::upstream(err)),
+            }
+        }
+        // EWS / POP3 / MAPI: no expunge path today; local removal is the truth.
+        _ => Ok(()),
     }
+}
 
-    let cred = accounts::credential(state, account).await?;
-    let acc = account.clone();
-    let mailbox = message.mailbox.clone();
-    let uid = message.uid;
-    let role = role.to_string();
-    let target = tokio::task::spawn_blocking({
-        let acc = acc.clone();
-        let resolve = role.clone();
-        let cred = match &cred {
-            imap::Credential::Password(p) => imap::Credential::Password(p.clone()),
-            imap::Credential::OAuth(t) => imap::Credential::OAuth(t.clone()),
-        };
-        move || imap::resolve_folder(&acc, &cred, &resolve)
-    })
-    .await
-    .map_err(|e| ApiError::upstream(e.to_string()))?
-    .map_err(ApiError::upstream)?;
+/// Gmail's `[Gmail]/All Mail` is a mirror of everything (not a real target),
+/// so a naive `MOVE` there either no-ops or drags the mail out of the folder
+/// the list reads from. The local row must instead keep living with
+/// `folder_role = "archive"` while the cloud only removes it from INBOX.
+fn is_archive_only(account: &crate::model::Account, role: &str) -> bool {
+    role.eq_ignore_ascii_case("archive") && account.provider_id.eq_ignore_ascii_case("gmail")
+}
 
-    tokio::task::spawn_blocking(move || imap::move_message(&acc, &cred, &mailbox, uid, &target))
-        .await
-        .map_err(|e| ApiError::upstream(e.to_string()))?
-        .map_err(ApiError::upstream)?;
-
-    state
-        .store
-        .messages
-        .delete(&message.id)
-        .map_err(ApiError::from)?;
+/// Local-only re-file: update the row's logical folder role in place and emit
+/// the `move` event. The row is **never** physically deleted here — that is
+/// what lets the target view (and the archive virtual view) answer instantly
+/// and keeps a background sync from resurrecting or losing the mail.
+fn relocate_local(state: &Arc<AppState>, message: &Message, role: &str) -> ApiResult<()> {
+    let mut updated = message.clone();
+    updated.folder_role = role.to_string();
+    // Moving into junk is "read by definition", mirroring the priority handler.
+    if crate::classifier::is_junk_folder(role, "") {
+        updated.flags.seen = true;
+    }
+    state.store.messages.put(updated).map_err(ApiError::from)?;
     let _ = state.events.send(json!({
         "type": "move",
         "accountId": message.account_id,
@@ -2303,7 +2448,94 @@ async fn relocate_locked(
         "folder": role,
         "at": now_iso(),
     }));
-    Ok(json!({ "ok": true, "movedTo": role }))
+    Ok(())
+}
+
+/// Push one message's move to the server. Idempotent and best-effort: an error
+/// is returned to the caller (which logs it), never to the frontend, and a UID
+/// the server no longer has is treated as "already at the target state".
+async fn push_move_to_cloud(
+    state: &Arc<AppState>,
+    account: &crate::model::Account,
+    message: &Message,
+    role: &str,
+) -> ApiResult<()> {
+    match account.usable_transport() {
+        "imap" => {
+            let cred = accounts::credential(state, account).await?;
+            let acc = account.clone();
+            let mailbox = message.mailbox.clone();
+            let uid = message.uid;
+            let cred = match &cred {
+                imap::Credential::Password(p) => imap::Credential::Password(p.clone()),
+                imap::Credential::OAuth(t) => imap::Credential::OAuth(t.clone()),
+            };
+
+            if is_archive_only(account, role) {
+                // Gmail archive: just leave INBOX. `\Deleted` + EXPUNGE is what
+                // removes it from the inbox without a destination; the local row
+                // keeps `folder_role = "archive"`.
+                let acc2 = acc.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    imap::remove_from_mailbox(&acc2, &cred, &mailbox, uid)
+                })
+                .await
+                .map_err(|e| ApiError::upstream(e.to_string()))?;
+                // "UID not found" means another client already removed it — the
+                // target state is reached, so do not surface an error.
+                match result {
+                    Ok(()) => Ok(()),
+                    Err(err) if looks_gone(&err) => Ok(()),
+                    Err(err) => Err(ApiError::upstream(err)),
+                }
+            } else {
+                let target = tokio::task::spawn_blocking({
+                    let acc = acc.clone();
+                    let resolve = role.to_string();
+                    let cred = match &cred {
+                        imap::Credential::Password(p) => imap::Credential::Password(p.clone()),
+                        imap::Credential::OAuth(t) => imap::Credential::OAuth(t.clone()),
+                    };
+                    move || imap::resolve_folder(&acc, &cred, &resolve)
+                })
+                .await
+                .map_err(|e| ApiError::upstream(e.to_string()))?
+                .map_err(ApiError::upstream)?;
+
+                let acc2 = acc.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    imap::move_message(&acc2, &cred, &mailbox, uid, &target)
+                })
+                .await
+                .map_err(|e| ApiError::upstream(e.to_string()))?;
+                match result {
+                    Ok(()) => Ok(()),
+                    Err(err) if looks_gone(&err) => Ok(()),
+                    Err(err) => Err(ApiError::upstream(err)),
+                }
+            }
+        }
+        // EWS move is local-only today (no `MoveItem` is sent — see the
+        // transport matrix), and POP3 / MAPI have no server-side move either:
+        // the local role is the whole truth.
+        _ => Ok(()),
+    }
+}
+
+/// Does this server error mean "the message is already gone from the source"?
+/// Treated as success because the *target* state (no longer in the source) is
+/// already satisfied — surfacing "找不到该邮件" here would be a lie.
+fn looks_gone(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    // Only explicit "the target is gone" patterns count. A bare `uid` token
+    // appears in unrelated failures (invalid uid syntax, UIDVALIDITY changed,
+    // connection errors echoing a command) and must not be swallowed.
+    e.contains("does not exist")
+        || e.contains("no such")
+        || e.contains("not found")
+        || e.contains("not exist")
+        || e.contains("no message")
+        || e.contains("nomatch")
 }
 
 /* ---------------------------------------------------- contacts & priority */
@@ -2519,18 +2751,34 @@ pub async fn update_message_priority(
 
     state.store.messages.put(message.clone()).map_err(ApiError::from)?;
 
-    // Server linkage. A move supersedes the local row on IMAP (it is deleted and
-    // re-created by the next sync in its new mailbox), which is exactly what the
-    // existing 移动/归档 flow does; other transports only re-file locally.
+    // Server linkage. The local role re-files instantly and the cloud move is
+    // queued behind the response, exactly like `move_message` — the UI never
+    // waits on the round-trip.
     let mut moved = String::new();
     if level == crate::classifier::LOW && !in_junk {
-        let out = relocate_locked(state.inner(), &account, &message, "spam").await?;
-        moved = out.get("movedTo").and_then(|v| v.as_str()).unwrap_or("spam").to_string();
+        relocate_local(state.inner(), &message, "spam")?;
+        moved = "spam".to_string();
     } else if level == crate::classifier::HIGH && in_junk {
-        let out = relocate_locked(state.inner(), &account, &message, "inbox").await?;
-        moved = out.get("movedTo").and_then(|v| v.as_str()).unwrap_or("inbox").to_string();
+        relocate_local(state.inner(), &message, "inbox")?;
+        moved = "inbox".to_string();
     } else if level == crate::classifier::LOW {
         push_seen(state.inner(), &account, &message).await;
+    }
+
+    if !moved.is_empty() {
+        let inner = state.inner().clone();
+        let account = account.clone();
+        let message = message.clone();
+        let role = moved.clone();
+        tokio::spawn(async move {
+            if let Err(err) = push_move_to_cloud(&inner, &account, &message, &role).await {
+                crate::trace::log(&format!(
+                    "priority | {} 后台移动同步失败（本地已归档）: {}",
+                    message.id,
+                    err.message
+                ));
+            }
+        });
     }
 
     Ok(json!({
@@ -4349,6 +4597,7 @@ mod wire_args {
             "get_thread" => parse::<ThreadRef>(wrapped("params")?, command),
             "set_flags" => parse::<FlagsPatch>(wrapped("body")?, command),
             "move_message" => parse::<MoveRequest>(wrapped("body")?, command),
+            "delete_message" => parse::<DeleteRequest>(wrapped("body")?, command),
             "send_mail" => parse::<SendRequest>(wrapped("body")?, command),
             "schedule_mail" => {
                 let body = wrapped("body")?;

@@ -199,6 +199,7 @@ pub fn run() {
             api::get_thread,
             api::set_flags,
             api::move_message,
+            api::delete_message,
             api::send_mail,
             api::schedule_mail,
             api::discover_mail_config,

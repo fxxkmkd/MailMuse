@@ -1066,7 +1066,16 @@ fn persist(
             row.flagged_updated_at = flagged_updated_at;
             // The message may have been filed into this folder by another
             // client; the role has to follow or the sidebar counts it wrongly.
-            row.folder_role = role.to_string();
+            // Archive is the exception: Gmail's archived mail is EXPUNGE'd from
+            // INBOX but its local row keeps `mailbox = INBOX`. A stale flags-only
+            // INBOX refresh landing after the archive must NOT flip it back to
+            // inbox — that is exactly what used to empty the 归档 view a minute
+            // later. `relocate_local` is the only path that clears the marker.
+            if !(row.folder_role.eq_ignore_ascii_case("archive")
+                && role.eq_ignore_ascii_case("inbox"))
+            {
+                row.folder_role = role.to_string();
+            }
             // …and if that folder is junk, an auto-scored row follows it down.
             // A manual verdict is the user's, not the server's, so it stays.
             if junk_folder && row.priority_source == "auto" {

@@ -1036,6 +1036,29 @@ pub fn move_message(
     })
 }
 
+/// Remove one message from its current mailbox without moving it anywhere:
+/// `+FLAGS (\Deleted)` then `EXPUNGE`. This is exactly what "archive" means on
+/// providers with no dedicated Archive folder (Gmail): the mail leaves INBOX
+/// but stays reachable under `[Gmail]/All Mail`, so the local row keeps living
+/// with `folder_role = "archive"` instead of being deleted and re-created.
+pub fn remove_from_mailbox(
+    acc: &Account,
+    cred: &Credential,
+    mailbox: &str,
+    uid: u32,
+) -> Result<(), String> {
+    with_session(acc, cred, |session| {
+        session
+            .select(mailbox)
+            .map_err(|e| format!("打开文件夹失败: {e}"))?;
+        session
+            .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
+            .map_err(|e| format!("标记删除失败: {e}"))?;
+        let _ = session.expunge();
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
