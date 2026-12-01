@@ -1911,17 +1911,20 @@ function attachmentChip(a, messageId, index) {
   const size = esc(fmtSize(a.size));
   // Under Tauri there is no HTTP file stream: the chip carries the message id
   // + index and the click handler fetches base64 through `get_attachment`.
-  const key = `${esc(messageId)}::${index}`;
+  // The id itself already contains `::` separators (`account::mailbox::uid`),
+  // so message id and index travel in two attributes instead of one joined
+  // key — splitting on `::` would slice the id in half.
+  const att = `data-att="${esc(messageId)}" data-att-index="${index}"`;
   if (canPreview(a.mime)) {
     const thumb =
       String(a.mime).startsWith('image/') && a.size < 8_000_000
         ? `<span class="att-glyph">${icon('attach')}</span>`
         : `<span class="att-glyph">${icon(String(a.mime) === 'application/pdf' ? 'doc' : 'attach')}</span>`;
-    return `<button class="attachment previewable" data-att="${key}" data-name="${label}" data-size="${size}" data-mime="${esc(a.mime)}" title="点击预览">
+    return `<button class="attachment previewable" ${att} data-name="${label}" data-size="${size}" data-mime="${esc(a.mime)}" title="点击预览">
       ${thumb}<span class="att-name">${label}</span><span class="size">${size}</span>
     </button>`;
   }
-  return `<button class="attachment" data-att="${key}" data-name="${label}" data-size="${size}" data-mime="${esc(a.mime)}" title="${esc(a.mime)} · ${size}（点击保存）">
+  return `<button class="attachment" ${att} data-name="${label}" data-size="${size}" data-mime="${esc(a.mime)}" title="${esc(a.mime)} · ${size}（点击保存）">
     ${icon('attach')}<span class="att-name">${label}</span><span class="size">${size}</span><span class="att-dl">${icon('download')}</span>
   </button>`;
 }
@@ -1941,11 +1944,9 @@ function closeLightbox() {
   }
 }
 
-async function openAttachment(key, name, size, mime) {
+async function openAttachment(messageId, index, name, size, mime) {
   const box = $('#lightbox');
   const stage = $('#lightbox-stage');
-  const [messageId, indexStr] = String(key).split('::');
-  const index = Number(indexStr) || 0;
   $('#lightbox-name').textContent = name || '附件';
   $('#lightbox-size').textContent = size || '';
   stage.innerHTML = '<div class="lightbox-loading">正在载入…</div>';
@@ -2069,9 +2070,7 @@ async function saveAttachmentToDisk(messageId, index, name) {
 }
 
 /** Open an attachment with the system default program (Tauri), else save. */
-async function openAttachmentExternal(key, name, size, mime) {
-  const [messageId, indexStr] = String(key).split('::');
-  const index = Number(indexStr) || 0;
+async function openAttachmentExternal(messageId, index, name, size, mime) {
   if (isTauri) {
     try {
       await api('/mail/attachment/open', { query: { messageId, index } });
@@ -5456,11 +5455,12 @@ function bindEvents() {
     if (chip) {
       event.preventDefault();
       const mime = chip.dataset.mime || '';
+      const index = Number(chip.dataset.attIndex) || 0;
       if (!canPreview(mime)) {
         // Open with the system default program (Tauri) or save (browser).
-        openAttachmentExternal(chip.dataset.att, chip.dataset.name, chip.dataset.size, mime);
+        openAttachmentExternal(chip.dataset.att, index, chip.dataset.name, chip.dataset.size, mime);
       } else {
-        openAttachment(chip.dataset.att, chip.dataset.name, chip.dataset.size, mime);
+        openAttachment(chip.dataset.att, index, chip.dataset.name, chip.dataset.size, mime);
       }
       return;
     }
@@ -5522,7 +5522,7 @@ function bindEvents() {
   $('#hub-list').addEventListener('click', (event) => {
     const item = event.target.closest('[data-hub-att]');
     if (!item) return;
-    openAttachment(item.dataset.hubAtt, item.dataset.name, item.dataset.size, item.dataset.mime);
+    openAttachment(item.dataset.hubAtt, Number(item.dataset.hubIndex) || 0, item.dataset.name, item.dataset.size, item.dataset.mime);
   });
   $('#btn-contacts').addEventListener('click', openContacts);
   $('#btn-contacts-close').addEventListener('click', closeContacts);
@@ -5940,7 +5940,7 @@ function renderHub(data) {
   list.innerHTML = items
     .map((a) => {
       const sender = a.from?.name || a.from?.email || '';
-      return `<button class="hub-item" data-hub-att="${esc(`${a.messageId}::${a.index}`)}"
+      return `<button class="hub-item" data-hub-att="${esc(a.messageId)}" data-hub-index="${a.index}"
         data-name="${esc(a.filename)}" data-size="${esc(fmtSize(a.size))}" data-mime="${esc(a.mime)}"
         title="${esc(a.subject)}">
         <span class="hub-glyph">${icon(hubIcon(a.mime))}</span>
