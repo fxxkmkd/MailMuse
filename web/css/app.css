@@ -1738,6 +1738,33 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
 }
 .mini-btn.solid:hover { background: var(--accent-hover); color: var(--on-accent); }
 
+/* per-account signature + send-as alias editor (compose settings) */
+.sign-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; margin: 4px 0 18px; }
+.sign-row {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 14px; border-radius: var(--radius-sm);
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.sign-head {
+  font-size: 13px; font-weight: 600; color: var(--text);
+  display: flex; align-items: center; gap: 8px;
+}
+.sign-head::before {
+  content: ''; flex: none; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--accent);
+}
+.sign-area, .sign-alias {
+  width: 100%; padding: 9px 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); outline: 0; font-size: 13px; color: var(--text);
+}
+.sign-area { resize: vertical; min-height: 64px; line-height: 1.55; }
+.sign-alias { font-size: 12.5px; }
+.sign-area:focus, .sign-alias:focus {
+  border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.sign-row .mini-btn { align-self: flex-end; }
+
 /* auto-discovery result panel */
 .discover-box {
   border-radius: var(--radius-sm);

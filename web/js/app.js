@@ -3963,21 +3963,6 @@ function renderAccountSettings(body) {
       )
       .join('') || '<div class="notice">还没有账号。下面可以用 OAuth 或 IMAP 授权码登录。</div>'}
 
-    <h4>签名与发信别名</h4>
-    <p class="sub" style="margin-top:0">签名按账号保存，写新邮件时自动插到正文末尾（引用历史之前）。别名必须是该邮箱服务商允许你使用的发信地址，否则服务器会拒信。</p>
-    <div class="sign-grid">
-      ${state.accounts
-        .map(
-          (a) => `<div class="sign-row" data-sign-account="${esc(a.id)}">
-            <div class="sign-head">${esc(a.email)}</div>
-            <textarea class="sign-area" rows="3" placeholder="例如：&#10;张伟 · 产品部&#10;668666.xyz">${esc(a.signature || '')}</textarea>
-            <input class="sign-alias" placeholder="别名，逗号分隔：support@example.com, admin@example.com" value="${esc((a.aliases || []).join(', '))}">
-            <button class="mini-btn solid" data-sign-save="${esc(a.id)}">保存</button>
-          </div>`,
-        )
-        .join('') || '<div class="notice">添加账号后可以在这里配置签名与别名。</div>'}
-    </div>
-
     <h4>OAuth 一键登录</h4>
     <p class="sub" style="margin-top:0">已内置可用的公开客户端通道（Thunderbird 的桌面端 Client ID），<strong>装好就能直接点下面的按钮登录</strong>，不需要先创建 Google Cloud 项目或 Azure 应用。想把邮件授权记在自己的应用名下时，再填下方的 Client ID 覆盖内置通道；凭据只存在本机 data/settings.json。</p>
     <div class="grid-2">
@@ -4490,7 +4475,6 @@ function renderVoiceSettings(body) {
 
 function renderComposeSettings(body) {
   const cfg = state.settings?.compose || {};
-  const accountSig = currentAccount()?.signature || '';
   body.innerHTML = `
     <h3>写信</h3>
     <p class="sub">这里的签名会以纯文本存进本机 settings.json，插入正文时逐行转成 HTML——粘进来的标签不会变成脚本。</p>
@@ -4504,8 +4488,24 @@ function renderComposeSettings(body) {
     <div class="row-flex" style="gap:8px;margin:4px 0 18px">
       <button class="btn-primary" data-compose-action="save-signature">${icon('check')}保存签名</button>
       <button class="btn-secondary" data-compose-action="insert-signature-now">插入到当前邮件</button>
-      <span class="sub" style="margin:0">${accountSig ? `账号签名：${esc(accountSig.split('\n')[0])}` : '账号未单独设置签名'}</span>
     </div>
+
+    <h4>账号独立签名与发信别名</h4>
+    <p class="sub" style="margin-top:0">按账号单独保存，写新邮件时自动插到正文末尾（引用历史之前），并可在写信窗口的「发件人」里切换。留空则沿用上方全局默认签名。别名必须是该邮箱服务商允许你使用的发信地址，否则服务器会拒信。</p>
+    ${state.accounts.length
+      ? `<div class="sign-grid">
+          ${state.accounts
+            .map(
+              (a) => `<div class="sign-row" data-sign-account="${esc(a.id)}">
+                <div class="sign-head">${esc(a.email)}</div>
+                <textarea class="sign-area" rows="3" placeholder="留空则沿用上方全局默认签名，例如：&#10;张伟 · 产品部&#10;668666.xyz">${esc(a.signature || '')}</textarea>
+                <input class="sign-alias" placeholder="发信别名，逗号分隔：support@668666.xyz, admin@668666.xyz" value="${esc((a.aliases || []).join(', '))}">
+                <button class="mini-btn solid" data-sign-save="${esc(a.id)}">保存</button>
+              </div>`,
+            )
+            .join('')}
+        </div>`
+      : '<div class="notice">添加邮箱账号后可在此单独配置签名与别名。</div>'}
 
     <h4>编辑器</h4>
     <label class="switch"><input type="checkbox" id="compose-format-bar" ${cfg.formatBar !== false ? 'checked' : ''}><span class="track"></span>
