@@ -1349,6 +1349,7 @@ function renderList() {
           </div>
         </div>
         <div class="row-side">
+          ${t.otp ? `<button class="row-otp" data-copy-otp="${esc(t.otp)}" title="复制验证码 ${esc(t.otp)}">复制：${esc(t.otp)}</button>` : ''}
           <span class="date">${esc(fmtDate(t.lastDate))}</span>
           <span class="row-icons">
             ${t.hasAttachments ? `<span class="attach-badge" title="含附件">${icon('attach')}</span>` : ''}
@@ -1524,6 +1525,24 @@ function renderThread() {
     </div>
     ${labels.length ? `<div class="thread-labels">${labels.join('')}</div>` : ''}`;
 
+  // Reader tools: the code the user came for, and the way out of the list.
+  const tools = [];
+  if (lastMsg?.otp) {
+    tools.push(`<div class="otp-card">
+      <div><div class="otp-label">验证码</div><div class="otp-code">${esc(lastMsg.otp)}</div></div>
+      <button data-copy-otp="${esc(lastMsg.otp)}">复制</button>
+    </div>`);
+  }
+  const unsub = lastMsg?.unsubscribe;
+  if (unsub && (unsub.url || unsub.mailto)) {
+    tools.push(`<button class="unsub-btn" data-unsub="1" title="使用发件人提供的退订方式">${icon('close')}退订此邮件列表</button>`);
+  }
+  const toolsHost = $('#thread-tools');
+  if (toolsHost) {
+    toolsHost.hidden = !tools.length;
+    toolsHost.innerHTML = tools.join('');
+  }
+
   $('#thread-messages').innerHTML = t.messages
     .map((m, index) => {
       const expanded = index === t.messages.length - 1 || t.messages.length === 1;
@@ -1568,6 +1587,154 @@ function renderImageBanner(t, blockedCount) {
     </span>`;
 }
 
+/* ------------------------------------------- verification codes & quotes */
+
+/** Put a one-time code on the clipboard and say so. */
+async function copyCode(code) {
+  const text = String(code || '').trim();
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(`已复制验证码 ${text}`);
+  } catch {
+    // `navigator.clipboard` needs a secure context; the webview has one, but a
+    // browser preview over file:// may not. Fall back to the old selection
+    // trick so the button still works there.
+    const scratch = document.createElement('textarea');
+    scratch.value = text;
+    scratch.setAttribute('readonly', '');
+    scratch.style.position = 'fixed';
+    scratch.style.opacity = '0';
+    document.body.appendChild(scratch);
+    scratch.select();
+    let copied = false;
+    try {
+      copied = document.execCommand('copy');
+    } catch {
+      copied = false;
+    }
+    scratch.remove();
+    toast(copied ? `已复制验证码 ${text}` : '复制失败，请手动选择', copied ? 'ok' : 'error');
+  }
+}
+
+/** Roots that open a quoted reply in the HTML mail clients produce. */
+const QUOTE_ROOT = 'blockquote,.gmail_quote,.moz-cite-prefix,.yahoo_quoted,#divRplyFwdMsg,.protonmail_quote';
+
+/**
+ * Split an HTML body into (this message, quoted history).
+ *
+ * Parsing rather than regex-slicing: cutting the string at `<blockquote` leaves
+ * the outer `<div>`s unbalanced, and the browser then re-parents the visible
+ * part. DOM surgery keeps both halves individually well formed.
+ */
+function splitHtmlQuote(html) {
+  const src = String(html || '');
+  if (!src) return null;
+  let doc;
+  try {
+    doc = new DOMParser().parseFromString(src, 'text/html');
+  } catch {
+    return null;
+  }
+  const node = doc.body?.querySelector(QUOTE_ROOT);
+  if (!node) return null;
+  const quoted = node.outerHTML;
+  const clone = doc.body.cloneNode(true);
+  const target = clone.querySelector(QUOTE_ROOT);
+  if (!target) return null;
+  target.remove();
+  const head = clone.innerHTML.trim();
+  // A quote that is the whole body must stay visible: folding it away would
+  // hide the only content the message has.
+  if (!head || quoted.length < 40) return null;
+  return { head, quoted };
+}
+
+/** Same split for a plain-text body. */
+function splitTextQuote(text) {
+  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const next = (lines[i + 1] || '').trim().toLowerCase();
+    const quote =
+      line.startsWith('>') ||
+      line.includes('—— 原邮件 ——') ||
+      line.includes('-----原始邮件-----') ||
+      ((line.toLowerCase().startsWith('on ') || line.startsWith('在 ')) && line.toLowerCase().endsWith('wrote:')) ||
+      line.endsWith('写道：') ||
+      line.endsWith('写道:') ||
+      (/^(-{4,}|_{4,}|={4,})$/.test(line) && line.length >= 10) ||
+      ((line.toLowerCase().startsWith('发件人:') || line.toLowerCase().startsWith('发件人：') || line.toLowerCase().startsWith('from:')) &&
+        (next.startsWith('发送时间') || next.startsWith('时间') || next.startsWith('date:') || next.startsWith('sent:')));
+    if (quote) {
+      const head = lines.slice(0, i).join('\n').trim();
+      const quoted = lines.slice(i).join('\n').trim();
+      if (head && quoted) return { head, quoted };
+      return null;
+    }
+  }
+  return null;
+}
+
+/** Quoted halves kept out of the DOM until the user asks for them, keyed by
+ *  message id (a message is rendered exactly once per thread view). */
+const pendingQuotes = new Map();
+
+function quoteToggleHtml(key) {
+  return `<button class="quote-toggle" data-quote="${esc(key)}" aria-expanded="false">••• 显示引用内容</button>
+    <div class="quote-block" data-quote-body="${esc(key)}" hidden></div>`;
+}
+
+/** Expand or collapse one folded quote. The body is built the first time it is
+ *  opened, so a thread of ten replies does not pay for ten hidden iframes. */
+function toggleQuoteBlock(button) {
+  const key = button.dataset.quote;
+  const block = $$('[data-quote-body]').find((node) => node.dataset.quoteBody === key);
+  const saved = pendingQuotes.get(key);
+  if (!block || !saved) return;
+  const open = block.hidden;
+  if (open && block.dataset.filled !== '1') {
+    block.innerHTML = saved.html
+      ? `<iframe class="email-frame" sandbox="allow-same-origin" title="引用的历史邮件" srcdoc="${esc(emailDocument(saved.quoted, { blockRemote: saved.blockRemote }))}"></iframe>`
+      : `<div class="email-text quote-text">${esc(saved.quoted)}</div>`;
+    block.dataset.filled = '1';
+    if (saved.html) requestAnimationFrame(() => $$('iframe.email-frame', block).forEach(fitEmailFrame));
+  }
+  block.hidden = !open;
+  button.setAttribute('aria-expanded', String(open));
+  button.textContent = open ? '••• 收起引用内容' : '••• 显示引用内容';
+}
+
+/** Leave a mailing list through the sender's own `List-Unsubscribe` route. */
+async function unsubscribeCurrent() {
+  const last = state.thread?.messages?.at(-1);
+  const unsub = last?.unsubscribe;
+  const target = unsub?.url || unsub?.mailto;
+  if (!target) return;
+  const who = last.from?.name || last.from?.email || '该发件人';
+  const answer = await askConfirm(`确定要退订「${who}」的邮件列表吗？`, { title: '退订邮件列表' });
+  if (!answer) return;
+  if (unsub.url) {
+    const opened = await openExternal(unsub.url);
+    if (opened) {
+      toast('已在浏览器打开退订页面');
+    } else {
+      toast(`没能打开浏览器，退订链接：${unsub.url}`, 'error', 9000);
+    }
+    return;
+  }
+  // A mailto unsubscribe is just a message: pre-fill it and let the user send.
+  openCompose({ mode: 'new' });
+  chipsSet('to', [unsub.mailto]);
+  chipsRender('to');
+  $('#compose-subject').value = 'unsubscribe';
+  const editor = composeEditor();
+  if (editor) editor.innerHTML = `<div>unsubscribe</div>${state.compose.signatureHtml || ''}`;
+  toast('已填好退订邮件，确认后发送');
+}
+
 function messageCard(m, expanded, { blockRemote = false } = {}) {
   const fromMe = m.from?.email === currentAccount()?.email;
   const toLine = (m.to || []).map((a) => a.name || a.email).join('、');
@@ -1580,9 +1747,17 @@ function messageCard(m, expanded, { blockRemote = false } = {}) {
     : person
       ? `<button class="contact-tag" data-contact-email="${esc(person.email)}" title="点击修改分组">${esc(person.group)}</button>`
       : `<button class="mini-btn contact-save" data-contact-email="${esc(m.from?.email || '')}" title="存为联系人">+ 存为联系人</button>`;
-  const body = m.html
-    ? `<iframe class="email-frame" sandbox="allow-same-origin" title="邮件正文" data-msg-frame="${esc(m.id)}" srcdoc="${esc(emailDocument(m.html, { blockRemote }))}"></iframe>`
-    : `<div class="email-text">${esc(m.text)}</div>`;
+  // Quoted history is folded by default: the newest reply is what the reader
+  // opened, and a ten-message thread otherwise opens on a wall of old text.
+  const split = m.html ? splitHtmlQuote(m.html) : splitTextQuote(m.text);
+  const visible = split ? split.head : m.html || m.text;
+  let body = m.html
+    ? `<iframe class="email-frame" sandbox="allow-same-origin" title="邮件正文" data-msg-frame="${esc(m.id)}" srcdoc="${esc(emailDocument(visible, { blockRemote }))}"></iframe>`
+    : `<div class="email-text">${esc(visible)}</div>`;
+  if (split) {
+    pendingQuotes.set(m.id, { quoted: split.quoted, html: Boolean(m.html), blockRemote });
+    body += quoteToggleHtml(m.id);
+  }
   return `<article class="message-card ${expanded ? 'expanded' : ''}" data-message="${esc(m.id)}">
     <header class="message-head">
       <span class="avatar" style="background:${colorFor(m.from?.email || '')};width:34px;height:34px;font-size:12.5px">${esc(initials(m.from?.name, m.from?.email))}</span>
@@ -2416,7 +2591,9 @@ function defaultSignature() {
 function signatureHtml(text) {
   const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
   const body = lines.map((line) => (line.trim() ? `<div>${esc(line)}</div>` : '<div><br></div>')).join('');
-  return `<div class="mm-sign">${body}</div>`;
+  // The `-- ` line is the convention every mail client understands as "the
+  // signature starts here"; quoting code then drops it in one piece.
+  return `<div class="mm-sign"><div class="mm-sig-sep">-- </div>${body}</div>`;
 }
 
 function buildQuote(last) {
@@ -2598,21 +2775,31 @@ function renderComposeFrom(preferredId) {
     return;
   }
   select.disabled = false;
+  // Each account contributes its primary address plus one entry per alias.
+  // The value carries both, so the change handler can tell them apart without
+  // a second lookup table that could drift from the option list.
   select.innerHTML = accounts
     .map((acc) => {
       const label =
         acc.displayName && acc.displayName !== acc.email
           ? `${acc.displayName} <${acc.email}>`
           : acc.email;
-      return `<option value="${esc(acc.id)}">${esc(label)}</option>`;
+      const primary = `<option value="${esc(acc.id)}">${esc(label)}</option>`;
+      const extra = (acc.aliases || [])
+        .map((alias) => `<option value="${esc(acc.id)}#${esc(alias)}">${esc(alias)}（别名）</option>`)
+        .join('');
+      return primary + extra;
     })
     .join('');
   const chosen =
     accounts.find((acc) => acc.id === preferredId) ||
     accounts.find((acc) => acc.id === state.accountId) ||
     accounts[0];
-  select.value = chosen.id;
+  const alias = state.compose?.fromAlias || '';
+  const valid = (chosen.aliases || []).includes(alias);
+  select.value = valid ? `${chosen.id}#${alias}` : chosen.id;
   state.compose.accountId = chosen.id;
+  state.compose.fromAlias = valid ? alias : '';
 }
 
 function composeAccount() {
@@ -2847,6 +3034,9 @@ function composePayload(account, { to, cc, bcc, attachments }) {
   const last = state.compose?.thread?.messages?.[state.compose.thread.messages.length - 1];
   return {
     accountId: account.id,
+    // Send as the alias when one is picked; the backend drops it unless the
+    // address is really on this account's list.
+    from: state.compose?.fromAlias || null,
     to,
     cc,
     bcc,
@@ -2870,6 +3060,145 @@ async function uploadComposeFiles() {
   );
 }
 
+/** Everything the composer holds, so a cancelled send can put it all back. */
+function composeSnapshot() {
+  const editor = composeEditor();
+  return {
+    mode: state.compose?.mode || 'new',
+    thread: state.compose?.thread || null,
+    accountId: state.compose?.accountId || null,
+    fromAlias: state.compose?.fromAlias || '',
+    to: recipientList('to'),
+    cc: recipientList('cc'),
+    bcc: recipientList('bcc'),
+    subject: $('#compose-subject')?.value || '',
+    html: editor ? editor.innerHTML : '',
+    files: [...(state.compose?.files || [])],
+    quoteHtml: state.compose?.quoteHtml || '',
+    signatureHtml: state.compose?.signatureHtml || '',
+  };
+}
+
+function restoreCompose(snap) {
+  openCompose({ mode: snap.mode, thread: snap.thread });
+  chipsSet('to', snap.to);
+  chipsSet('cc', snap.cc);
+  chipsSet('bcc', snap.bcc);
+  $('#compose-cc-row').hidden = !snap.cc.length;
+  $('#compose-bcc-row').hidden = !snap.bcc.length;
+  $('#btn-compose-cc').textContent = $('#compose-cc-row').hidden ? '抄送 / 密送' : '收起抄送';
+  $('#compose-subject').value = snap.subject;
+  const editor = composeEditor();
+  if (editor) editor.innerHTML = snap.html;
+  state.compose.files = snap.files;
+  state.compose.quoteHtml = snap.quoteHtml;
+  state.compose.signatureHtml = snap.signatureHtml;
+  state.compose.accountId = snap.accountId;
+  state.compose.fromAlias = snap.fromAlias;
+  renderComposeFrom(snap.accountId);
+  renderComposeFiles();
+}
+
+/** Does the text promise an attachment it does not have? */
+const ATTACHMENT_WORDS = ['附件', '附上', '请查收', '见附件', 'attachment', 'attached', 'enclosed'];
+
+function mentionsAttachment(text) {
+  const lower = String(text || '').toLowerCase();
+  return ATTACHMENT_WORDS.some((word) => lower.includes(word));
+}
+
+/** Two-button confirmation inside the composer. Resolves to 'send', 'later' or
+ *  null (dismissed) — `window.confirm` cannot offer "去添加附件". */
+function composeConfirm(text) {
+  const host = $('#compose-confirm');
+  if (!host) return Promise.resolve(null);
+  $('#cc-text').textContent = text;
+  host.hidden = false;
+  return new Promise((resolve) => {
+    const done = (answer) => {
+      host.hidden = true;
+      $('#cc-ok').removeEventListener('click', onOk);
+      $('#cc-alt').removeEventListener('click', onAlt);
+      host.removeEventListener('click', onBackdrop);
+      document.removeEventListener('keydown', onKey);
+      resolve(answer);
+    };
+    const onOk = () => done('send');
+    const onAlt = () => done('later');
+    const onBackdrop = (event) => {
+      if (event.target === host) done(null);
+    };
+    const onKey = (event) => {
+      if (event.key === 'Escape') done(null);
+    };
+    $('#cc-ok').addEventListener('click', onOk);
+    $('#cc-alt').addEventListener('click', onAlt);
+    host.addEventListener('click', onBackdrop);
+    document.addEventListener('keydown', onKey);
+  });
+}
+
+/* ---------------------------------------------------------- undo send ---- */
+
+const UNDO_SECONDS = 5;
+/** The queued send: cleared either by the timer or by 撤销. */
+let undoPending = null;
+
+function startUndoSend(snap, payload) {
+  const host = $('#undo-toast');
+  const bar = $('#undo-bar');
+  if (!host || !bar) {
+    // No toast host: send immediately rather than swallow the mail.
+    api('/mail/send', { method: 'POST', body: payload })
+      .then(() => toast('已发送'))
+      .catch((err) => toast(err.message, 'error', 6000));
+    return;
+  }
+  $('#undo-label').textContent = '邮件正在发送…';
+  host.hidden = false;
+  // Restart the bar from full width on every send. The reflow (`offsetWidth`)
+  // is what makes the transition run again instead of being ignored as a
+  // no-op change.
+  bar.style.transition = 'none';
+  bar.style.transform = 'scaleX(1)';
+  void bar.offsetWidth;
+  bar.style.transition = `transform ${UNDO_SECONDS}s linear`;
+  bar.style.transform = 'scaleX(0)';
+
+  const timer = setTimeout(() => {
+    void deliverUndoSend();
+  }, UNDO_SECONDS * 1000);
+  undoPending = { timer, snap, payload };
+}
+
+async function deliverUndoSend() {
+  const pending = undoPending;
+  if (!pending) return;
+  undoPending = null;
+  clearTimeout(pending.timer);
+  $('#undo-toast').hidden = true;
+  try {
+    await api('/mail/send', { method: 'POST', body: pending.payload });
+    toast('已发送');
+    if (state.activeId) openThread(state.activeId, { silent: true });
+  } catch (err) {
+    toast(err.message, 'error', 6000);
+    // The mail never left: hand the text back instead of losing it.
+    restoreCompose(pending.snap);
+    $('#compose-status').textContent = '发送失败';
+  }
+}
+
+function cancelUndoSend() {
+  const pending = undoPending;
+  if (!pending) return;
+  undoPending = null;
+  clearTimeout(pending.timer);
+  $('#undo-toast').hidden = true;
+  restoreCompose(pending.snap);
+  toast('已撤销，邮件回到编辑中');
+}
+
 async function sendMail() {
   const account = composeAccount();
   if (!account) {
@@ -2891,17 +3220,34 @@ async function sendMail() {
     return;
   }
 
+  // "见附件" with nothing attached is the single most common mail mistake.
+  const files = state.compose.files || [];
+  if (!files.length) {
+    // Strip the quote and the signature first: a forwarded mail almost always
+    // contains the word 附件 in the history, and that is not this message.
+    const clone = editor.cloneNode(true);
+    clone.querySelectorAll('.mm-quote, .mm-sign').forEach((node) => node.remove());
+    if (mentionsAttachment(clone.textContent || '')) {
+      const answer = await composeConfirm('正文中似乎提到了附件，但尚未添加文件，确定直接发送吗？');
+      if (answer === null || answer === 'later') {
+        if (answer === 'later') $('#btn-compose-attach').focus();
+        return;
+      }
+    }
+  }
+
   const btn = $('#btn-send');
   btn.disabled = true;
   try {
-    const files = state.compose.files || [];
     $('#compose-status').textContent = files.length ? `正在处理 ${files.length} 个附件…` : '正在发送…';
     const attachments = await uploadComposeFiles();
-    $('#compose-status').textContent = '正在发送…';
-    await api('/mail/send', { method: 'POST', body: composePayload(account, { to, cc, bcc, attachments }) });
-    toast('已发送');
+    const snap = composeSnapshot();
+    const payload = composePayload(account, { to, cc, bcc, attachments });
+    $('#compose-status').textContent = '';
     resetCompose();
-    if (state.activeId) openThread(state.activeId, { silent: true });
+    // The network call waits out the undo window; the composer is already
+    // closed, which is what makes "send" feel instant.
+    startUndoSend(snap, payload);
   } catch (err) {
     toast(err.message, 'error', 6000);
     $('#compose-status').textContent = '发送失败';
@@ -3262,6 +3608,8 @@ function bindComposeEvents() {
   });
 
   $('#btn-send').addEventListener('click', sendMail);
+  // Undo send: the only control on the queue toast.
+  $('#undo-cancel').addEventListener('click', cancelUndoSend);
   $('#btn-send-menu').addEventListener('click', () => toggleComposePop('#send-menu'));
   $('#btn-compose-discard').addEventListener('click', discardCompose);
   $('#btn-format-toggle').addEventListener('click', toggleFormatBar);
@@ -3291,7 +3639,11 @@ function bindComposeEvents() {
 
   // The sender picker is rebuilt on every compose open; keep the selection.
   $('#compose-from').addEventListener('change', (event) => {
-    if (state.compose) state.compose.accountId = event.target.value || null;
+    if (!state.compose) return;
+    // `accountId#alias` for an alias entry, plain `accountId` for the primary.
+    const [id, alias] = String(event.target.value || '').split('#');
+    state.compose.accountId = id || null;
+    state.compose.fromAlias = alias || '';
   });
 
   // Formatting. `mousedown` is cancelled on the format buttons so the editor
@@ -3496,6 +3848,21 @@ function renderAccountSettings(body) {
       </div>`,
       )
       .join('') || '<div class="notice">还没有账号。下面可以用 OAuth 或 IMAP 授权码登录。</div>'}
+
+    <h4>签名与发信别名</h4>
+    <p class="sub" style="margin-top:0">签名按账号保存，写新邮件时自动插到正文末尾（引用历史之前）。别名必须是该邮箱服务商允许你使用的发信地址，否则服务器会拒信。</p>
+    <div class="sign-grid">
+      ${state.accounts
+        .map(
+          (a) => `<div class="sign-row" data-sign-account="${esc(a.id)}">
+            <div class="sign-head">${esc(a.email)}</div>
+            <textarea class="sign-area" rows="3" placeholder="例如：&#10;张伟 · 产品部&#10;668666.xyz">${esc(a.signature || '')}</textarea>
+            <input class="sign-alias" placeholder="别名，逗号分隔：support@example.com, admin@example.com" value="${esc((a.aliases || []).join(', '))}">
+            <button class="mini-btn solid" data-sign-save="${esc(a.id)}">保存</button>
+          </div>`,
+        )
+        .join('') || '<div class="notice">添加账号后可以在这里配置签名与别名。</div>'}
+    </div>
 
     <h4>OAuth 一键登录</h4>
     <p class="sub" style="margin-top:0">已内置可用的公开客户端通道（Thunderbird 的桌面端 Client ID），<strong>装好就能直接点下面的按钮登录</strong>，不需要先创建 Google Cloud 项目或 Azure 应用。想把邮件授权记在自己的应用名下时，再填下方的 Client ID 覆盖内置通道；凭据只存在本机 data/settings.json。</p>
@@ -4804,6 +5171,14 @@ function bindEvents() {
   });
 
   $('#thread-list').addEventListener('click', async (event) => {
+    // The 验证码 chip sits inside the row; copying must not open the mail.
+    const otpChip = event.target.closest('[data-copy-otp]');
+    if (otpChip) {
+      event.stopPropagation();
+      event.preventDefault();
+      await copyCode(otpChip.dataset.copyOtp);
+      return;
+    }
     const star = event.target.closest('[data-star]');
     if (star) {
       event.stopPropagation();
@@ -5025,6 +5400,21 @@ function bindEvents() {
 
   /* ------------------------------------------------- contacts & priority */
 
+  $('#btn-attachments').addEventListener('click', openHub);
+  $('#btn-hub-close').addEventListener('click', closeHub);
+  $('#hub-modal').addEventListener('click', (event) => {
+    if (event.target.id === 'hub-modal') closeHub();
+  });
+  $('#hub-query').addEventListener('input', (event) => {
+    const value = event.target.value;
+    clearTimeout(hubTimer);
+    hubTimer = setTimeout(() => loadHub(value), 220);
+  });
+  $('#hub-list').addEventListener('click', (event) => {
+    const item = event.target.closest('[data-hub-att]');
+    if (!item) return;
+    openAttachment(item.dataset.hubAtt, item.dataset.name, item.dataset.size, item.dataset.mime);
+  });
   $('#btn-contacts').addEventListener('click', openContacts);
   $('#btn-contacts-close').addEventListener('click', closeContacts);
   // Clicking the dimmed backdrop closes, clicking inside the card does not.
@@ -5077,6 +5467,25 @@ function bindEvents() {
     if (btn) applyContactGroup(btn.dataset.contactPick);
   });
   $('#contact-pop-cancel').addEventListener('click', closeContactPopover);
+  // 验证码 / 退订 live in the reader header strip.
+  $('#thread-tools').addEventListener('click', async (event) => {
+    const copy = event.target.closest('[data-copy-otp]');
+    if (copy) {
+      await copyCode(copy.dataset.copyOtp);
+      return;
+    }
+    if (event.target.closest('[data-unsub]')) await unsubscribeCurrent();
+  });
+
+  // Quoted history: injected on first open, then just toggled.
+  $('#thread-messages').addEventListener('click', (event) => {
+    const toggle = event.target.closest('[data-quote]');
+    if (!toggle) return;
+    event.preventDefault();
+    event.stopPropagation();
+    toggleQuoteBlock(toggle);
+  });
+
   $('#thread-messages').addEventListener('click', (event) => {
     const chip = event.target.closest('[data-contact-email]');
     if (!chip) return;
@@ -5367,6 +5776,98 @@ async function onAiPanelClick(event) {
 
 /* ------------------------------------------------------ settings handlers */
 
+/* ---------------------------------------------------------- attachment hub */
+
+/** Pending search debounce for the hub. */
+let hubTimer = 0;
+
+function hubIcon(mime) {
+  const type = String(mime || '').toLowerCase();
+  if (type.startsWith('image/')) return 'image';
+  if (type.startsWith('audio/')) return 'speaker';
+  if (type.includes('pdf') || type.includes('word') || type.includes('sheet') || type.includes('excel') || type.includes('presentation')) return 'doc';
+  return 'attach';
+}
+
+async function openHub() {
+  const modal = $('#hub-modal');
+  if (!modal) return;
+  modal.hidden = false;
+  const search = $('#hub-query');
+  if (search) search.value = '';
+  await loadHub('');
+  search?.focus();
+}
+
+function closeHub() {
+  const modal = $('#hub-modal');
+  if (modal) modal.hidden = true;
+}
+
+async function loadHub(query) {
+  const list = $('#hub-list');
+  if (list) list.innerHTML = '<div class="hub-empty">正在读取附件…</div>';
+  try {
+    const data = await api('/attachments/all', { query: { query: query || '', limit: 300 } });
+    renderHub(data);
+  } catch (err) {
+    if (list) list.innerHTML = `<div class="hub-empty">${esc(err.message)}</div>`;
+  }
+}
+
+function renderHub(data) {
+  const items = data?.attachments || [];
+  const meta = $('#hub-meta');
+  if (meta) {
+    meta.textContent = items.length
+      ? `${items.length} 个附件${data.total > items.length ? `（共 ${data.total} 个）` : ''}`
+      : '';
+  }
+  const list = $('#hub-list');
+  if (!list) return;
+  if (!items.length) {
+    list.innerHTML = '<div class="hub-empty">没有找到附件</div>';
+    return;
+  }
+  list.innerHTML = items
+    .map((a) => {
+      const sender = a.from?.name || a.from?.email || '';
+      return `<button class="hub-item" data-hub-att="${esc(`${a.messageId}::${a.index}`)}"
+        data-name="${esc(a.filename)}" data-size="${esc(fmtSize(a.size))}" data-mime="${esc(a.mime)}"
+        title="${esc(a.subject)}">
+        <span class="hub-glyph">${icon(hubIcon(a.mime))}</span>
+        <span class="hub-item-main">
+          <span class="hub-name">${esc(a.filename)}</span>
+          <span class="hub-sub">${esc(sender)} · ${esc(fmtDate(a.date))} · ${esc(a.subject)}</span>
+        </span>
+        <span class="hub-size">${esc(fmtSize(a.size))}</span>
+      </button>`;
+    })
+    .join('');
+}
+
+/** Persist the per-account signature and alias list from the settings form. */
+async function saveAccountIdentity(accountId) {
+  const row = document.querySelector(`[data-sign-account="${accountId}"]`);
+  if (!row) return;
+  const signature = row.querySelector('.sign-area')?.value ?? '';
+  const aliases = (row.querySelector('.sign-alias')?.value || '')
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  try {
+    const account = await api(`/accounts/${encodeURIComponent(accountId)}`, {
+      method: 'PATCH',
+      body: { signature, aliases },
+    });
+    const index = state.accounts.findIndex((a) => a.id === accountId);
+    if (index >= 0) state.accounts[index] = account;
+    toast(aliases.length ? `已保存签名与 ${aliases.length} 个别名` : '已保存签名');
+  } catch (err) {
+    toast(err.message, 'error', 5000);
+  }
+}
+
 function onSettingsClick(event) {
   const oauthBtn = event.target.closest('[data-oauth]');
   if (oauthBtn) {
@@ -5378,6 +5879,11 @@ function onSettingsClick(event) {
     state.discoveryPick = protoTab.dataset.proto;
     $$('[data-proto]').forEach((btn) => btn.classList.toggle('active', btn === protoTab));
     applyDiscovery(protoTab.dataset.proto);
+    return;
+  }
+  const signSave = event.target.closest('[data-sign-save]');
+  if (signSave) {
+    saveAccountIdentity(signSave.dataset.signSave);
     return;
   }
   const accAction = event.target.closest('[data-acc-action]')?.dataset.accAction;

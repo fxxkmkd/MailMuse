@@ -33,6 +33,12 @@ pub struct Parsed {
     /// `List-Unsubscribe` or `Precedence: bulk` was present. A cheap, extremely
     /// reliable "this is a broadcast" marker for the priority classifier.
     pub bulk: bool,
+    /// Raw `List-Unsubscribe` header, kept verbatim so the reader can offer the
+    /// unsubscribe button without re-reading the blob.
+    pub list_unsubscribe: String,
+    /// `List-Unsubscribe-Post: List-Unsubscribe=One-Click` — the sender accepts
+    /// a POST, which the UI must not pretend to send (it opens the page).
+    pub list_unsubscribe_post: bool,
     /// Original RFC 822 bytes. Kept for every message (not just those with
     /// attachments) so "下载原文" works and attachments can be sliced out later
     /// without a second IMAP round trip.
@@ -81,6 +87,8 @@ pub fn parse(raw: &[u8]) -> Parsed {
         attachments: vec![],
         size: raw.len() as u64,
         bulk: false,
+        list_unsubscribe: String::new(),
+        list_unsubscribe_post: false,
         raw: if raw.len() <= RAW_KEEP_LIMIT { Some(raw.to_vec()) } else { None },
     };
 
@@ -159,6 +167,11 @@ pub fn parse(raw: &[u8]) -> Parsed {
         attachments: bodies.attachments,
         size: raw.len() as u64,
         bulk,
+        list_unsubscribe: header("List-Unsubscribe").trim().to_string(),
+        list_unsubscribe_post: header("List-Unsubscribe-Post")
+            .trim()
+            .to_lowercase()
+            .contains("one-click"),
         raw: if raw.len() <= RAW_KEEP_LIMIT { Some(raw.to_vec()) } else { None },
     }
 }

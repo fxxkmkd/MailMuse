@@ -981,6 +981,26 @@ fn merge_flags(
 }
 
 
+/// Rows that share a `Message-ID` are one message seen through several
+/// folders. The inbox copy wins; then a copy that actually carries a body;
+/// then anything that is not junk/trash/drafts/sent.
+fn duplicate_score(role: &str, has_body: bool, has_attachments: bool) -> i32 {
+    let mut score = 0;
+    if has_body {
+        score += 2;
+    }
+    if has_attachments {
+        score += 1;
+    }
+    let role = role.to_ascii_lowercase();
+    if role == "inbox" {
+        score += 4;
+    } else if matches!(role.as_str(), "trash" | "spam" | "junk" | "drafts" | "sent" | "outbox") {
+        score -= 3;
+    }
+    score
+}
+
 fn persist(
     state: &AppState,
     account_id: &str,
@@ -1003,6 +1023,21 @@ fn persist(
     // actually needs a verdict (a flag-only refresh does not).
     let mut classifier: Option<crate::classifier::Engine> = None;
     let junk_folder = crate::classifier::is_junk_folder(role, mailbox);
+    // `Message-ID` → the row already holding that message, for this account.
+    // Gmail hands the same mail out through INBOX, one folder per label and
+    // All Mail; keying identity on folder + UID stores it once per folder.
+    let mut mid_index: HashMap<String, String> = HashMap::new();
+    if !remote.is_empty() {
+        store.messages.for_each(|m| {
+            if m.account_id != account_id {
+                return;
+            }
+            let mid = crate::extract::normalize_message_id(&m.message_id);
+            if !mid.is_empty() {
+                mid_index.entry(mid).or_insert_with(|| m.id.clone());
+            }
+        });
+    }
 
     for row in remote {
         let RemoteRow {
@@ -1059,7 +1094,7 @@ fn persist(
             let _ = crate::blob::save(&state.data_dir, &id, raw);
         }
 
-        let (merged_flags, flags_updated_at, flagged_updated_at) =
+        let (mut merged_flags, flags_updated_at, flagged_updated_at) =
             merge_flags(flags, existing.as_ref(), now, authority);
         let (labels, snooze) = match &existing {
             Some(old) => (old.labels.clone(), old.snooze_until.clone()),
@@ -1085,7 +1120,7 @@ fn persist(
         // Priority: the user's manual verdict survives every later sync; an
         // auto verdict is recomputed from scratch so a newly added contact or a
         // fresh Bayes sample takes effect on the next fetch of this row.
-        let (priority, priority_source) = match previous {
+        let (mut priority, mut priority_source) = match previous {
             Some(old) if old.priority_source == "manual" => (old.priority, "manual".to_string()),
             _ => {
                 let engine = classifier.get_or_insert_with(|| crate::classifier::Engine::load(store));
@@ -1100,6 +1135,57 @@ fn persist(
             }
         };
 
+        // Account-level dedup: the second copy of a message must not become a
+        // second row. The copy that stays is the more useful one, and the
+        // flags the user already set on the other copy follow it over.
+        let mid = crate::extract::normalize_message_id(&parsed.message_id);
+        if !mid.is_empty() {
+            match mid_index.get(&mid).cloned() {
+                Some(dup_id) if dup_id != id => {
+                    let dup = store.messages.get(&dup_id);
+                    let fresh = duplicate_score(
+                        role,
+                        !parsed.text.trim().is_empty(),
+                        !parsed.attachments.is_empty(),
+                    );
+                    // A row still sitting in `batch` is not visible through the
+                    // store: count it as an equal, which keeps the first one.
+                    let held = dup
+                        .as_ref()
+                        .map(|m| {
+                            duplicate_score(
+                                &m.folder_role,
+                                !m.text.trim().is_empty(),
+                                !m.attachments.is_empty(),
+                            )
+                        })
+                        .unwrap_or(fresh);
+                    if fresh <= held {
+                        // The stored copy wins; this fetch only confirmed it.
+                        continue;
+                    }
+                    if let Some(old) = &dup {
+                        merged_flags.seen |= old.flags.seen;
+                        merged_flags.flagged |= old.flags.flagged;
+                        if old.priority_source == "manual" {
+                            priority = old.priority;
+                            priority_source = "manual".to_string();
+                        }
+                    }
+                    let _ = store.messages.delete(&dup_id);
+                    crate::blob::remove(&state.data_dir, &dup_id);
+                    mid_index.insert(mid, id.clone());
+                }
+                Some(_) => {}
+                None => {
+                    mid_index.insert(mid, id.clone());
+                }
+            }
+        }
+
+        // One-time codes are read once, here: the list shows a copy chip on
+        // every verification mail and must not re-scan bodies to do it.
+        let otp = crate::extract::otp(&parsed.subject, &parsed.text);
         batch.push(Message {
             id,
             account_id: account_id.to_string(),
@@ -1131,6 +1217,9 @@ fn persist(
             priority,
             priority_source,
             bulk_hint: parsed.bulk,
+            otp,
+            list_unsubscribe: parsed.list_unsubscribe,
+            list_unsubscribe_post: parsed.list_unsubscribe_post,
         });
     }
 
@@ -1226,6 +1315,9 @@ mod tests {
             priority: crate::classifier::NORMAL,
             priority_source: "auto".into(),
             bulk_hint: false,
+            otp: String::new(),
+            list_unsubscribe: String::new(),
+            list_unsubscribe_post: false,
         }
     }
 

@@ -15,6 +15,7 @@ mod blob;
 mod classifier;
 mod contacts;
 mod error;
+mod extract;
 mod mail;
 mod model;
 mod paths;
@@ -224,6 +225,7 @@ pub fn run() {
             api::delete_contact,
             api::get_contact_by_email,
             api::suggest_recipients,
+            api::list_all_attachments,
             api::export_contacts_vcf,
             api::import_contacts_vcf,
             api::update_message_priority

@@ -162,6 +162,7 @@ pub fn create(state: &AppState, input: NewAccount) -> ApiResult<Account> {
         capabilities: preset.capabilities.clone(),
         color: preset.color.clone(),
         signature: input.signature.unwrap_or_default(),
+        aliases: Vec::new(),
         last_sync_at: None,
         status: "ok".into(),
         status_message: String::new(),
@@ -179,6 +180,29 @@ pub fn update(state: &AppState, id: &str, patch: Value) -> ApiResult<Account> {
     }
     if let Some(v) = patch.get("signature").and_then(|v| v.as_str()) {
         account.signature = v.to_string();
+    }
+    // Aliases arrive as an array (or a comma-separated string, which is how the
+    // settings field posts it). Normalised, de-duplicated, primary excluded —
+    // an alias identical to the account address is not an alias.
+    if let Some(v) = patch.get("aliases") {
+        let raw: Vec<String> = match v {
+            serde_json::Value::Array(items) => items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect(),
+            serde_json::Value::String(text) => text.split(',').map(str::to_string).collect(),
+            _ => Vec::new(),
+        };
+        let primary = crate::contacts::normalize_email(&account.email);
+        let mut seen: Vec<String> = Vec::new();
+        for candidate in raw {
+            let address = crate::contacts::normalize_email(&candidate);
+            if address.is_empty() || address == primary || seen.contains(&address) {
+                continue;
+            }
+            seen.push(address);
+        }
+        account.aliases = seen;
     }
     if let Some(v) = patch.get("password").and_then(|v| v.as_str()) {
         if !v.is_empty() {
@@ -355,6 +379,7 @@ pub fn upsert_oauth_account(
             capabilities: preset.capabilities.clone(),
             color: preset.color.clone(),
             signature: String::new(),
+            aliases: Vec::new(),
             last_sync_at: None,
             status: "ok".into(),
             status_message: String::new(),

@@ -438,3 +438,83 @@ impl Store {
         rows
     }
 }
+
+/* ------------------------------------------------------------- deduplication */
+
+/// How complete a row is, for picking the survivor of a duplicate pair.
+///
+/// Inbox first: that is the copy the user opens. A body and real attachments
+/// break the remaining ties, and a row filed into junk / trash / drafts / sent
+/// loses even when it is the one carrying the body — the reader is looking for
+/// the message in the inbox, not in 已删除.
+fn keep_score(role: &str, has_body: bool, has_attachments: bool) -> i32 {
+    let mut score = 0;
+    if has_body {
+        score += 2;
+    }
+    if has_attachments {
+        score += 1;
+    }
+    let role = role.to_ascii_lowercase();
+    if role == "inbox" {
+        score += 4;
+    } else if matches!(role.as_str(), "trash" | "spam" | "junk" | "drafts" | "sent" | "outbox") {
+        score -= 3;
+    }
+    score
+}
+
+/// Fold rows that share a `Message-ID` inside one account, keeping the most
+/// complete copy and tombstones the rest.
+///
+/// Gmail exposes the same mail through INBOX, one folder per label and
+/// `[Gmail]/All Mail`; a client that trusts folder + UID as identity stores it
+/// several times. Mirrored folders are no longer fetched (see
+/// `imap::fetch_window`), but rows written before that existed — or by a build
+/// that fetched labels — are still in the log, so startup folds them.
+///
+/// Returns how many rows were removed. Idempotent: a second run finds nothing
+/// to fold. Thread counts are derived from the rows at query time, so nothing
+/// else needs refreshing.
+pub fn dedupe_messages(store: &Store, data_dir: &Path) -> usize {
+    let mut groups: HashMap<(String, String), Vec<(String, i32)>> = HashMap::new();
+    store.messages.for_each(|m| {
+        let mid = crate::extract::normalize_message_id(&m.message_id);
+        if mid.is_empty() {
+            return;
+        }
+        let score = keep_score(&m.folder_role, !m.text.trim().is_empty(), !m.attachments.is_empty());
+        groups
+            .entry((m.account_id.clone(), mid))
+            .or_default()
+            .push((m.id.clone(), score));
+    });
+
+    let mut doomed: Vec<String> = Vec::new();
+    for (_, rows) in groups {
+        if rows.len() < 2 {
+            continue;
+        }
+        // Deterministic winner: best score, then the smallest id, so a second
+        // start folds exactly the same rows as the first.
+        let mut best = &rows[0];
+        for row in rows.iter().skip(1) {
+            if row.1 > best.1 || (row.1 == best.1 && row.0 < best.0) {
+                best = row;
+            }
+        }
+        for row in &rows {
+            if row.0 != best.0 {
+                doomed.push(row.0.clone());
+            }
+        }
+    }
+    if doomed.is_empty() {
+        return 0;
+    }
+    let _ = store.messages.delete_many(&doomed);
+    for id in &doomed {
+        crate::blob::remove(data_dir, id);
+    }
+    doomed.len()
+}

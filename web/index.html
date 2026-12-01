@@ -103,6 +103,7 @@
       <button class="folder" data-view="unread" title="所有账号的未读邮件"><svg><use href="#i-clock"/></svg><span>未读</span><em class="count" data-count="unread"></em></button>
       <button class="folder" data-view="flagged" title="所有账号的重要邮件"><svg><use href="#i-star"/></svg><span>重要</span><em class="count" data-count="flagged"></em></button>
       <button class="folder" id="btn-contacts" title="本地通讯录：分组、备注与 vCard 导入导出"><svg><use href="#i-users"/></svg><span>联系人</span></button>
+      <button class="folder" id="btn-attachments" title="附件中心：按时间列出所有往来文件"><svg><use href="#i-attach"/></svg><span>附件</span></button>
     </nav>
 
     <div class="rail-section">
@@ -185,6 +186,7 @@
 
       <div class="reader-scroll" id="reader-scroll">
         <div class="thread-head" id="thread-head"></div>
+        <div class="thread-tools" id="thread-tools" hidden></div>
         <div class="image-banner" id="image-banner" hidden></div>
         <div class="thread-messages" id="thread-messages"></div>
 
@@ -395,6 +397,26 @@
   </div>
 </div>
 
+<!-- 附件中心：every file the local store knows about, newest first -->
+<div class="modal" id="hub-modal" hidden>
+  <div class="modal-card hub-card" role="dialog" aria-modal="true" aria-label="附件中心">
+    <header class="contacts-head">
+      <h2>附件中心</h2>
+      <div class="contacts-actions">
+        <label class="hub-search">
+          <svg><use href="#i-search"/></svg>
+          <input id="hub-query" type="search" placeholder="按文件名筛选" autocomplete="off" spellcheck="false">
+        </label>
+        <button class="icon-btn" id="btn-hub-close" title="关闭"><svg><use href="#i-close"/></svg></button>
+      </div>
+    </header>
+    <div class="hub-body">
+      <div class="hub-meta" id="hub-meta"></div>
+      <div class="hub-list" id="hub-list"></div>
+    </div>
+  </div>
+</div>
+
 <!-- contacts -->
 <div class="modal" id="contacts-modal" hidden>
   <div class="modal-card contacts-card" role="dialog" aria-modal="true" aria-label="联系人">
@@ -447,6 +469,22 @@
 <div class="ctx-menu" id="ctx-menu" hidden></div>
 
 <div class="toast-stack" id="toasts"></div>
+<!-- Undo send: a toast that owns a 5 s timer instead of a message. -->
+<div class="undo-toast" id="undo-toast" hidden>
+  <div class="undo-text"><span id="undo-label">邮件正在发送…</span></div>
+  <button class="undo-btn" id="undo-cancel">撤销</button>
+  <div class="undo-progress"><i id="undo-bar"></i></div>
+</div>
+<!-- Two-button confirmation used by the missing-attachment guard. -->
+<div class="compose-confirm" id="compose-confirm" hidden>
+  <div class="cc-card" role="dialog" aria-modal="true">
+    <p id="cc-text">正文中似乎提到了附件，但尚未添加文件，确定直接发送吗？</p>
+    <div class="cc-actions">
+      <button class="mini-btn" id="cc-alt">去添加附件</button>
+      <button class="mini-btn solid" id="cc-ok">仍然发送</button>
+    </div>
+  </div>
+</div>
 <div class="voice-bar" id="voice-bar" hidden>
   <span class="pulse"></span><span id="voice-text">正在聆听…</span>
   <button class="icon-btn sm" id="voice-stop"><svg><use href="#i-close"/></svg></button>

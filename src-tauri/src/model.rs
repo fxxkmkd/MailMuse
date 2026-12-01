@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::util::{format_address, snippet};
+use crate::util::format_address;
 
 /* ------------------------------------------------------------------ address */
 
@@ -229,6 +229,19 @@ pub struct Message {
     /// re-parsing the blob.
     #[serde(default)]
     pub bulk_hint: bool,
+    /// A one-time code found in the subject or the opening of the body.
+    ///
+    /// Extracted once at ingest (see `crate::extract::otp`), because the list
+    /// wants it for every row and re-scanning every body on every render would
+    /// be the only thing in the list path that touches full text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub otp: String,
+    /// Raw `List-Unsubscribe` header, when the sender shipped one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub list_unsubscribe: String,
+    /// `List-Unsubscribe-Post: List-Unsubscribe=One-Click`.
+    #[serde(default)]
+    pub list_unsubscribe_post: bool,
 }
 
 impl Message {
@@ -241,7 +254,19 @@ impl Message {
         if !self.snippet.is_empty() {
             return self.snippet.chars().take(max).collect();
         }
-        snippet(&self.text, max)
+        // Cut the quoted history first: a list row that previews "> 之前的内容"
+        // tells the user nothing about what just arrived.
+        crate::extract::clean_snippet(&self.text, max)
+    }
+
+    /// The `List-Unsubscribe` targets as the reader needs them.
+    pub fn unsubscribe(&self) -> Value {
+        let (url, mail) = crate::extract::unsubscribe_targets(&self.list_unsubscribe);
+        json!({
+            "url": url,
+            "mailto": mail,
+            "oneClick": self.list_unsubscribe_post,
+        })
     }
 
     /// Header block used in AI prompts.
@@ -280,6 +305,8 @@ impl Message {
             "folderRole": self.folder_role,
             "priority": self.priority,
             "prioritySource": self.priority_source,
+            "otp": self.otp,
+            "unsubscribe": self.unsubscribe(),
         })
     }
 }
@@ -370,6 +397,10 @@ pub struct Account {
     pub color: String,
     #[serde(default)]
     pub signature: String,
+    /// Additional From addresses the server allows this account to send as.
+    /// Never invented: the user types them, and the server rejects a bad one.
+    #[serde(default)]
+    pub aliases: Vec<String>,
     #[serde(default)]
     pub last_sync_at: Option<String>,
     #[serde(default = "default_status")]
@@ -420,6 +451,7 @@ impl Account {
             "transport": self.transport,
             "capabilities": self.capabilities,
             "signature": self.signature,
+            "aliases": self.aliases,
             "lastSyncAt": self.last_sync_at,
             "status": self.status,
             "statusMessage": self.status_message,
@@ -552,6 +584,9 @@ impl Thread {
             "accountId": self.account_id,
             "subject": if self.subject.is_empty() { "(无主题)".to_string() } else { self.subject.clone() },
             "snippet": last.map(|m| m.preview(180)).unwrap_or_default(),
+            // The list shows a "复制：849201" chip on rows that carry a code, so
+            // the summary has to carry it too — the row never fetches the body.
+            "otp": last.map(|m| m.otp.clone()).unwrap_or_default(),
             "participants": self.participants.iter().take(4).map(|a| a.to_value()).collect::<Vec<_>>(),
             "participantCount": self.participants.len(),
             "lastDate": self.last_date,

@@ -1175,6 +1175,8 @@ pub fn to_parsed(item: &EwsItem) -> Parsed {
         },
         // The structured fallback has no raw headers, so no bulk marker.
         bulk: false,
+        list_unsubscribe: String::new(),
+        list_unsubscribe_post: false,
         size: item.body.len() as u64,
         raw: None,
     }

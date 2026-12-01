@@ -234,6 +234,9 @@ mod tests {
             priority: crate::classifier::NORMAL,
             priority_source: "auto".into(),
             bulk_hint: false,
+            otp: String::new(),
+            list_unsubscribe: String::new(),
+            list_unsubscribe_post: false,
         }
     }
 

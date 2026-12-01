@@ -548,6 +548,8 @@ mod imp {
             attachments,
             size: 0,
             bulk: false,
+            list_unsubscribe: String::new(),
+            list_unsubscribe_post: false,
             raw: None,
         })
     }

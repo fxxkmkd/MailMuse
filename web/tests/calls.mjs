@@ -213,4 +213,7 @@ export const calls = [
   ['/contacts/7', { method: 'DELETE' }],
   ['/mail/priority', { method: 'POST', body: { id: 'acc_1::INBOX::42', priority: 2 } }],
 
+  // ------------------------------------------------ attachment hub
+  ['/attachments/all', { query: { query: 'report', limit: 100 } }],
+
 ];

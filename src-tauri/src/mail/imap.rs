@@ -455,7 +455,19 @@ pub fn fetch_window(
     limit: u32,
 ) -> Result<Window, String> {
     with_session(acc, cred, |session| {
-        let wire = resolve_wire(session, wanted)?;
+        let (wire, mirror) = resolve_wire(session, wanted)?;
+        if mirror {
+            // `[Gmail]/All Mail` and friends re-list mail that already has a
+            // real folder: opening them is what produced two rows per message.
+            // Report an empty window so the caller records nothing instead of
+            // downloading the whole mailbox again.
+            return Ok(Window {
+                mailbox: wire,
+                uid_validity: 0,
+                total: 0,
+                rows: Vec::new(),
+            });
+        }
         let info = session
             .select(&wire)
             .map_err(|e| format!("打开文件夹 {wire} 失败: {e}"))?;
@@ -528,14 +540,26 @@ pub fn fetch_bodies(
 /// Resolve the mailbox to open: `INBOX` is always selectable, everything else
 /// goes through one `LIST` so a role (`spam`) or a decoded label (垃圾邮件) maps
 /// to the wire name the server actually knows.
-fn resolve_wire(session: &mut Session, wanted: &str) -> Result<String, String> {
+fn resolve_entry(session: &mut Session, wanted: &str) -> Result<FolderEntry, String> {
     if wanted.eq_ignore_ascii_case("inbox") {
-        return Ok("INBOX".to_string());
+        return Ok(FolderEntry {
+            wire: "INBOX".to_string(),
+            name: "INBOX".to_string(),
+            role: "inbox".to_string(),
+            selectable: true,
+            mirror: false,
+        });
     }
     let entries = folder_entries(session)?;
     match_folder(&entries, wanted)
-        .map(|e| e.wire.clone())
+        .cloned()
         .ok_or_else(|| format!("服务器上没有找到 {wanted} 文件夹"))
+}
+
+/// The wire name to `SELECT`, plus whether it is a mirror we refuse to fetch.
+fn resolve_wire(session: &mut Session, wanted: &str) -> Result<(String, bool), String> {
+    let entry = resolve_entry(session, wanted)?;
+    Ok((entry.wire, entry.mirror))
 }
 
 /// Fetch the newest `limit` messages of a mailbox, bodies included.
@@ -578,7 +602,10 @@ pub fn fetch_before(
         return Ok((Vec::new(), String::new()));
     }
     with_session(acc, cred, |session| {
-        let wire = resolve_wire(session, wanted)?;
+        let (wire, mirror) = resolve_wire(session, wanted)?;
+        if mirror {
+            return Ok((Vec::new(), wire));
+        }
         session
             .select(&wire)
             .map_err(|e| format!("打开文件夹 {wire} 失败: {e}"))?;
@@ -758,6 +785,10 @@ pub(crate) struct FolderEntry {
     pub name: String,
     pub role: String,
     pub selectable: bool,
+    /// A whole-mailbox mirror (Gmail's `All Mail` / `Important` / `Starred`).
+    /// Its mail already exists in a real folder, so fetching it would store
+    /// every message twice.
+    pub mirror: bool,
 }
 
 /// RFC 6154 `SPECIAL-USE` flags win over name matching: a server that marks
@@ -793,6 +824,37 @@ fn role_from_attrs(attrs: &[imap_proto::NameAttribute<'_>]) -> Option<&'static s
     None
 }
 
+/// Is this mailbox only a view over mail that lives somewhere else?
+///
+/// Gmail exports the same message through INBOX, one folder per label, and the
+/// three pseudo-folders `All Mail`, `Important` and `Starred`. The first two
+/// are the expensive ones: a client that fetches them stores every message
+/// twice and shows two rows for it.
+///
+/// `\All` and `\Flagged` are the reliable markers (RFC 6154 for `\All`,
+/// widely used for `\Flagged`); the name check catches servers that omit them.
+fn is_mirror_mailbox(name: &str, attrs: &[imap_proto::NameAttribute<'_>]) -> bool {
+    use imap_proto::NameAttribute as A;
+    let virtual_attr = attrs.iter().any(|attr| match attr {
+        A::All | A::Flagged => true,
+        A::Extension(raw) => matches!(
+            raw.trim_start_matches('\\').to_ascii_lowercase().as_str(),
+            "all" | "flagged" | "starred" | "important"
+        ),
+        _ => false,
+    });
+    if virtual_attr {
+        return true;
+    }
+    let lower = name.trim().to_lowercase();
+    let tail = lower.rsplit('/').next().unwrap_or_default();
+    if tail == "all mail" || tail == "所有邮件" {
+        return true;
+    }
+    let gmail = lower.starts_with("[gmail]") || lower.starts_with("[google mail]");
+    gmail && matches!(tail, "important" | "重要" | "starred" | "已加星标")
+}
+
 /// Run `LIST *` once and describe every mailbox the server has.
 fn list_entries(session: &mut Session) -> Result<Vec<FolderEntry>, String> {
     let list = session
@@ -815,7 +877,8 @@ fn list_entries(session: &mut Session) -> Result<Vec<FolderEntry>, String> {
         let role = role_from_attrs(name.attributes())
             .map(str::to_string)
             .unwrap_or_else(|| providers::role_for_folder(&decoded));
-        out.push(FolderEntry { wire, name: decoded, role, selectable });
+        let mirror = is_mirror_mailbox(&decoded, name.attributes());
+        out.push(FolderEntry { wire, name: decoded, role, selectable, mirror });
     }
     Ok(out)
 }
@@ -826,7 +889,7 @@ pub fn list_folders(acc: &Account, cred: &Credential) -> Result<Vec<FolderRow>, 
     let entries = with_session(acc, cred, list_entries)?;
     Ok(entries
         .into_iter()
-        .filter(|e| e.selectable && !providers::is_hidden_folder(&e.name, &e.role))
+        .filter(|e| e.selectable && !e.mirror && !providers::is_hidden_folder(&e.name, &e.role))
         .map(|e| FolderRow { name: e.name, role: e.role })
         .collect())
 }
@@ -1069,7 +1132,26 @@ mod tests {
             name: name.to_string(),
             role: role.to_string(),
             selectable: true,
+            mirror: false,
         }
+    }
+
+    /// Gmail exports the same mail through INBOX, one folder per label and
+    /// `All Mail` / `Important` / `Starred`. Fetching the last three stores
+    /// every message twice, which is what this rule exists to stop.
+    #[test]
+    fn whole_mailbox_mirrors_are_recognised() {
+        use imap_proto::NameAttribute as A;
+        assert!(is_mirror_mailbox("[Gmail]/All Mail", &[A::All]));
+        assert!(is_mirror_mailbox("[Gmail]/所有邮件", &[]));
+        assert!(is_mirror_mailbox("[Gmail]/Important", &[]));
+        assert!(is_mirror_mailbox("[Gmail]/重要", &[]));
+        assert!(is_mirror_mailbox("[Gmail]/Starred", &[A::Flagged]));
+        // A real folder, a label and the inbox are all fetched normally.
+        assert!(!is_mirror_mailbox("INBOX", &[]));
+        assert!(!is_mirror_mailbox("[Gmail]/Work", &[]));
+        assert!(!is_mirror_mailbox("[Gmail]/Sent Mail", &[A::Sent]));
+        assert!(!is_mirror_mailbox("Archive", &[A::Archive]));
     }
 
     /// The sidebar sends a role or a *decoded* label; IMAP commands need the

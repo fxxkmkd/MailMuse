@@ -2422,6 +2422,62 @@ pub async fn import_contacts_vcf(
     Ok(json!({ "ok": true, "created": created, "updated": updated, "skipped": skipped }))
 }
 
+/// Every attachment the local store knows about, newest mail first.
+///
+/// The list is built from the message index (no blob reads): filename, size,
+/// MIME and the parent message's subject / sender / date are all already on
+/// the row. Inline parts are skipped — a `Content-ID` payload is a signature
+/// logo or a tracking pixel, not something the user wants to download.
+#[tauri::command]
+pub async fn list_all_attachments(
+    state: tauri::State<'_, Arc<AppState>>,
+    query: Option<String>,
+    limit: Option<usize>,
+) -> ApiResult<Value> {
+    let needle = query.unwrap_or_default().trim().to_lowercase();
+    let limit = limit.unwrap_or(200).clamp(1, 2000);
+
+    let mut rows: Vec<(String, Value)> = Vec::new();
+    state.store.messages.for_each(|m| {
+        if m.attachments.is_empty() {
+            return;
+        }
+        let role = m.folder_role.to_ascii_lowercase();
+        if matches!(role.as_str(), "trash" | "spam" | "junk" | "drafts" | "outbox") {
+            return;
+        }
+        for (index, att) in m.attachments.iter().enumerate() {
+            if att.content_id.as_deref().map(|id| !id.trim().is_empty()).unwrap_or(false) {
+                continue;
+            }
+            if !needle.is_empty() && !att.filename.to_lowercase().contains(&needle) {
+                continue;
+            }
+            rows.push((
+                m.date.clone(),
+                json!({
+                    "messageId": m.id,
+                    "index": index,
+                    "filename": att.filename,
+                    "size": att.size,
+                    "mime": att.mime,
+                    "subject": m.subject,
+                    "from": m.from.to_value(),
+                    "date": m.date,
+                    "accountId": m.account_id,
+                    "folderRole": m.folder_role,
+                }),
+            ));
+        }
+    });
+    // Newest first, then by name so equal timestamps do not shuffle between
+    // renders. Sorting the collected tuples keeps the message walk linear.
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    let total = rows.len();
+    let items: Vec<Value> = rows.into_iter().take(limit).map(|(_, v)| v).collect();
+    Ok(json!({ "attachments": items, "total": total }))
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PriorityPatch {
@@ -2554,6 +2610,12 @@ pub struct SendRequest {
     pub references: Vec<String>,
     #[serde(default)]
     pub attachments: Vec<UploadedAttachment>,
+    /// Send as one of the account's aliases instead of its primary address.
+    /// Ignored (with the primary kept) unless it is on `account.aliases`:
+    /// letting the webview name any From is how a signature ends up spoofing
+    /// somebody else's domain.
+    #[serde(default)]
+    pub from: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -2627,14 +2689,28 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
         .filter(|a| !a.email.is_empty())
         .collect::<Vec<_>>();
 
+    // An alias is only honoured when the account actually owns it; anything
+    // else falls back to the primary address silently rather than failing a
+    // send the user already confirmed.
+    let requested = body
+        .from
+        .as_deref()
+        .map(crate::contacts::normalize_email)
+        .unwrap_or_default();
+    let alias = account
+        .aliases
+        .iter()
+        .map(|a| crate::contacts::normalize_email(a))
+        .find(|a| !a.is_empty() && *a == requested);
+    let from_email = alias.unwrap_or_else(|| account.email.clone());
     let outgoing = mime::Outgoing {
         from: Address {
             name: if account.display_name.is_empty() {
-                account.email.clone()
+                from_email.clone()
             } else {
                 account.display_name.clone()
             },
-            email: account.email.clone(),
+            email: from_email,
         },
         to: to.clone(),
         cc: cc.clone(),
@@ -2746,6 +2822,9 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
         priority: crate::classifier::NORMAL,
         priority_source: "auto".into(),
         bulk_hint: false,
+        otp: String::new(),
+        list_unsubscribe: String::new(),
+        list_unsubscribe_post: false,
     };
     let _ = state.store.messages.put(sent);
 
@@ -4322,6 +4401,7 @@ mod wire_args {
             // contacts & priority
             "list_contacts" => parse::<ContactsQuery>(args.clone(), command),
             "suggest_recipients" => parse::<SuggestQuery>(args.clone(), command),
+            "list_all_attachments" => parse::<SuggestQuery>(args.clone(), command),
             "upsert_contact" => parse::<ContactInput>(wrapped("body")?, command),
             "delete_contact" => parse::<WithId>(args.clone(), command),
             "get_contact_by_email" => parse::<WithEmail>(args.clone(), command),
@@ -4398,6 +4478,9 @@ mod list_filter_tests {
             priority: crate::classifier::NORMAL,
             priority_source: "auto".into(),
             bulk_hint: false,
+            otp: String::new(),
+            list_unsubscribe: String::new(),
+            list_unsubscribe_post: false,
         }
     }
 

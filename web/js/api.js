@@ -131,7 +131,12 @@ export function toCommand(path, { method = 'GET', body, query } = {}) {
     'contacts/export': ['export_contacts_vcf', {}],
     'contacts/import': ['import_contacts_vcf', { content: body?.content ?? '' }],
 
-    // attachments
+    // attachments — the hub lists every file the store knows about; the plain
+    // route fetches one by message id + index.
+    'attachments/all': [
+      'list_all_attachments',
+      { query: q.query ?? '', limit: q.limit ? Number(q.limit) : undefined },
+    ],
     attachments: [
       'get_attachment',
       { query: { messageId: q.messageId, index: q.index, inline: q.inline } },

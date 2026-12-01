@@ -1118,6 +1118,34 @@ export const DEMO = {
         size: 42,
         data: btoa(unescape(encodeURIComponent('MailMuse 演示附件内容。\n这是一段占位文本，演示模式下没有真实附件。'))),
       }),
+      // Attachment hub: the files the demo threads carry, newest first.
+      'attachments/all': ({ query }) => {
+        const needle = String(query?.query || '').toLowerCase();
+        const rows = [];
+        for (const thread of demoThreads) {
+          for (const mail of thread.messages) {
+            for (let index = 0; index < mail.attachments.length; index += 1) {
+              const att = mail.attachments[index];
+              if (att.contentId) continue;
+              if (needle && !att.filename.toLowerCase().includes(needle)) continue;
+              rows.push({
+                messageId: mail.id,
+                index,
+                filename: att.filename,
+                size: att.size,
+                mime: att.mime,
+                subject: thread.subject,
+                from: mail.from,
+                date: mail.date,
+                accountId: mail.accountId,
+                folderRole: mail.folderRole,
+              });
+            }
+          }
+        }
+        rows.sort((a, b) => String(b.date).localeCompare(String(a.date)));
+        return { attachments: rows.slice(0, Number(query?.limit) || 200), total: rows.length };
+      },
       drafts: () => [],
       stats: () => ({ accounts: [{ email: ACCOUNT.email, messages: 11, status: 'ok' }], byFolder: { inbox: 10, sent: 1 }, totalMessages: 11 }),
       health: () => ({ ok: true, version: '0.1.0-demo', demo: true }),

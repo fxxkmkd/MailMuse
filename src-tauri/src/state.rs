@@ -194,6 +194,14 @@ impl AppState {
         // start a sign-in or refresh a token.
         crate::auth::apply_settings(&settings.get().oauth);
         let store = Store::open(data_dir.clone());
+        // Fold the duplicate rows older builds left behind: Gmail serves one
+        // message through INBOX, every label folder and All Mail, and storing
+        // folder+UID as identity wrote it once per folder. Idempotent and a
+        // no-op on a clean profile.
+        let folded = crate::store::dedupe_messages(&store, &data_dir);
+        if folded > 0 {
+            crate::trace::log(&format!("startup | folded {folded} duplicate message row(s)"));
+        }
         let proxy = crate::proxy::resolve(&settings.get().network);
         // Publish for the blocking mail transports (spawn_blocking threads
         // never see AppState) and log what the HTTP clients will use.
