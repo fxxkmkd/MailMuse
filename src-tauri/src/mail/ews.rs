@@ -504,6 +504,221 @@ pub async fn update_items(
         .collect())
 }
 
+/* ------------------------------------------------------ move & delete items */
+
+/// `<t:ItemId Id="…" ChangeKey="…"/>`, omitting an empty key.
+///
+/// An empty `ChangeKey=""` is a *present* key to EWS and fails the comparison,
+/// so a row that never received one sends the id alone.
+fn item_id_xml(item_id: &str, change_key: &str) -> String {
+    let key = if change_key.is_empty() {
+        String::new()
+    } else {
+        format!(r#" ChangeKey="{}""#, xml_escape(change_key))
+    };
+    format!(r#"<t:ItemId Id="{}"{key}/>"#, xml_escape(item_id))
+}
+
+pub fn move_item_body(item_id: &str, change_key: &str, role: &str) -> String {
+    let folder = distinguished_folder(role);
+    format!(
+        r#"<m:MoveItem>
+      <m:ItemIds>{}</m:ItemIds>
+      <m:ToFolderId><t:DistinguishedFolderId Id="{folder}"/></m:ToFolderId>
+    </m:MoveItem>"#,
+        item_id_xml(item_id, change_key)
+    )
+}
+
+/// `MoveItem` addressed by a real `FolderId` instead of a distinguished role.
+///
+/// Only the six system folders have a distinguished id; a folder the user
+/// created in Outlook is addressable by id alone, so 「移动到…」 on Exchange
+/// needs [`resolve_folder_id`] first.
+pub fn move_item_to_folder_body(item_id: &str, change_key: &str, folder_id: &str) -> String {
+    format!(
+        r#"<m:MoveItem>
+      <m:ItemIds>{}</m:ItemIds>
+      <m:ToFolderId><t:FolderId Id="{}"/></m:ToFolderId>
+    </m:MoveItem>"#,
+        item_id_xml(item_id, change_key),
+        xml_escape(folder_id)
+    )
+}
+
+/* ------------------------------------------------- folders by display name */
+
+/// One folder as `FindFolder` describes it.
+#[derive(Debug, Clone, Default)]
+pub struct EwsFolder {
+    pub id: String,
+    pub name: String,
+}
+
+/// Find every folder called `name` anywhere under the mailbox root.
+///
+/// `Traversal="Deep"` plus an `IsEqualTo` restriction on `folder:DisplayName`:
+/// the server does the filtering, so an account with hundreds of folders still
+/// costs one small response.
+pub fn find_folder_body(name: &str) -> String {
+    format!(
+        r#"<m:FindFolder Traversal="Deep">
+      <m:FolderShape>
+        <t:BaseShape>IdOnly</t:BaseShape>
+        <t:AdditionalProperties><t:FieldURI FieldURI="folder:DisplayName"/></t:AdditionalProperties>
+      </m:FolderShape>
+      <m:IndexedPageFolderView MaxEntriesReturned="32" Offset="0" BasePoint="Beginning"/>
+      <m:Restriction>
+        <t:IsEqualTo>
+          <t:FieldURI FieldURI="folder:DisplayName"/>
+          <t:FieldURIOrConstant><t:Constant Value="{}"/></t:FieldURIOrConstant>
+        </t:IsEqualTo>
+      </m:Restriction>
+      <m:ParentFolderIds><t:DistinguishedFolderId Id="msgfolderroot"/></m:ParentFolderIds>
+    </m:FindFolder>"#,
+        xml_escape(name)
+    )
+}
+
+/// `<t:Folder>` elements of a `FindFolder` response, in document order.
+pub fn parse_folders(xml: &str) -> Vec<EwsFolder> {
+    let mut reader = Reader::from_str(xml);
+    reader.trim_text(true);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut out: Vec<EwsFolder> = Vec::new();
+    let mut current: Option<EwsFolder> = None;
+    let mut in_name = false;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => match local_name(&e).as_str() {
+                // `Folders` is the container; only `Folder` is an entry.
+                "Folder" => current = Some(EwsFolder::default()),
+                "FolderId" => {
+                    if let (Some(folder), Some(id)) = (current.as_mut(), attr(&e, "Id")) {
+                        folder.id = id;
+                    }
+                }
+                "DisplayName" => in_name = true,
+                _ => {}
+            },
+            // `<t:FolderId Id="…"/>` is self-closing, and quick-xml reports that
+            // as `Empty` — never as Start+End, so it needs its own arm.
+            Ok(Event::Empty(e)) if local_name(&e) == "FolderId" => {
+                if let (Some(folder), Some(id)) = (current.as_mut(), attr(&e, "Id")) {
+                    folder.id = id;
+                }
+            }
+            Ok(Event::Text(t)) if in_name => {
+                if let Some(folder) = current.as_mut() {
+                    folder.name = t.unescape().unwrap_or_default().trim().to_string();
+                }
+            }
+            Ok(Event::End(e)) => match local_name_end(&e).as_str() {
+                "DisplayName" => in_name = false,
+                "Folder" => {
+                    if let Some(folder) = current.take().filter(|f| !f.id.is_empty()) {
+                        out.push(folder);
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+/// Turn a folder's display name into the id `MoveItem` has to address.
+pub async fn resolve_folder_id(
+    http: &reqwest::Client,
+    acc: &Account,
+    cred: &Credential,
+    name: &str,
+) -> Result<String, String> {
+    let xml = call(http, acc, cred, &find_folder_body(name)).await?;
+    let wanted = name.to_lowercase();
+    parse_folders(&xml)
+        .into_iter()
+        // The restriction already filtered server-side; matching again keeps a
+        // server that ignores it from moving mail into the wrong folder.
+        .find(|f| f.name.to_lowercase() == wanted)
+        .map(|f| f.id)
+        .ok_or_else(|| format!("服务器上没有找到文件夹「{name}」"))
+}
+
+pub fn delete_item_body(item_id: &str, change_key: &str, permanent: bool) -> String {
+    // `HardDelete` skips 已删除的项目 entirely — that is what 彻底删除 means.
+    let kind = if permanent { "HardDelete" } else { "SoftDelete" };
+    format!(
+        r#"<m:DeleteItem DeleteType="{kind}">
+      <m:ItemIds>{}</m:ItemIds>
+    </m:DeleteItem>"#,
+        item_id_xml(item_id, change_key)
+    )
+}
+
+/// Did the response describe the item as already gone?
+///
+/// Moving or deleting something another client removed a second earlier is not
+/// a failure: the caller's target state is reached either way, and surfacing it
+/// would show the user "找不到该邮件" for an action that visibly worked.
+fn already_gone(error: &str) -> bool {
+    let lowered = error.to_ascii_lowercase();
+    lowered.contains("erroritemnotfound")
+        || lowered.contains("errorinvalididmalformed")
+        || lowered.contains("errorfolderdeleted")
+}
+
+fn single_result(xml: &str, what: &str) -> Result<(), String> {
+    match parse_response_messages(xml).into_iter().next() {
+        Some(row) if row.success => Ok(()),
+        Some(row) if already_gone(&row.error) => Ok(()),
+        Some(row) if row.error.is_empty() => Err(format!("EWS {what}没有返回原因")),
+        Some(row) => Err(row.error),
+        None => Err(format!("EWS 没有返回{what}结果")),
+    }
+}
+
+pub async fn move_item(
+    http: &reqwest::Client,
+    acc: &Account,
+    cred: &Credential,
+    item_id: &str,
+    change_key: &str,
+    role: &str,
+) -> Result<(), String> {
+    let xml = call(http, acc, cred, &move_item_body(item_id, change_key, role)).await?;
+    single_result(&xml, "移动")
+}
+
+/// 移动到 a folder that has no distinguished id (a user-created one).
+pub async fn move_item_to_folder(
+    http: &reqwest::Client,
+    acc: &Account,
+    cred: &Credential,
+    item_id: &str,
+    change_key: &str,
+    folder_id: &str,
+) -> Result<(), String> {
+    let body = move_item_to_folder_body(item_id, change_key, folder_id);
+    let xml = call(http, acc, cred, &body).await?;
+    single_result(&xml, "移动")
+}
+
+pub async fn delete_item(
+    http: &reqwest::Client,
+    acc: &Account,
+    cred: &Credential,
+    item_id: &str,
+    change_key: &str,
+    permanent: bool,
+) -> Result<(), String> {
+    let xml = call(http, acc, cred, &delete_item_body(item_id, change_key, permanent)).await?;
+    single_result(&xml, "删除")
+}
+
 /* -------------------------------------------------------------- streaming */
 
 /// A live streaming subscription: the id, the watermark to resume from, and the
@@ -1242,10 +1457,47 @@ mod tests {
             find_items_body("inbox", 10),
             get_items_body(&["ID1".into()]),
             create_item_mime_body(b"Subject: x\r\n\r\nbody"),
+            move_item_body("ID1", "CK1", "archive"),
+            move_item_to_folder_body("ID1", "CK1", "AAMkAD=="),
+            find_folder_body("项目 & 归档"),
             update,
         ] {
             assert_well_formed(&envelope(&body));
         }
+    }
+
+    #[test]
+    fn a_custom_folder_is_addressed_by_id_not_by_role() {
+        // Every system role maps onto a distinguished id; a user-created folder
+        // has none, so `MoveItem` has to send the real `FolderId`.
+        assert!(move_item_body("I", "K", "trash").contains(r#"<t:DistinguishedFolderId Id="deleteditems"/>"#));
+        let custom = move_item_to_folder_body("I", "K", "AAMkAD==");
+        assert!(custom.contains(r#"<t:FolderId Id="AAMkAD=="/>"#));
+        assert!(!custom.contains("DistinguishedFolderId"));
+    }
+
+    #[test]
+    fn find_folder_parses_the_id_and_display_name() {
+        let xml = format!(
+            r#"<?xml version="1.0"?>
+<s:Envelope xmlns:s="{NS_SOAP}"><s:Body>
+<m:FindFolderResponse xmlns:m="{NS_M}" xmlns:t="{NS_T}">
+  <m:ResponseMessages><m:FindFolderResponseMessage ResponseClass="Success">
+    <m:ResponseCode>NoError</m:ResponseCode>
+    <m:RootFolder><t:Folders>
+      <t:Folder><t:FolderId Id="AAMkAD1=="/><t:DisplayName>项目</t:DisplayName></t:Folder>
+      <t:Folder><t:FolderId Id="AAMkAD2=="/><t:DisplayName>Invoice 2026</t:DisplayName></t:Folder>
+    </t:Folders></m:RootFolder>
+  </m:FindFolderResponseMessage></m:ResponseMessages>
+</m:FindFolderResponse></s:Body></s:Envelope>"#
+        );
+        let folders = parse_folders(&xml);
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0].id, "AAMkAD1==");
+        assert_eq!(folders[0].name, "项目");
+        assert_eq!(folders[1].name, "Invoice 2026");
+        // `Folders` (the container) must not be mistaken for a folder entry.
+        assert!(folders.iter().all(|f| !f.id.is_empty()));
     }
 
     #[test]

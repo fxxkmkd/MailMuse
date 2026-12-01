@@ -763,6 +763,7 @@ mod tests {
                 labels: vec![],
                 snooze_until: None,
                 folder_role: role.into(),
+                local_move_at: None,
                 flags_updated_at: None,
                 flagged_updated_at: None,
                 remote_id: String::new(),

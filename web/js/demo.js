@@ -417,6 +417,9 @@ const threadSummary = (t) => {
     firstDate: t.messages[0].date,
     messageCount: t.messages.length,
     lastMessageId: last.id,
+    // Every child's id: a thread action (归档 / 删除 / 移动到…) re-files the
+    // whole conversation, exactly like the Rust summary does.
+    messageIds: t.messages.map((m) => m.id),
     unread: unreadCount > 0,
     unreadCount,
     unreadMessageIds: t.messages.filter((m) => !m.flags.seen).map((m) => m.id),
@@ -793,7 +796,16 @@ export const DEMO = {
         if (folder === 'starred') list = list.filter(threadIsImportant);
         else if (folder && folder !== 'all') list = list.filter((t) => t.folderRole === folder);
         if (query?.starred === 'true') list = list.filter(threadIsImportant);
-        if (query?.unread === 'true') list = list.filter((t) => t.messages.some((m) => !m.flags.seen));
+        if (query?.unread === 'true') {
+          // Same rule as the Rust `counts_as_unread`: junk / trash / drafts /
+          // sent never contribute, so 未读 does not list mail the user filed
+          // away.
+          list = list.filter((t) =>
+            t.messages.some(
+              (m) => !IGNORED_ROLES.has(m.folderRole || 'inbox') && !m.flags.seen,
+            ),
+          );
+        }
         // 0 低优 / 2 重点; absent means "全部". Thread level is the loudest child,
         // so a conversation with one important reply lands in 重点.
         if (query?.priority !== undefined && query.priority !== '') {
@@ -859,19 +871,34 @@ export const DEMO = {
 
       'mail/move': ({ body }) => {
         const role = body.folder;
+        // The real backend takes a batch (`ids`); accept the single `id` form
+        // too so an older caller still works.
+        const ids = new Set(body.ids?.length ? body.ids : body.id ? [body.id] : []);
+        if (!ids.size) return { ok: true, updated: 0 };
+        let updated = 0;
+        // Re-file in place, the way the local store does: the list filter in
+        // `mail/threads` is what makes the rows leave the view they were in, so
+        // 归档 / 垃圾邮件 / a custom folder all still hold the mail afterwards.
         for (const t of demoThreads) {
-          const idx = t.messages.findIndex((m) => m.id === body.id);
-          if (idx >= 0) {
-            if (role === 'trash' || role === 'archive' || role === 'spam') {
-              t.messages.splice(idx, 1);
-              if (!t.messages.length) demoThreads.splice(demoThreads.indexOf(t), 1);
-            } else {
-              t.messages[idx].folderRole = role;
-            }
-            return { ok: true, movedTo: role };
+          const moving = t.messages.filter((m) => ids.has(m.id));
+          if (!moving.length) continue;
+          for (const m of moving) m.folderRole = role;
+          t.folderRole = role;
+          updated += moving.length;
+        }
+        return { ok: true, updated, folder: role, movedTo: role };
+      },
+
+      'mail/delete': ({ body }) => {
+        const ids = new Set(body.ids?.length ? body.ids : body.id ? [body.id] : []);
+        for (const t of [...demoThreads]) {
+          t.messages = t.messages.filter((m) => !ids.has(m.id));
+          if (!t.messages.length) {
+            const at = demoThreads.indexOf(t);
+            if (at >= 0) demoThreads.splice(at, 1);
           }
         }
-        return { ok: true, local: true };
+        return { ok: true, purged: ids.size, permanent: Boolean(body.permanent) };
       },
 
       // Manual priority feedback. Mirrors the backend: the verdict sticks for
@@ -1108,6 +1135,10 @@ export const DEMO = {
         { name: '[Gmail]/Drafts', role: 'drafts' },
         { name: '[Gmail]/Trash', role: 'trash' },
         { name: '[Gmail]/Spam', role: 'spam' },
+        // Custom folders, so 「移动到…」 has something beyond the fixed roles to
+        // demonstrate in the demo build.
+        { name: '项目', role: 'custom' },
+        { name: '发票', role: 'custom' },
       ],
 
       // Demo placeholder for an attachment payload: a tiny valid text body so

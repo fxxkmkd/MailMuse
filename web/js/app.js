@@ -546,6 +546,17 @@ const state = {
   thread: null,
   /** Row selection (thread ids) driven by the toolbar select-all checkbox. */
   selected: new Set(),
+  /** Thread ids with a 删除 / 归档 / 移动 in flight. The row disappears from the
+   *  list the instant it is clicked, so this is what stops a second click on the
+   *  same row (or a keyboard repeat) from firing a duplicate request — the
+   *  "找不到该邮件" toast users saw when they double-clicked a delete button. */
+  pendingIds: new Set(),
+  /** Threads the open 「移动到…」 picker acts on, and where it popped up. */
+  moveIds: [],
+  movePoint: { x: 0, y: 0 },
+  /** Click position of the open context menu, so 「移动到…」 can open its
+   *  picker exactly where the menu was instead of at (0,0). */
+  ctxPoint: { x: 0, y: 0 },
   aiTab: 'summary',
   ai: { summary: null, tasks: null, draft: null, loading: false, threadId: null },
   translation: null,
@@ -1199,7 +1210,7 @@ function selectAccount(accountId, folder = 'inbox', { silent = false } = {}) {
  *  keeping the role here is what lets the tree hide `[Gmail]/…` duplicates.
  *  Best-effort: a slow or offline server simply leaves the fixed roles above. */
 async function fetchServerFolders(accountId) {
-  if (state.serverFolders[accountId] || state.demo) return;
+  if (state.serverFolders[accountId]) return;
   try {
     const list = (await api(`/accounts/${accountId}/folders`)) || [];
     state.serverFolders[accountId] = list
@@ -1507,6 +1518,9 @@ function renderBulkBar(count) {
   bar.hidden = count === 0;
   const label = bar.querySelector('.bulk-count');
   if (label) label.textContent = `已选 ${count} 个会话`;
+  // 彻底删除 is offered only where the mail is already in 回收站.
+  const purge = bar.querySelector('[data-bulk="purge"]');
+  if (purge) purge.hidden = state.folder !== 'trash';
 }
 
 function clearSelection({ rerender = true } = {}) {
@@ -1514,10 +1528,24 @@ function clearSelection({ rerender = true } = {}) {
   if (rerender) syncSelectionUi();
 }
 
-async function runBulkAction(action) {
+async function runBulkAction(action, anchor = null) {
   const picked = state.threads.filter((t) => state.selected.has(t.id));
   if (!picked.length) return;
   let failed = 0;
+
+  if (action === 'move') {
+    // Opens the same picker the context menu uses; the selection is kept, so
+    // the rows that leave the view are the ones that were chosen.
+    openMovePop(anchor, picked.map((t) => t.id));
+    return;
+  }
+
+  if (action === 'purge') {
+    const ok = await askConfirm(`彻底删除选中的 ${picked.length} 个会话？此操作不可恢复。`, {
+      title: '彻底删除',
+    });
+    if (!ok) return;
+  }
 
   if (action === 'read') {
     // Every unread child of every selected thread, submitted once. Marking
@@ -1537,27 +1565,61 @@ async function runBulkAction(action) {
         failed += 1;
       }
     }
-  } else if (action === 'important' || action === 'junk') {
+  } else if (action === 'junk') {
+    // 标为垃圾 is a *move* (into 垃圾邮件) plus a training sample, so it takes the
+    // optimistic path: the rows leave this view at once. One request per
+    // message, because the model learns per message — but they all go out at
+    // the same time instead of one round-trip each.
+    const threadIds = picked.map((t) => t.id);
+    const messageIds = [...new Set(picked.flatMap((t) => threadMessageIds(t.id)))];
+    if (!messageIds.length) return;
+    await runOptimisticMove({
+      threadIds,
+      messageIds,
+      target: 'spam',
+      toastText: `已标为垃圾 ${picked.length} 个会话`,
+      call: () =>
+        Promise.all(
+          messageIds.map((id) =>
+            api('/mail/priority', { method: 'POST', body: { id, priority: 0 } }),
+          ),
+        ),
+    });
+    clearSelection({ rerender: false });
+    return;
+  } else if (action === 'important') {
     // Same manual verdict the context menu sends, applied thread by thread so
-    // one unreachable message cannot abort the whole batch.
-    const level = action === 'important' ? 2 : 0;
+    // one unreachable message cannot abort the whole batch. Nothing moves, so
+    // the list only needs a reload at the end.
     for (const thread of picked) {
       const id = thread.lastMessageId || thread.id;
       try {
-        await api('/mail/priority', { method: 'POST', body: { id, priority: level } });
+        await api('/mail/priority', { method: 'POST', body: { id, priority: 2 } });
       } catch {
         failed += 1;
       }
     }
   } else {
-    for (const thread of picked) {
-      const id = thread.lastMessageId || thread.id;
-      try {
-        await api('/mail/move', { method: 'POST', body: { id, folder: action } });
-      } catch {
-        failed += 1;
-      }
-    }
+    const threadIds = picked.map((t) => t.id);
+    const messageIds = [...new Set(picked.flatMap((t) => threadMessageIds(t.id)))];
+    const call = () =>
+      action === 'purge'
+        ? api('/mail/delete', { method: 'POST', body: { ids: messageIds, permanent: true } })
+        : api('/mail/move', { method: 'POST', body: { ids: messageIds, folder: action } });
+    // Rows vanish in one paint, then one request re-files the whole selection.
+    const ok = await runOptimisticMove({
+      threadIds,
+      messageIds,
+      target: action,
+      call,
+      toastText:
+        action === 'purge'
+          ? `已彻底删除 ${picked.length} 个会话`
+          : `已${MOVE_LABELS[action] || '移动'} ${picked.length} 个会话`,
+    });
+    if (!ok) failed += 1;
+    clearSelection({ rerender: false });
+    return;
   }
 
   clearSelection({ rerender: false });
@@ -1619,6 +1681,10 @@ function renderThread() {
   const inSpam = (lastMsg?.folderRole || '').toLowerCase() === 'spam';
   const notJunk = $('#btn-not-junk');
   if (notJunk) notJunk.hidden = !inSpam;
+  // 彻底删除 likewise only for mail already in the trash.
+  const inTrash = (lastMsg?.folderRole || '').toLowerCase() === 'trash';
+  const purgeBtn = $('#btn-purge');
+  if (purgeBtn) purgeBtn.hidden = !inTrash;
   const count = t.messages.length;
   const labels = [
     ...(t.labels || []).map((l) => `<span class="tag">${esc(l)}</span>`),
@@ -2358,27 +2424,293 @@ async function toggleStar(threadId) {
   }
 }
 
-async function moveThread(threadId, folder, { message } = {}) {
-  const list = state.thread?.id === threadId ? state.thread.messages : null;
-  const targetId = list?.[list.length - 1]?.id || state.threads.find((t) => t.id === threadId)?.id;
-  if (!targetId) return;
-  try {
-    await api('/mail/move', { method: 'POST', body: { id: targetId, folder } });
-    toast(
-      message ||
-        (folder === 'trash' ? '已移到回收站' : folder === 'archive' ? '已归档' : folder === 'inbox' ? '已移回收件箱' : '已移动'),
-    );
-    if (state.activeId === threadId) {
+/** Toast wording per destination. */
+const MOVE_LABELS = {
+  trash: '已移到回收站',
+  archive: '已归档',
+  inbox: '已移回收件箱',
+  spam: '已标为垃圾',
+};
+
+/** Every store id a thread touches: the open detail when it is loaded (that
+ *  list is the most complete), otherwise the summary's `messageIds`. */
+function threadMessageIds(threadId) {
+  const open = state.thread?.id === threadId ? state.thread : null;
+  if (open?.messages?.length) return open.messages.map((m) => m.id);
+  const row = state.threads.find((t) => t.id === threadId);
+  if (row?.messageIds?.length) return row.messageIds;
+  return row?.lastMessageId ? [row.lastMessageId] : [];
+}
+
+/**
+ * The one place a folder change reaches the UI.
+ *
+ * Everything the user can do to a folder — 删除, 归档, 标为垃圾, 恢复, 移动,
+ * 彻底删除, single row / whole thread / bulk selection — goes through here, so
+ * the behaviour is identical everywhere:
+ *
+ *   1. the rows leave the list *now* (no waiting for IMAP);
+ *   2. the reader moves to the neighbour of the row that vanished, so the third
+ *      pane keeps showing mail instead of a hole;
+ *   3. the backend commits the new folder locally and queues the cloud write,
+ *      which is why switching to 垃圾邮件 / 归档 right away already shows them;
+ *   4. a hard failure puts the rows back and says why.
+ *
+ * `pendingIds` is the re-entry lock: rows are removed synchronously, but a
+ * double click can still be dispatched before the browser repaints.
+ */
+async function runOptimisticMove({
+  threadIds = [],
+  messageIds = [],
+  target = '',
+  call,
+  toastText = '',
+  rollback = true,
+}) {
+  const ids = [...new Set(threadIds)];
+  if (!ids.length || ids.some((id) => state.pendingIds.has(id))) return false;
+  ids.forEach((id) => state.pendingIds.add(id));
+
+  // Filing mail into the view it is already in (归档 inside 归档) must not take
+  // the row off screen — nothing about it changed.
+  const sameView = !state.unreadOnly && !state.query && Boolean(target) && state.folder === target;
+
+  const snapshot = {
+    threads: state.threads,
+    selected: new Set(state.selected),
+    total: state.total,
+    seq: state.listSeq,
+  };
+  const gone = new Set(ids);
+  const anchor = state.activeId && gone.has(state.activeId)
+    ? state.threads.findIndex((t) => t.id === state.activeId)
+    : -1;
+
+  if (!sameView) {
+    state.threads = state.threads.filter((t) => !gone.has(t.id));
+    ids.forEach((id) => state.selected.delete(id));
+    state.total = Math.max(0, state.total - (snapshot.threads.length - state.threads.length));
+  }
+
+  if (anchor >= 0) {
+    // Land on whatever slid into the removed row's place, else the one above.
+    const next = state.threads[Math.min(anchor, state.threads.length - 1)];
+    if (next) {
+      openThread(next.id, { silent: true });
+    } else {
       state.activeId = null;
       state.thread = null;
       closeReaderPane();
     }
-    await loadThreads();
-    // Moving mail in or out of the counted folders changes the badge too.
-    refreshUnreadCountsSoon();
-  } catch (err) {
-    toast(err.message, 'error');
   }
+
+  renderList();
+  refreshUnreadCountsSoon();
+
+  try {
+    await call();
+    if (toastText) toast(toastText);
+    return true;
+  } catch (err) {
+    // Only undo if the list has not been repainted from the backend since: a
+    // reload that already reflects reality must not be overwritten by our
+    // stale snapshot.
+    if (rollback && state.listSeq === snapshot.seq) {
+      state.threads = snapshot.threads;
+      state.selected = snapshot.selected;
+      state.total = snapshot.total;
+      renderList();
+    }
+    toast(err.message, 'error');
+    return false;
+  } finally {
+    ids.forEach((id) => state.pendingIds.delete(id));
+  }
+}
+
+/** Re-file one thread (its message row, or every child when the reader is open). */
+async function moveThread(threadId, folder, { message } = {}) {
+  const messageIds = threadMessageIds(threadId);
+  if (!messageIds.length) return false;
+  return runOptimisticMove({
+    threadIds: [threadId],
+    messageIds,
+    target: folder,
+    toastText: message || MOVE_LABELS[folder] || '已移动',
+    call: () => api('/mail/move', { method: 'POST', body: { ids: messageIds, folder } }),
+  });
+}
+
+/** The folder role a thread currently sits in, from whichever list is loaded. */
+function threadFolderRole(threadId) {
+  if (state.thread?.id === threadId) {
+    return String(state.thread.messages.at(-1)?.folderRole || '').toLowerCase();
+  }
+  return String(state.threads.find((t) => t.id === threadId)?.folderRole || '').toLowerCase();
+}
+
+/** 彻底删除: gone from the local store and from the server.
+ *
+ *  Only mail that is already in 回收站 can be purged. That guard is what keeps
+ *  Shift+Delete (or a stale context menu) from skipping the trash entirely. */
+async function purgeThreads(threadIds) {
+  const eligible = threadIds.filter((id) => threadFolderRole(id) === 'trash');
+  if (!eligible.length) {
+    toast('只能彻底删除回收站里的邮件', 'error');
+    return false;
+  }
+  const messageIds = eligible.flatMap((id) => threadMessageIds(id));
+  if (!messageIds.length) return false;
+  return runOptimisticMove({
+    threadIds: eligible,
+    messageIds,
+    target: 'purged',
+    toastText: messageIds.length > 1 ? `已彻底删除 ${messageIds.length} 封邮件` : '已彻底删除',
+    call: () => api('/mail/delete', { method: 'POST', body: { ids: messageIds, permanent: true } }),
+  });
+}
+
+/* -------------------------------------------------- 移动到… folder picker */
+
+/** Folders every account has, always offered by 「移动到…」 whatever LIST said.
+ *  重要 is absent on purpose: it is a flag, not a folder, and 标为重要 has its
+ *  own row in the context menu. */
+const MOVE_FIXED = [
+  { folder: 'inbox', label: '收件箱', icon: 'inbox' },
+  { folder: 'archive', label: '归档', icon: 'archive' },
+  { folder: 'spam', label: '垃圾邮件', icon: 'spam' },
+  { folder: 'trash', label: '已删除', icon: 'trash' },
+];
+
+/** Which account a thread belongs to, from whichever list is loaded. */
+function threadAccountId(threadId) {
+  if (state.thread?.id === threadId && state.thread.accountId) return state.thread.accountId;
+  return state.threads.find((t) => t.id === threadId)?.accountId || state.accountId || '';
+}
+
+/** Display name of a destination: the fixed label, else the folder's own. */
+function moveLabel(folder, accountId = '') {
+  const fixed = MOVE_FIXED.find((f) => f.folder === folder);
+  if (fixed) return fixed.label;
+  return (state.serverFolders[accountId] || []).find((f) => f.name === folder)?.name || folder;
+}
+
+/** Where the picker opens: below a button, or at a right-click point. */
+function anchorPoint(anchor) {
+  if (!anchor) return { x: 0, y: 0 };
+  if (typeof anchor.x === 'number') return { x: anchor.x, y: anchor.y };
+  const rect = anchor.getBoundingClientRect();
+  return { x: rect.left, y: rect.bottom + 4 };
+}
+
+function closeMovePop() {
+  const pop = $('#move-pop');
+  if (pop) pop.hidden = true;
+  state.moveIds = [];
+}
+
+/**
+ * Open 「移动到…」 for these threads.
+ *
+ * `anchor` is the button that was clicked, or an `{x, y}` point (the context
+ * menu hands over its own click position, so the picker opens where the menu
+ * was instead of in the corner).
+ */
+function openMovePop(anchor, threadIds) {
+  const ids = [...new Set(threadIds)].filter(Boolean);
+  if (!ids.length) return;
+  state.moveIds = ids;
+  state.movePoint = anchorPoint(anchor);
+  renderMovePop();
+  // A mailbox whose folder list the account tree has not needed yet is fetched
+  // on demand; the pop repaints when it lands, so 自建文件夹 appears without a
+  // second right-click.
+  for (const accountId of new Set(ids.map(threadAccountId))) {
+    if (!accountId || state.serverFolders[accountId]) continue;
+    fetchServerFolders(accountId).then(() => {
+      if (!$('#move-pop')?.hidden) renderMovePop();
+    });
+  }
+}
+
+function renderMovePop() {
+  const pop = $('#move-pop');
+  const ids = state.moveIds;
+  if (!pop || !ids.length) return;
+
+  // Group by account. A custom folder belongs to one mailbox only, so a
+  // selection that spans accounts has to be offered each mailbox's own folders
+  // — handing account A's folder name to account B's message would be a write
+  // the server rejects.
+  const groups = [];
+  for (const id of ids) {
+    const accountId = threadAccountId(id);
+    let group = groups.find((g) => g.accountId === accountId);
+    if (!group) groups.push((group = { accountId, ids: [] }));
+    group.ids.push(id);
+  }
+  const multiAccount = groups.length > 1;
+
+  const summary = (accountId) => {
+    if (!accountId) return '统一收件箱';
+    const acc = state.accounts.find((a) => a.id === accountId);
+    return acc?.displayName || acc?.email || accountId;
+  };
+
+  pop.innerHTML = groups
+    .map((group) => {
+      // Where these threads sit right now: offering a folder every one of them
+      // is already in would be a row that cannot do anything.
+      const here = new Set(group.ids.map((id) => threadFolderRole(id)));
+      const custom = (state.serverFolders[group.accountId] || [])
+        .filter((f) => f.role === 'custom')
+        .map((f) => f.name)
+        .filter((name, at, all) => Boolean(name) && all.indexOf(name) === at)
+        .filter((name) => !here.has(name.toLowerCase()));
+
+      const row = (folder, label, iconName) =>
+        `<button data-move-to="${esc(folder)}" data-move-scope="${esc(group.accountId)}">${icon(iconName)}<span>${esc(label)}</span></button>`;
+
+      const fixed = MOVE_FIXED.filter((f) => !here.has(f.folder))
+        .map((f) => row(f.folder, f.label, f.icon))
+        .join('');
+      const extras = custom.map((name) => row(name, name, 'doc')).join('');
+      if (!fixed && !extras) {
+        return `<div class="move-empty">${
+          multiAccount ? `${esc(summary(group.accountId))}：` : ''
+        }没有其他可移动的文件夹</div>`;
+      }
+      return [
+        multiAccount ? `<div class="move-cap">${esc(summary(group.accountId))}</div>` : '',
+        fixed,
+        extras ? `<div class="move-cap">自建文件夹</div>${extras}` : '',
+      ].join('');
+    })
+    .join('');
+
+  pop.hidden = false;
+  const width = pop.offsetWidth || 200;
+  const height = pop.offsetHeight || 220;
+  pop.style.left = `${Math.max(8, Math.min(state.movePoint.x, window.innerWidth - width - 8))}px`;
+  pop.style.top = `${Math.max(8, Math.min(state.movePoint.y, window.innerHeight - height - 8))}px`;
+}
+
+/** 移动到文件夹: the rows leave this view now, the new folder is committed to
+ *  the local store, and the cloud write is queued — see `move_queue`. */
+async function runMoveTo(threadIds, folder, accountId = '') {
+  const ids = accountId
+    ? threadIds.filter((id) => threadAccountId(id) === accountId)
+    : threadIds;
+  const messageIds = [...new Set(ids.flatMap((id) => threadMessageIds(id)))];
+  if (!messageIds.length) return false;
+  const name = moveLabel(folder, accountId);
+  return runOptimisticMove({
+    threadIds: ids,
+    messageIds,
+    target: folder,
+    toastText: ids.length > 1 ? `已移动 ${ids.length} 个会话到「${name}」` : `已移动到「${name}」`,
+    call: () => api('/mail/move', { method: 'POST', body: { ids: messageIds, folder } }),
+  });
 }
 
 async function exportEml() {
@@ -5047,26 +5379,52 @@ function acUpdate(field) {
 
 /* ---------------------------------------------------------- priority actions */
 
-/** Manual verdict on one message: trains Bayes locally and re-files it on the
- *  server when the target folder differs from where it sits now. */
+/** Manual verdict on one conversation: trains Bayes locally and re-files it on
+ *  the server when the target folder differs from where it sits now.
+ *
+ *  A verdict that changes the folder (标为垃圾 / 不是垃圾) goes through the same
+ *  optimistic path as 删除 and 归档 — the row leaves the current view at once —
+ *  while a verdict that only changes the score (标为重要) just repaints the
+ *  badge, because nothing moves. */
 async function setMessagePriority(messageId, level, { threadId = null, quiet = false } = {}) {
   if (!messageId) return;
-  try {
-    const out = await api('/mail/priority', { method: 'POST', body: { id: messageId, priority: level } });
-    if (!quiet) {
-      toast(level === 0 ? '已标为垃圾并移入垃圾邮件' : level === 2 ? '已标为重要' : '已恢复普通');
+  const ownerId =
+    threadId ||
+    state.threads.find((t) => (t.messageIds || []).includes(messageId) || t.lastMessageId === messageId)
+      ?.id ||
+    null;
+  const owner = ownerId ? state.threads.find((t) => t.id === ownerId) : null;
+  const role = String(owner?.folderRole || '').toLowerCase();
+  const inJunk = role === 'spam' || role === 'junk';
+  const leaves = level === 0 ? !inJunk : inJunk;
+
+  if (!leaves || !ownerId) {
+    try {
+      await api('/mail/priority', { method: 'POST', body: { id: messageId, priority: level } });
+      if (!quiet) toast(level === 0 ? '已标为垃圾' : level === 2 ? '已标为重要' : '已恢复普通');
+      if (owner) {
+        owner.priority = level;
+        renderList();
+      }
+      if (state.thread) renderThread();
+    } catch (err) {
+      toast(err.message, 'error');
     }
-    // A move invalidates the open thread (its message is gone from this folder).
-    if (out?.movedTo && state.activeId && state.activeId === threadId) {
-      state.activeId = null;
-      state.thread = null;
-      closeReaderPane();
-    }
-    await loadThreads({ silent: true });
-    if (state.thread) renderThread();
-  } catch (err) {
-    toast(err.message, 'error');
+    return;
   }
+
+  // Every child of the conversation moves, so the thread cannot reappear from
+  // an older reply that stayed in the inbox.
+  const ids = threadMessageIds(ownerId);
+  await runOptimisticMove({
+    threadIds: [ownerId],
+    messageIds: ids,
+    toastText: quiet ? '' : level === 0 ? '已标为垃圾并移入垃圾邮件' : '已恢复为正常邮件并移回收件箱',
+    call: () =>
+      Promise.all(
+        ids.map((id) => api('/mail/priority', { method: 'POST', body: { id, priority: level } })),
+      ),
+  });
 }
 
 function setFocus(focus) {
@@ -5098,12 +5456,20 @@ function openCtxMenu(event, thread) {
   const menu = $('#ctx-menu');
   if (!menu) return;
   state.ctxThread = thread;
+  // Where the menu was opened, so 「移动到…」 can put its picker in the same
+  // place once this menu closes.
+  state.ctxPoint = { x: event.clientX, y: event.clientY };
+  // 彻底删除 only makes sense for mail already in 回收站 — offering it on an
+  // inbox row would be a one-click data loss.
+  const inTrash = String(thread.folderRole || '').toLowerCase() === 'trash';
   menu.innerHTML = `
     <button data-ctx="important">${icon('star')}标为重要</button>
     <button data-ctx="junk">${icon('spam')}标为垃圾</button>
     <button data-ctx="read">${icon('check')}标为已读</button>
     <button data-ctx="archive">${icon('archive')}归档</button>
-    <button data-ctx="trash">${icon('trash')}删除</button>`;
+    <button data-ctx="move">${icon('move')}移动到…</button>
+    <button data-ctx="trash">${icon('trash')}删除</button>
+    ${inTrash ? `<button data-ctx="purge" class="danger">${icon('trash')}彻底删除</button>` : ''}`;
   menu.hidden = false;
   const width = menu.offsetWidth || 180;
   const height = menu.offsetHeight || 170;
@@ -5131,6 +5497,19 @@ async function runCtxAction(action) {
   }
   if (action === 'archive') return moveThread(thread.id, 'archive');
   if (action === 'trash') return moveThread(thread.id, 'trash');
+  if (action === 'move') {
+    // The picker opens where this menu was: the menu closes above, so without
+    // the remembered point it would land in the top-left corner.
+    return openMovePop(state.ctxPoint, [thread.id]);
+  }
+  if (action === 'purge') {
+    // Permanent deletion asks first: there is no undo for this one.
+    if (await askConfirm('彻底删除这个会话？此操作不可恢复。', { title: '彻底删除' })) {
+      return purgeThreads([thread.id]);
+    }
+    return undefined;
+  }
+  return undefined;
 }
 
 /* ------------------------------------------------------------------ events */
@@ -5337,7 +5716,7 @@ function bindEvents() {
       clearSelection();
       return;
     }
-    await runBulkAction(btn.dataset.bulk);
+    await runBulkAction(btn.dataset.bulk, btn);
   });
 
   $('#thread-messages').addEventListener('click', (event) => {
@@ -5365,6 +5744,8 @@ function bindEvents() {
   $('#btn-back').addEventListener('click', () => {
     closeReaderPane();
     $('#btn-not-junk').hidden = true;
+    const purgeBtn = $('#btn-purge');
+    if (purgeBtn) purgeBtn.hidden = true;
     state.activeId = null;
     state.thread = null;
     renderList();
@@ -5372,6 +5753,22 @@ function bindEvents() {
 
   $('#btn-archive').addEventListener('click', () => state.activeId && moveThread(state.activeId, 'archive'));
   $('#btn-trash').addEventListener('click', () => state.activeId && moveThread(state.activeId, 'trash'));
+  // 移动到… from the reader: the picker opens under the toolbar button, and a
+  // second click on it closes the picker again.
+  $('#btn-move').addEventListener('click', (event) => {
+    const pop = $('#move-pop');
+    if (pop && !pop.hidden) {
+      closeMovePop();
+      return;
+    }
+    if (state.activeId) openMovePop(event.currentTarget, [state.activeId]);
+  });
+  // 彻底删除 from the reader: same two-step confirmation as the context menu.
+  $('#btn-purge').addEventListener('click', async () => {
+    if (!state.activeId) return;
+    const ok = await askConfirm('彻底删除这个会话？此操作不可恢复。', { title: '彻底删除' });
+    if (ok) purgeThreads([state.activeId]);
+  });
   // Put a misfiled message back in the inbox (shown only inside 垃圾邮件).
   $('#btn-not-junk').addEventListener('click', () => {
     if (state.activeId) moveThread(state.activeId, 'inbox', { message: '已移回收件箱' });
@@ -5625,14 +6022,29 @@ function bindEvents() {
     const btn = event.target.closest('[data-ctx]');
     if (btn) runCtxAction(btn.dataset.ctx);
   });
+  // 「移动到…」: the ids are read before closing, because closing clears them.
+  $('#move-pop').addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-move-to]');
+    if (!btn) return;
+    const ids = state.moveIds.slice();
+    const scope = btn.dataset.moveScope || '';
+    closeMovePop();
+    runMoveTo(ids, btn.dataset.moveTo, scope);
+  });
   document.addEventListener('mousedown', (event) => {
     if (!event.target.closest('#ctx-menu')) closeCtxMenu();
+    // The toolbar button that opens the picker also has to toggle it shut
+    // instead of closing and immediately reopening on the same click.
+    if (!event.target.closest('#move-pop') && !event.target.closest('#btn-move') && !event.target.closest('[data-bulk="move"]')) {
+      closeMovePop();
+    }
     if (!event.target.closest('#contact-pop') && !event.target.closest('[data-contact-email]')) {
       closeContactPopover();
     }
   });
   window.addEventListener('resize', () => {
     closeCtxMenu();
+    closeMovePop();
     closeContactPopover();
   });
 }
@@ -5652,6 +6064,7 @@ function onGlobalKey(event) {
 
   if (event.key === 'Escape') {
     if (!$('#settings-modal').hidden) return closeSettings();
+    if ($('#move-pop') && !$('#move-pop').hidden) return closeMovePop();
     if (!$('#compose').hidden) {
       // First Escape dismisses an open popover, the second one closes (and
       // stashes) the composer.
@@ -5692,6 +6105,12 @@ function onGlobalKey(event) {
   if (event.key === 'r' && state.thread) openCompose({ mode: 'reply', thread: state.thread });
   if (event.key === 'e' && state.activeId) moveThread(state.activeId, 'archive');
   if (event.key === '#' && state.activeId) moveThread(state.activeId, 'trash');
+  // Shift+Delete = 彻底删除, the convention every mail client uses. It only
+  // fires for mail already in 已删除, so it can never skip the trash.
+  if (event.key === 'Delete' && event.shiftKey && state.activeId) {
+    event.preventDefault();
+    purgeThreads([state.activeId]);
+  }
 }
 
 /** Drop an account from every piece of UI state the moment the backend has

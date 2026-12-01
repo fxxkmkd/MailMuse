@@ -20,6 +20,7 @@
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/><path d="M10 11v6M14 11v6"/></symbol>
   <symbol id="i-spam" viewBox="0 0 24 24"><path d="M12 3l9 16H3L12 3z"/><path d="M12 9v5M12 16.5v.5"/></symbol>
   <symbol id="i-archive" viewBox="0 0 24 24"><path d="M3 5h18v4H3zM5 9v10h14V9"/><path d="M10 13h4"/></symbol>
+  <symbol id="i-move" viewBox="0 0 24 24"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4l2 2.5h8A1.5 1.5 0 0 1 20 9v9a1.5 1.5 0 0 1-1.5 1.5h-14A1.5 1.5 0 0 1 3 18V6.5z"/><path d="M9 13.5h6"/><path d="M12.8 11.2l2.4 2.3-2.4 2.3"/></symbol>
   <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9.2" cy="8.4" r="3.2"/><path d="M3.4 19.2c0-3 2.6-4.8 5.8-4.8s5.8 1.8 5.8 4.8"/><path d="M16.4 5.6a3 3 0 0 1 0 5.8"/><path d="M18.2 14.9c1.6.6 2.6 1.9 2.6 3.7"/></symbol>
   <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2 2 2 0 1 1-4 0 1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.7 1.7 0 0 0 3 15a2 2 0 1 1 0-4 1.7 1.7 0 0 0 1.5-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.7 1.7 0 0 0 10 4a2 2 0 1 1 4 0 1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.7 1.7 0 0 0 21 11a2 2 0 1 1 0 4z"/></symbol>
   <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></symbol>
@@ -160,6 +161,11 @@
         <button class="mini-btn" data-bulk="junk">标为垃圾</button>
         <button class="mini-btn" data-bulk="archive">归档</button>
         <button class="mini-btn" data-bulk="trash">删除</button>
+        <!-- Same picker as the row context menu: any server folder, plus the
+             account's own custom folders. -->
+        <button class="mini-btn" data-bulk="move">移动到…</button>
+        <!-- Only inside 已删除: permanent removal has no undo. -->
+        <button class="mini-btn danger" data-bulk="purge" hidden>彻底删除</button>
         <button class="icon-btn sm" data-bulk="clear" title="取消选择"><svg><use href="#i-close"/></svg></button>
       </div>
       <!-- Inbox focus: the classifier scores every message 0/1/2, this
@@ -186,6 +192,9 @@
         <button class="icon-btn" id="btn-back" title="返回列表"><svg><use href="#i-back"/></svg></button>
         <button class="icon-btn" id="btn-archive" title="归档 (e)"><svg><use href="#i-archive"/></svg></button>
         <button class="icon-btn" id="btn-trash" title="删除 (#)"><svg><use href="#i-trash"/></svg></button>
+        <button class="icon-btn" id="btn-move" title="移动到文件夹"><svg><use href="#i-move"/></svg></button>
+        <!-- Shown only for mail already in 已删除: no undo from here. -->
+        <button class="icon-btn danger" id="btn-purge" title="彻底删除（不可恢复）" hidden><svg><use href="#i-trash"/></svg></button>
         <button class="icon-btn" id="btn-unread" title="标为未读"><svg><use href="#i-inbox"/></svg></button>
         <button class="icon-btn" id="btn-not-junk" title="不是垃圾邮件（移回收件箱）" hidden><svg><use href="#i-inbox"/></svg></button>
         <button class="icon-btn" id="btn-prio-important" title="标为重要（重点）"><svg><use href="#i-star"/></svg></button>
@@ -489,6 +498,10 @@
 
 <!-- right-click menu for thread rows -->
 <div class="ctx-menu" id="ctx-menu" hidden></div>
+
+<!-- 「移动到…」 folder picker: same shell as the context menu, filled per
+     account so a custom folder of one mailbox is never offered for another. -->
+<div class="ctx-menu move-pop" id="move-pop" role="menu" aria-label="移动到文件夹" hidden></div>
 
 <div class="toast-stack" id="toasts"></div>
 <!-- Undo send: a toast that owns a 5 s timer instead of a message. -->

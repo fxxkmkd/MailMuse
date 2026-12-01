@@ -83,7 +83,13 @@ export const calls = [
   // opened: every unread child travels in one call.
   ['/mail/flags', { method: 'POST', body: { id: 'm_1', seen: true, flagged: false } }],
   ['/mail/flags', { method: 'POST', body: { ids: ['m_1', 'm_2'], seen: true } }],
-  ['/mail/move', { method: 'POST', body: { id: 'm_1', folder: 'archive' } }],
+  // The batch form the UI actually sends: a thread action re-files every child,
+  // and a custom folder name is passed through verbatim.
+  ['/mail/move', { method: 'POST', body: { ids: ['m_1', 'm_2'], folder: 'trash' } }],
+  ['/mail/move', { method: 'POST', body: { ids: ['m_1'], folder: '项目' } }],
+  // 删除 → 回收站 (permanent false) and 彻底删除 (permanent true).
+  ['/mail/delete', { method: 'POST', body: { ids: ['m_1'], permanent: false } }],
+  ['/mail/delete', { method: 'POST', body: { ids: ['m_1', 'm_2'], permanent: true } }],
   [
     '/mail/send',
     {

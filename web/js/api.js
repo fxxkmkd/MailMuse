@@ -105,7 +105,15 @@ export function toCommand(path, { method = 'GET', body, query } = {}) {
       { params: { accountId: q.accountId ?? body?.accountId, folder: q.folder ?? body?.folder } },
     ],
     'mail/flags': ['set_flags', { body: body || {} }],
-    'mail/move': ['move_message', { body: body || {} }],
+    // Folder moves take a *batch*: a thread action sends every child id, so a
+    // conversation cannot leave half its replies in the old folder. The backend
+    // commits the new folder locally and pushes the server write in the
+    // background, so `await api(...)` returning means "done" for the UI.
+    'mail/move': ['move_messages', { body: body || {} }],
+    // 删除 (permanent=false → 回收站) and 彻底删除 (permanent=true). Both take
+    // the same batch shape as `mail/move`; the body rides through untouched so
+    // the call sites and the Rust structs cannot drift apart.
+    'mail/delete': ['delete_messages', { body: body || {} }],
     // Manual priority feedback (标为垃圾 / 标为重要): trains the model locally
     // and pushes the message to and from the junk folder on the server.
     'mail/priority': ['update_message_priority', { body: body || {} }],

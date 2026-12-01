@@ -2216,6 +2216,28 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
 }
 .ctx-menu button:hover { background: var(--hover); color: var(--text); }
 .ctx-menu button svg { width: 14px; height: 14px; }
+.ctx-menu button.danger { color: var(--danger); }
+.ctx-menu button.danger:hover { background: var(--danger-soft); color: var(--danger); }
+.ctx-menu button[disabled] { color: var(--muted); pointer-events: none; }
+
+/* 「移动到…」 folder picker — the context-menu shell, scrollable so a mailbox
+   with fifty folders cannot run off the screen, with a caption per group. */
+.move-pop { max-height: min(58vh, 420px); overflow-y: auto; overscroll-behavior: contain; }
+.move-pop .move-cap {
+  padding: 4px 10px 5px;
+  font-size: 11px; font-weight: 600; letter-spacing: .03em;
+  color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.move-pop .move-cap:not(:first-child) {
+  margin-top: 4px; padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.move-pop button span {
+  flex: 1; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.move-pop .move-empty { padding: 6px 10px 8px; font-size: 12px; color: var(--muted); }
 
 /* ---------------------------------------------- verification code & quotes -- */
 

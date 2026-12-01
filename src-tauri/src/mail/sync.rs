@@ -288,6 +288,11 @@ pub(crate) fn mailbox_was_renewed(
     }
     // The wire name is what `Message.mailbox` holds; compare both so a cursor
     // recorded against a decoded name still matches its wire-named rows.
+    //
+    // A row the user filed *elsewhere* keeps its place: its UID belongs to the
+    // old mailbox generation, but the message itself is now logically in
+    // 归档 / 垃圾邮件 / 回收站 and deleting it here would silently empty those
+    // views. Its stale UID is harmless — nothing addresses it any more.
     let stale: Vec<String> = state
         .store
         .messages_for_account(account_id)
@@ -296,6 +301,9 @@ pub(crate) fn mailbox_was_renewed(
             m.mailbox.eq_ignore_ascii_case(mailbox)
                 || providers::decode_modified_utf7(&m.mailbox).eq_ignore_ascii_case(mailbox)
         })
+        // Only rows that still claim to live *in* this mailbox generation. A
+        // row the user filed elsewhere is logically somewhere else now.
+        .filter(|m| m.local_move_at.is_none() && folder_is_mailbox(m, mailbox))
         .map(|m| m.id)
         .collect();
     let dropped = stale.len();
@@ -847,7 +855,14 @@ async fn sync_folder_locked(
         fetch_imap_window(&state, &account, &cred, folder, limit).await?;
 
     let fetched = remote.len();
-    let persisted_role = providers::role_for_folder(&mailbox);
+    // A custom folder has no system role: `role_for_folder` answers "custom",
+    // which is not a folder anything can be listed by. Its own name is what
+    // `commit_move` writes into `folder_role`, so persisting the name is what
+    // keeps a 移动到… from being undone by the next sync of that folder.
+    let persisted_role = match providers::role_for_folder(&mailbox) {
+        role if role == "custom" => providers::decode_modified_utf7(&mailbox),
+        role => role,
+    };
     let state_for_persist = state.clone();
     let account_id = account.id.clone();
     let mailbox_for_persist = mailbox.clone();
@@ -1001,6 +1016,63 @@ fn duplicate_score(role: &str, has_body: bool, has_attachments: bool) -> i32 {
     score
 }
 
+/// Is this row's *logical* folder still the physical mailbox being recycled?
+///
+/// A UIDVALIDITY bump invalidates the UIDs of one mailbox, so only rows that
+/// still describe mail in it may be dropped. `folder_role` is compared against
+/// the role the mailbox itself carries: `INBOX` → `inbox`, `[Gmail]/Trash` →
+/// `trash`, and a custom label keeps `custom` on both sides.
+fn folder_is_mailbox(message: &Message, mailbox: &str) -> bool {
+    let role = providers::role_for_folder(mailbox);
+    if role == "custom" {
+        // Custom labels are addressed by name, not by role.
+        return true;
+    }
+    let logical = if message.folder_role.is_empty() {
+        "inbox"
+    } else {
+        message.folder_role.as_str()
+    };
+    logical.eq_ignore_ascii_case(&role)
+}
+
+/// How long a locally filed message may keep its folder while the cloud write
+/// is still in flight (or failed and is being retried).
+///
+/// Long enough for a background move queue that runs behind a slow IMAP login,
+/// short enough that a message the user later moved *elsewhere* (in Gmail, on
+/// the phone) is not pinned here forever.
+const LOCAL_MOVE_GRACE_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Which `folder_role` a synced message should end up with.
+///
+/// The local database is committed before the server is told about a move, so a
+/// sync can observe the message in its old folder while the move queue is still
+/// working. Overwriting the role there is what made an archived message bounce
+/// back into the inbox (and made the archive view look empty on Gmail, where the
+/// message is simply absent from `INBOX` afterwards). A row that carries
+/// `local_move_at` therefore keeps its role until the server agrees — which
+/// clears the stamp — or the grace window expires.
+fn folder_after_sync(
+    existing: Option<&Message>,
+    remote_role: &str,
+    now: i64,
+) -> (String, Option<i64>) {
+    let Some(old) = existing else {
+        return (remote_role.to_string(), None);
+    };
+    if old.folder_role.eq_ignore_ascii_case(remote_role) {
+        // Server agrees with us: the pending move is confirmed, forget it.
+        return (remote_role.to_string(), None);
+    }
+    match old.local_move_at {
+        Some(at) if now.saturating_sub(at) <= LOCAL_MOVE_GRACE_MS => {
+            (old.folder_role.clone(), old.local_move_at)
+        }
+        _ => (remote_role.to_string(), None),
+    }
+}
+
 fn persist(
     state: &AppState,
     account_id: &str,
@@ -1066,7 +1138,12 @@ fn persist(
             row.flagged_updated_at = flagged_updated_at;
             // The message may have been filed into this folder by another
             // client; the role has to follow or the sidebar counts it wrongly.
-            row.folder_role = role.to_string();
+            // A folder the user just changed here wins until the server agrees
+            // (see `folder_after_sync`) — otherwise archiving a message and
+            // hitting a sync seconds later put it straight back in the inbox.
+            let (folder_role, local_move_at) = folder_after_sync(Some(&row), role, now);
+            row.folder_role = folder_role;
+            row.local_move_at = local_move_at;
             // …and if that folder is junk, an auto-scored row follows it down.
             // A manual verdict is the user's, not the server's, so it stays.
             if junk_folder && row.priority_source == "auto" {
@@ -1186,6 +1263,9 @@ fn persist(
         // One-time codes are read once, here: the list shows a copy chip on
         // every verification mail and must not re-scan bodies to do it.
         let otp = crate::extract::otp(&parsed.subject, &parsed.text);
+        // Same guard as the flags-only branch: a message the user just filed
+        // somewhere else keeps that folder until the server catches up.
+        let (folder_role, local_move_at) = folder_after_sync(existing.as_ref(), role, now);
         batch.push(Message {
             id,
             account_id: account_id.to_string(),
@@ -1209,7 +1289,8 @@ fn persist(
             attachments: parsed.attachments,
             labels,
             snooze_until: snooze,
-            folder_role: role.to_string(),
+            folder_role,
+            local_move_at,
             flags_updated_at,
             flagged_updated_at,
             remote_id,
@@ -1308,6 +1389,7 @@ mod tests {
             labels: vec![],
             snooze_until: None,
             folder_role: "inbox".into(),
+            local_move_at: None,
             flags_updated_at: guard,
             flagged_updated_at: None,
             remote_id: String::new(),

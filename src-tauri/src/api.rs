@@ -21,6 +21,7 @@ use crate::auth;
 use crate::error::{ApiError, ApiResult};
 use crate::mail::{accounts, ews, imap, mime, providers, smtp, sync};
 use crate::model::{Account, Address, Message, Thread};
+use crate::move_queue::{MoveJob, MoveQueue};
 use crate::query::SearchQuery;
 use crate::state::{AppState, PendingOauth, SignInPath};
 use crate::threads;
@@ -1447,6 +1448,8 @@ pub async fn delete_account(
     // its subscription (and its socket) alive for up to 30 minutes after the
     // account is gone.
     crate::mail::ews_push::stop(state.inner(), &id);
+    // Pending folder writes for this account have no mailbox to land in.
+    state.moves.clear(&id);
     accounts::remove(&state, &id)?;
     Ok(json!({ "ok": true }))
 }
@@ -2223,87 +2226,165 @@ async fn write_ews_flags(
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct MoveRequest {
-    pub id: String,
+pub struct MoveBatch {
+    /// Store ids of every message to re-file. A thread action sends one entry
+    /// per child (the list summary carries `messageIds`), so a conversation
+    /// cannot leave half its replies behind.
+    #[serde(default)]
+    pub ids: Vec<String>,
+    /// Target role: `trash` / `archive` / `spam` / `inbox` / a folder name.
     pub folder: String,
 }
 
-#[tauri::command]
-pub async fn move_message(
-    state: tauri::State<'_, Arc<AppState>>,
-    body: MoveRequest,
-) -> ApiResult<Value> {
-    let message = find_message(&state, &body.id)?;
-    let account = accounts::get(&state, &message.account_id)?;
-    // Serialise with sync: a fetch that started before the move must not
-    // persist the old row back into the store after it has been deleted.
-    let lock = state.sync_lock(&message.account_id);
-    let _guard = lock.lock().await;
-    relocate_locked(state.inner(), &account, &message, &body.folder).await
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteBatch {
+    #[serde(default)]
+    pub ids: Vec<String>,
+    /// `true` = 彻底删除 (gone from the server too). `false` = move to 回收站,
+    /// which is what the 删除 button means everywhere else.
+    #[serde(default)]
+    pub permanent: bool,
 }
 
-/// Move one message to a system role. Caller holds the per-account sync guard.
+/// Canonical role for a destination the UI named.
+fn canonical_role(folder: &str) -> String {
+    let lowered = folder.trim().to_ascii_lowercase();
+    match lowered.as_str() {
+        "" | "inbox" => "inbox".to_string(),
+        "trash" | "deleted" | "deleteditems" | "已删除" => "trash".to_string(),
+        "junk" | "spam" | "junkemail" => "spam".to_string(),
+        "archive" | "archives" | "all" | "allmail" => "archive".to_string(),
+        _ => folder.trim().to_string(),
+    }
+}
+
+/// Re-file messages locally, then queue the cloud write.
 ///
-/// IMAP performs a real `MOVE` and drops the local row so the next sync
-/// re-creates it where it landed; the other transports can only re-file the row
-/// locally. Shared by the move command and by `update_message_priority`, which
-/// has to push junk mail into (or out of) the server's junk folder.
-async fn relocate_locked(
-    state: &Arc<AppState>,
-    account: &crate::model::Account,
-    message: &Message,
-    role: &str,
-) -> ApiResult<Value> {
-    if account.usable_transport() != "imap" {
-        let mut updated = message.clone();
-        updated.folder_role = role.to_string();
-        state.store.messages.put(updated).map_err(ApiError::from)?;
+/// This is the one place a folder change is committed. The store is written
+/// before anything touches the network, so `list_threads`, the reader and the
+/// sidebar badges all see the new folder in the same tick as the click — the
+/// move is *done* from the user's point of view the moment this returns. The
+/// IMAP/EWS half happens in [`crate::move_queue`], and a failure there never
+/// rolls the local move back: the message really is where the UI says it is,
+/// the server just has not been told yet.
+///
+/// A missing id counts as "already handled" rather than an error. A rapid
+/// second click used to produce 「找不到该邮件」 because the first click had
+/// already deleted the row (IMAP path) — now the row stays put, so the second
+/// click finds it and is idempotent.
+fn commit_move(state: &Arc<AppState>, ids: &[String], role: &str) -> ApiResult<(usize, usize)> {
+    let now = crate::util::now_ms();
+    let junk = role.eq_ignore_ascii_case("spam");
+    let mut moved: Vec<Message> = Vec::with_capacity(ids.len());
+    let mut missing = 0usize;
+    for id in ids {
+        let Some(mut message) = state.store.messages.get(id) else {
+            missing += 1;
+            continue;
+        };
+        if message.folder_role.eq_ignore_ascii_case(role) && message.local_move_at.is_none() {
+            // Already there and already confirmed by the server — nothing to do.
+            continue;
+        }
+        message.folder_role = role.to_string();
+        // Tells the next sync to trust this role even though the server still
+        // shows the message in its old folder (see `sync::folder_after_sync`).
+        message.local_move_at = Some(now);
+        if junk {
+            // Junk is read by definition; a bold row in 垃圾邮件 would keep the
+            // badge lit for mail the user just dismissed.
+            message.flags.seen = true;
+        }
+        state
+            .store
+            .messages
+            .put(message.clone())
+            .map_err(ApiError::from)?;
+        MoveQueue::enqueue(state, MoveJob::file(&message, role));
+        moved.push(message);
+    }
+    if !moved.is_empty() {
+        let message_ids: Vec<&str> = moved.iter().map(|m| m.id.as_str()).collect();
         let _ = state.events.send(json!({
             "type": "move",
-            "accountId": message.account_id,
-            "messageId": message.id,
+            "accountId": moved[0].account_id,
+            "messageIds": message_ids,
             "folder": role,
             "at": now_iso(),
         }));
-        return Ok(json!({ "ok": true, "local": true }));
+    }
+    Ok((moved.len(), missing))
+}
+
+#[tauri::command]
+pub async fn move_messages(
+    state: tauri::State<'_, Arc<AppState>>,
+    body: MoveBatch,
+) -> ApiResult<Value> {
+    let role = canonical_role(&body.folder);
+    if role.is_empty() {
+        return Err(ApiError::bad("没有指定目标文件夹"));
+    }
+    let (updated, missing) = commit_move(state.inner(), &body.ids, &role)?;
+    Ok(json!({
+        "ok": true,
+        "updated": updated,
+        "missing": missing,
+        "folder": role,
+        "movedTo": role,
+    }))
+}
+
+/// 删除 / 彻底删除.
+///
+/// Deleting is a *move to 回收站* — the same local-first path as any other
+/// folder change — unless `permanent` is set, in which case the row leaves the
+/// local store at once and the server is told to drop it in the background.
+#[tauri::command]
+pub async fn delete_messages(
+    state: tauri::State<'_, Arc<AppState>>,
+    body: DeleteBatch,
+) -> ApiResult<Value> {
+    if !body.permanent {
+        let (updated, missing) = commit_move(state.inner(), &body.ids, "trash")?;
+        return Ok(json!({
+            "ok": true,
+            "updated": updated,
+            "missing": missing,
+            "folder": "trash",
+        }));
     }
 
-    let cred = accounts::credential(state, account).await?;
-    let acc = account.clone();
-    let mailbox = message.mailbox.clone();
-    let uid = message.uid;
-    let role = role.to_string();
-    let target = tokio::task::spawn_blocking({
-        let acc = acc.clone();
-        let resolve = role.clone();
-        let cred = match &cred {
-            imap::Credential::Password(p) => imap::Credential::Password(p.clone()),
-            imap::Credential::OAuth(t) => imap::Credential::OAuth(t.clone()),
+    let mut removed = 0usize;
+    let mut queued: Vec<&str> = Vec::new();
+    let mut account_id = String::new();
+    for id in &body.ids {
+        let Some(message) = state.store.messages.get(id) else {
+            continue;
         };
-        move || imap::resolve_folder(&acc, &cred, &resolve)
-    })
-    .await
-    .map_err(|e| ApiError::upstream(e.to_string()))?
-    .map_err(ApiError::upstream)?;
-
-    tokio::task::spawn_blocking(move || imap::move_message(&acc, &cred, &mailbox, uid, &target))
-        .await
-        .map_err(|e| ApiError::upstream(e.to_string()))?
-        .map_err(ApiError::upstream)?;
-
-    state
-        .store
-        .messages
-        .delete(&message.id)
-        .map_err(ApiError::from)?;
-    let _ = state.events.send(json!({
-        "type": "move",
-        "accountId": message.account_id,
-        "messageId": message.id,
-        "folder": role,
-        "at": now_iso(),
-    }));
-    Ok(json!({ "ok": true, "movedTo": role }))
+        if let Err(err) = state.store.messages.delete(id) {
+            crate::trace::log(&format!("purge | 本地删除失败 {id}: {err}"));
+            continue;
+        }
+        crate::blob::remove(&state.data_dir, id);
+        MoveQueue::enqueue(state.inner(), MoveJob::purge(&message));
+        if account_id.is_empty() {
+            account_id = message.account_id.clone();
+        }
+        removed += 1;
+        queued.push(id);
+    }
+    if !queued.is_empty() {
+        let _ = state.events.send(json!({
+            "type": "move",
+            "accountId": account_id,
+            "messageIds": queued,
+            "folder": "purged",
+            "at": now_iso(),
+        }));
+    }
+    Ok(json!({ "ok": true, "purged": removed }))
 }
 
 /* ---------------------------------------------------- contacts & priority */
@@ -2489,6 +2570,10 @@ pub struct PriorityPatch {
 
 /// Manual priority feedback: persist the verdict, teach the model, and move the
 /// message between the inbox and the server's junk folder.
+///
+/// The move half goes through [`commit_move`], so it is instant locally and the
+/// server write happens behind the click. That matters here more than anywhere
+/// else: 标为垃圾 is the button people hit twice when the list does not react.
 #[tauri::command]
 pub async fn update_message_priority(
     state: tauri::State<'_, Arc<AppState>>,
@@ -2497,8 +2582,6 @@ pub async fn update_message_priority(
     let level = body.priority.clamp(crate::classifier::LOW, crate::classifier::HIGH);
     let mut message = find_message(&state, &body.id)?;
     let account = accounts::get(&state, &message.account_id)?;
-    let lock = state.sync_lock(&message.account_id);
-    let _guard = lock.lock().await;
 
     let in_junk = crate::classifier::is_junk_folder(&message.folder_role, &message.mailbox);
     message.priority = level;
@@ -2517,19 +2600,27 @@ pub async fn update_message_priority(
         crate::trace::log(&format!("priority | 训练失败（不影响本次标记）: {err}"));
     }
 
-    state.store.messages.put(message.clone()).map_err(ApiError::from)?;
+    // The verdict itself first: it is what the list renders, and it must land
+    // even when the message is already in the right folder.
+    state
+        .store
+        .messages
+        .put(message.clone())
+        .map_err(ApiError::from)?;
 
-    // Server linkage. A move supersedes the local row on IMAP (it is deleted and
-    // re-created by the next sync in its new mailbox), which is exactly what the
-    // existing 移动/归档 flow does; other transports only re-file locally.
-    let mut moved = String::new();
-    if level == crate::classifier::LOW && !in_junk {
-        let out = relocate_locked(state.inner(), &account, &message, "spam").await?;
-        moved = out.get("movedTo").and_then(|v| v.as_str()).unwrap_or("spam").to_string();
+    // Then the folder, when the verdict implies one.
+    let target = if spam && !in_junk {
+        Some("spam")
     } else if level == crate::classifier::HIGH && in_junk {
-        let out = relocate_locked(state.inner(), &account, &message, "inbox").await?;
-        moved = out.get("movedTo").and_then(|v| v.as_str()).unwrap_or("inbox").to_string();
-    } else if level == crate::classifier::LOW {
+        Some("inbox")
+    } else {
+        None
+    };
+    let mut moved = String::new();
+    if let Some(role) = target {
+        commit_move(state.inner(), std::slice::from_ref(&message.id), role)?;
+        moved = role.to_string();
+    } else if spam {
         push_seen(state.inner(), &account, &message).await;
     }
 
@@ -2810,6 +2901,7 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
         labels: vec![],
         snooze_until: None,
         folder_role: "sent".into(),
+        local_move_at: None,
         flags_updated_at: None,
         flagged_updated_at: None,
         // EWS returns the id of the copy it filed into Sent Items. Keeping it
@@ -4348,7 +4440,8 @@ mod wire_args {
             "list_threads" => parse::<ThreadQuery>(wrapped("params")?, command),
             "get_thread" => parse::<ThreadRef>(wrapped("params")?, command),
             "set_flags" => parse::<FlagsPatch>(wrapped("body")?, command),
-            "move_message" => parse::<MoveRequest>(wrapped("body")?, command),
+            "move_messages" => parse::<MoveBatch>(wrapped("body")?, command),
+            "delete_messages" => parse::<DeleteBatch>(wrapped("body")?, command),
             "send_mail" => parse::<SendRequest>(wrapped("body")?, command),
             "schedule_mail" => {
                 let body = wrapped("body")?;
@@ -4471,6 +4564,7 @@ mod list_filter_tests {
             labels: vec![],
             snooze_until: None,
             folder_role: role.into(),
+            local_move_at: None,
             flags_updated_at: None,
             flagged_updated_at: None,
             remote_id: String::new(),

@@ -182,6 +182,18 @@ pub struct Message {
     pub snooze_until: Option<String>,
     #[serde(default)]
     pub folder_role: String,
+    /// Unix milliseconds of the last **local** folder move (archive / trash /
+    /// junk / custom) whose cloud write has not been confirmed yet.
+    ///
+    /// The folder a row belongs to is decided here first and pushed to the
+    /// server afterwards, so a sync that runs in between still sees the message
+    /// in its *old* remote folder. Without this stamp the next fetch would
+    /// rewrite `folder_role` back to the server's view and the mail would jump
+    /// back into the inbox a few seconds after the user archived it — the
+    /// "归档后自己又回来了" report. Set on the local commit, cleared as soon as
+    /// the server agrees (or the grace window in `sync::persist` expires).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_move_at: Option<i64>,
     /// Unix milliseconds of the last *local* flag change whose remote write did
     /// not land. While this is set, a sync must not let a stale server snapshot
     /// flip `seen`/`flagged` back — that is the "read it, and the unread badge
@@ -595,6 +607,11 @@ impl Thread {
             // Store id of the last message: bulk list actions (mark read,
             // archive, delete) target it without a per-thread detail fetch.
             "lastMessageId": last.map(|m| m.id.clone()).unwrap_or_default(),
+            // Every child's store id. A thread action (archive / delete / move)
+            // has to re-file *all* of it: sending only the newest message left
+            // the older replies in the inbox, so the conversation reappeared in
+            // the list it was just removed from.
+            "messageIds": self.messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
             "unread": self.unread,
             "unreadCount": unread_count,
             // Exact ids of the unread children: opening the thread (or 全选 →

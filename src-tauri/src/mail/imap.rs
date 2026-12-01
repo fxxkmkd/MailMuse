@@ -1036,6 +1036,144 @@ pub fn move_message(
     })
 }
 
+/// How this server models 「归档」.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchivePlan {
+    /// A real archive folder exists (`Archive`, `Archives`, …): `MOVE` into it.
+    Folder(String),
+    /// The server files mail by *label*, not by folder (Gmail). There is no
+    /// `Archive` mailbox to move to — a message is archived exactly when its
+    /// `INBOX` label is gone, i.e. when it is expunged from `INBOX`. It stays in
+    /// `All Mail`.
+    DropInboxLabel,
+    /// Neither exists. The move stays local and the cloud copy is left alone.
+    LocalOnly,
+}
+
+/// Decide [`ArchivePlan`] from a `LIST` snapshot. Split out so the rule can be
+/// tested without a server.
+fn plan_from_entries(entries: &[FolderEntry], mailbox: &str) -> ArchivePlan {
+    // A mirror `All Mail` (\All) is the tell-tale of a label server: mail lives
+    // in one pool and "folders" are labels on top of it. Moving into it would
+    // be a no-op that leaves the Inbox label in place — which is exactly why
+    // 归档 looked broken on Gmail: the row moved locally, the server never did.
+    if entries
+        .iter()
+        .any(|e| e.mirror && e.role == "archive")
+    {
+        return ArchivePlan::DropInboxLabel;
+    }
+    match entries
+        .iter()
+        .find(|e| e.role == "archive" && e.selectable && !e.mirror)
+    {
+        Some(folder) if !folder.name.eq_ignore_ascii_case(mailbox) => {
+            ArchivePlan::Folder(folder.wire.clone())
+        }
+        _ => ArchivePlan::LocalOnly,
+    }
+}
+
+/// Archive one message: `uid` in `mailbox`.
+///
+/// Returns the plan that was applied so the caller can log what the server
+/// actually did. Addresses the message by `Message-ID` when we have one — the
+/// stored UID goes stale as soon as the message is re-filed by another client,
+/// and a UID that no longer exists makes `MOVE` succeed while doing nothing.
+pub fn archive_message(
+    acc: &Account,
+    cred: &Credential,
+    mailbox: &str,
+    uid: u32,
+    message_id: &str,
+) -> Result<ArchivePlan, String> {
+    with_session(acc, cred, |session| {
+        session
+            .select(mailbox)
+            .map_err(|e| format!("打开文件夹失败: {e}"))?;
+        let entities = folder_entries(session)?;
+        let plan = plan_from_entries(&entities, mailbox);        let Some(uid) = live_uid(session, uid, message_id) else {
+            // Already gone from this mailbox: the goal state is reached.
+            return Ok(plan);
+        };
+        match &plan {
+            ArchivePlan::Folder(target) => move_in_session(session, uid, target)?,
+            ArchivePlan::DropInboxLabel => expunge_one(session, uid)?,
+            ArchivePlan::LocalOnly => {}
+        }
+        Ok(plan)
+    })
+}
+
+/// Permanently remove one message from `mailbox` (the trash view's 彻底删除).
+pub fn purge_message(
+    acc: &Account,
+    cred: &Credential,
+    mailbox: &str,
+    uid: u32,
+    message_id: &str,
+) -> Result<(), String> {
+    with_session(acc, cred, |session| {
+        session
+            .select(mailbox)
+            .map_err(|e| format!("打开文件夹失败: {e}"))?;
+        match live_uid(session, uid, message_id) {
+            Some(uid) => expunge_one(session, uid),
+            // Not there any more — the message is already gone.
+            None => Ok(()),
+        }
+    })
+}
+
+/// The UID this message still has in the selected mailbox, if any.
+///
+/// Prefers a `HEADER Message-ID` search (survives re-filing by another client
+/// and `UIDVALIDITY` churn); falls back to the UID we stored when the search
+/// finds nothing, because a server that does not index `Message-ID` would
+/// otherwise make every move look like "already gone".
+fn live_uid(session: &mut Session, stored: u32, message_id: &str) -> Option<u32> {
+    let wanted = message_id.trim().trim_matches(|c| c == '<' || c == '>');
+    if !wanted.is_empty() {
+        // Quotes and backslashes would break the search string; a Message-ID
+        // never legitimately contains them.
+        let needle = wanted.replace(['"', '\\'], "");
+        if let Ok(found) = session.uid_search(format!("HEADER Message-ID \"<{needle}>\"")) {
+            if let Some(uid) = found.into_iter().min() {
+                return Some(uid);
+            }
+        }
+    }
+    if stored == 0 {
+        None
+    } else {
+        Some(stored)
+    }
+}
+
+fn move_in_session(session: &mut Session, uid: u32, target: &str) -> Result<(), String> {
+    if session.uid_mv(uid.to_string(), target).is_err() {
+        session
+            .uid_copy(uid.to_string(), target)
+            .map_err(|e| format!("复制到 {target} 失败: {e}"))?;
+        expunge_one(session, uid)?;
+    }
+    Ok(())
+}
+
+/// `\Deleted` + `UID EXPUNGE` for exactly one message.
+///
+/// A bare `EXPUNGE` would also drop every other message somebody else flagged
+/// in this mailbox, which is why `UIDPLUS` is tried first.
+fn expunge_one(session: &mut Session, uid: u32) -> Result<(), String> {
+    session
+        .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
+        .map_err(|e| format!("标记删除失败: {e}"))?;
+    if session.uid_expunge(uid.to_string()).is_err() {
+        session.expunge().map_err(|e| format!("清除邮件失败: {e}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1094,6 +1232,42 @@ mod tests {
     /// Gmail exports the same mail through INBOX, one folder per label and
     /// `All Mail` / `Important` / `Starred`. Fetching the last three stores
     /// every message twice, which is what this rule exists to stop.
+    /// 归档 means different things on a folder server and on a label server.
+    ///
+    /// Gmail has no `Archive` mailbox — `[Gmail]/All Mail` is a mirror of the
+    /// whole account, so "moving into it" changes nothing and the message keeps
+    /// its Inbox label. On those servers archive is "drop the Inbox label",
+    /// which is what `DropInboxLabel` tells the caller to do.
+    #[test]
+    fn archive_plan_matches_the_server_model() {
+        // Gmail: an \All mirror exists → expunge from INBOX.
+        let gmail = vec![
+            entry("INBOX", "INBOX", "inbox"),
+            FolderEntry {
+                mirror: true,
+                ..entry("[Gmail]/All Mail", "[Gmail]/All Mail", "archive")
+            },
+        ];
+        assert_eq!(
+            plan_from_entries(&gmail, "INBOX"),
+            ArchivePlan::DropInboxLabel
+        );
+
+        // Dovecot / Exchange / iCloud: a real Archive folder → MOVE into it.
+        let folder_server = vec![
+            entry("INBOX", "INBOX", "inbox"),
+            entry("Archive", "Archive", "archive"),
+        ];
+        assert_eq!(
+            plan_from_entries(&folder_server, "INBOX"),
+            ArchivePlan::Folder("Archive".into())
+        );
+
+        // Custom label only, no archive anywhere: keep the move local.
+        let plain = vec![entry("INBOX", "INBOX", "inbox")];
+        assert_eq!(plan_from_entries(&plain, "INBOX"), ArchivePlan::LocalOnly);
+    }
+
     #[test]
     fn whole_mailbox_mirrors_are_recognised() {
         use imap_proto::NameAttribute as A;

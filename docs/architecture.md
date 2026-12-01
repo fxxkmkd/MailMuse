@@ -27,6 +27,7 @@ mailmuse/
       blob.rs                原始报文与附件落盘（SHA-256 键名，超限拒绝）
       model.rs               Address / Message / Thread / Contact / Task / 摘要结构
       store.rs               追加式 JSONL 存储（无原生依赖，崩溃安全）
+      move_queue.rs          文件夹变更的后台云端队列（按账号 FIFO、合并去重、幂等容错）
       contacts.rs            联系人 CRUD、收件人记忆、写信补全聚合、vCard 3.0 导入导出
       classifier.rs          朴素贝叶斯分级（中文 2-gram + ASCII 分词）与四级优先级
       extract.rs             验证码 / 引用尾巴 / 退订目标 / Message-ID 归一化（纯函数，无 panic）
@@ -103,8 +104,19 @@ mailmuse/
 | 文件夹 | ✅ | ❌ | ✅ | ❌ |
 | 实时推送 | ✅ IDLE | ❌ | ✅ `StreamingSubscription` | ❌ |
 | 已读 / 星标写回 | ✅ | ❌ | ✅ `UpdateItem`（`message:IsRead` / `item:Flag`） | ❌ |
-| 移动 / 归档 | ✅ | ❌ | ⚠️ 仅本地 | ❌ |
+| 移动 / 归档 | ✅ `MOVE` / `COPY`+`EXPUNGE` | ❌ | ✅ `MoveItem` / `DeleteItem` | ❌ |
 | 发信 | SMTP | SMTP | ✅ EWS `CreateItem` + `MimeContent`（`SendAndSaveCopy` 存到已发送；支持回退 SMTP） | `MAPISendMailW` |
+
+## 文件夹变更：本地先提交，云端后同步
+
+删除 / 归档 / 标为垃圾 / 移动 / 彻底删除都是同一个动作——改变一封邮件所在的文件夹。**命令层不碰网络**：
+
+1. `api::commit_move` 先把新 `folder_role` 和 `local_move_at` 写进本地库，广播一条 `move` 事件，然后返回。列表、读信页、侧栏未读计数在这一刻就已经是新状态，所以「删除后立刻点已删除」看到的是已经进去的那封。
+2. 真正的 `IMAP MOVE` / `EWS MoveItem` 由 `move_queue` 在后台按账号串行执行：FIFO 保证同一个账号上「先归档再彻底删除」的顺序，合并去重把连点两下的两次写入折成一次，失败只记日志——本地库已经是用户的意图，重试是下一次同步的事。
+3. 云端写成功与否都不回滚本地。`local_move_at` 在 24 小时宽限内让同步信任本地文件夹（`sync::folder_after_sync`），否则慢服务器上的归档会被下一轮轮询按旧位置「送回收件箱」。
+4. 远端已经不在原处（另一个客户端抢先动了它）视为已完成：IMAP 用 `UID SEARCH HEADER Message-ID` 重新定位，EWS 把 `ErrorItemNotFound` 当成功。
+
+**Gmail 没有归档文件夹**。它的「所有邮件」是 `\All` 镜像，把信移进去等于什么都没做；`ArchivePlan` 由 LIST 输出判断服务器模型，标签型服务器走「从 INBOX 移除标签 + 本地记 `archive`」，文件夹型服务器走真正的 `MOVE`，两者都没有时只改本地。
 
 ## 已知限制
 
@@ -112,7 +124,7 @@ mailmuse/
 - **MAPI 的身份是「当前登录的 Windows 用户」**，程序里无法切换配置文件；只支持与程序同位数的 Outlook。
 - **POP3 没有已读状态**，本地标记不会回写服务器。
 - **EWS 用 Basic 认证**；OAuth 访问 EWS 需要额外的 `EWS.AccessAsUser.All` 作用域，未包含在默认流程里。
-- **EWS 的移动 / 归档目前只改本地文件夹归属**，没有发 `MoveItem`；下一次同步会把它按服务器位置重新归类。星标与已读是真正双向的。
+- **移动 / 归档同样是「本地先赢，云端后跟」**：命令返回时本地库已经改完，IMAP / EWS 的写入在后台队列里补（见上一节）。EWS 的自定义文件夹没有 distinguished id，后台任务会先用 `FindFolder` 按显示名换出 `FolderId` 再 `MoveItem`。
 - **星标的「谁说了算」按传输区分**（`FlagAuthority`）：本地刚改过、远端还没确认（24 小时宽限内）时以本地为准，避免下一次轮询把刚点的星打回去；其余情况 EWS 以服务器快照为准（手机上取消星标会同步回来），IMAP 则在服务器不回显 `\Flagged` 时保留本地星标（部分服务器只读该标记，照抄会丢星）。已读状态用同样规则，但星标与已读各有一条独立的守卫，互不续期。
 - **EWS 实时推送依赖服务器支持 `StreamingSubscription`**：老版本或受限的 on-prem 环境会拒绝订阅，此时程序自动退回 20/45 秒轮询，功能不受影响，只是延迟高一点。
 - **自动发现靠公开信息**，域名没有任何约定记录时会落空，手动填服务器即可（见 [服务器自动发现](discovery.md)）。

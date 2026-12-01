@@ -74,6 +74,10 @@ pub struct AppState {
     folder_sync: Mutex<HashMap<String, Instant>>,
     /// The sign-in currently waiting for a code — at most one.
     pending_oauth: Mutex<Option<Arc<PendingOauth>>>,
+    /// Cloud half of folder moves. A 删除 / 归档 / 移动 command commits the new
+    /// folder locally and returns; this queue drains the IMAP/EWS write behind
+    /// it, per account and in order. See [`crate::move_queue`].
+    pub moves: crate::move_queue::MoveQueue,
 }
 
 /// Which door a code came through.
@@ -231,6 +235,7 @@ impl AppState {
             last_send_at: Mutex::new(None),
             folder_sync: Mutex::new(HashMap::new()),
             pending_oauth: Mutex::new(None),
+            moves: crate::move_queue::MoveQueue::new(),
         })
     }
 

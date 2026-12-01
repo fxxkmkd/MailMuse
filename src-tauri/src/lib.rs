@@ -18,6 +18,7 @@ mod error;
 mod extract;
 mod mail;
 mod model;
+mod move_queue;
 mod paths;
 mod proxy;
 mod query;
@@ -198,7 +199,8 @@ pub fn run() {
             api::list_threads,
             api::get_thread,
             api::set_flags,
-            api::move_message,
+            api::move_messages,
+            api::delete_messages,
             api::send_mail,
             api::schedule_mail,
             api::discover_mail_config,
