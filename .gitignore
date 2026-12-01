@@ -19,3 +19,6 @@ Thumbs.db
 Desktop.ini
 .vscode/
 .idea/
+
+# WorkBuddy local workspace data (work logs, project memory)
+.workbuddy/

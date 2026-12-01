@@ -13,7 +13,7 @@ use crate::mail::imap::Credential;
 use crate::mail::providers;
 use crate::model::{Account, OauthTokens};
 use crate::state::AppState;
-use crate::util::{new_id, now_iso, now_ms};
+use crate::util::{new_id, now_iso};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -423,13 +423,4 @@ pub fn oauth_state_summary(_state: &AppState) -> Value {
         "providers": auth::availability(),
         "note": "内置 Thunderbird 公开客户端通道，开箱即可登录；本地回环端口在授权时随机分配，完成后立即释放。"
     })
-}
-
-#[allow(dead_code)]
-pub fn expiring_soon(account: &Account) -> bool {
-    account
-        .oauth
-        .as_ref()
-        .map(|t| t.expires_at > 0 && t.expires_at < now_ms() + 5 * 60 * 1000)
-        .unwrap_or(false)
 }

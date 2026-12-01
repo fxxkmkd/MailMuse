@@ -48,13 +48,6 @@ fn cache_set(key: String, value: Value) {
     }
 }
 
-#[allow(dead_code)]
-pub fn invalidate_thread(thread_id: &str) {
-    if let Ok(mut guard) = cache().lock() {
-        guard.retain(|k, _| !k.contains(thread_id));
-    }
-}
-
 /* ------------------------------------------------------------------ context */
 
 fn redact(text: &str) -> String {

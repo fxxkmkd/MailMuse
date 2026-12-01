@@ -410,11 +410,6 @@ function fitEmailFrames(root = document) {
   });
 }
 
-const plainText = (html) => {
-  const doc = new DOMParser().parseFromString(html || '', 'text/html');
-  return doc.body.textContent || '';
-};
-
 /**
  * Open a URL in the system default browser, never inside the app window.
  *
@@ -3133,13 +3128,6 @@ function composeHtml(editor = composeEditor()) {
   // A wrapper with the editor's own typography: some clients (and Outlook in
   // particular) otherwise fall back to Times New Roman 12pt.
   return `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;font-size:15px;line-height:1.7;color:#202124">${html}</div>`;
-}
-
-function splitAddresses(value) {
-  return String(value || '')
-    .split(/[,;，；]/)
-    .map((part) => part.trim())
-    .filter(Boolean);
 }
 
 function composePayload(account, { to, cc, bcc, attachments }) {

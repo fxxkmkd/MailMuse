@@ -2385,13 +2385,12 @@ dependencies = [
 
 [[package]]
 name = "mailmuse"
-version = "0.2.36"
+version = "0.2.37"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
  "encoding_rs",
- "futures-util",
  "imap",
  "imap-proto",
  "mailparse",

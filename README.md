@@ -25,7 +25,12 @@
 | 回信费脑子 | 结合线程上下文生成草稿，可指定语气与语言；未覆盖的问题留 `[TODO]` 而不是瞎编 |
 | 找邮件靠记忆 | Gmail 语法本地检索（`from:` `subject:` `has:attachment` `is:unread` `after:` `larger:`）+ 无结果时模型语义兜底 |
 | 附件收得下也发得出 | 收：图片与 PDF 直接在窗口内预览，其余交系统程序打开或另存，原始报文可导出 `.eml`；发：拖拽或选文件，`multipart/mixed` + RFC 2231 中文文件名 |
+| 附件散在各封邮件里 | 全局附件中心按时间倒序聚合所有非内嵌附件，按文件名模糊过滤，一点即存/开，不用逐封翻找 |
 | 看外语、听邮件 | 六种翻译后端可切换（含免密钥与本地部署），首选不可达时自动改用你配置的模型；系统语音朗读 + 听写 |
+| 邮件多了分不清轻重 | 自适应重要度分级：垃圾箱 / VIP / 强规则 / 本地朴素贝叶斯四道判定自动定级，手动「标为重要 / 垃圾」不被同步覆盖；已读与星标与服务器双向联动 |
+| 人记不全、邮件找不到人 | 本地通讯录：分组、vCard `.vcf` 一键导入导出，写信自动补全并合并「发过 / 收过」的历史往来地址，读信页直接显示对方分组 |
+| 验证码要复制、长串要翻、订阅要退 | 读信增强：验证码入库时提取、一键复制；引用历史默认折叠；一键退订走发件人自己的 `List-Unsubscribe` |
+| 发错就晚了 | 写信防呆：提到「附件」却忘传时弹提醒、发送后 5 秒可撤销、签名与发信别名按账号独立保存 |
 | 自建域名要手填一堆服务器 | 填完邮箱地址自动按 Autoconfig → DNS SRV → Autodiscover → Banner 探测四级找出服务器，用户只填密码（[细节](docs/discovery.md)） |
 | 不想被上传、不想被动计费 | 只填自己的 Key 或接本地 Ollama；AI 只读当前线程；无遥测、无账号体系、无云同步 |
 
@@ -102,7 +107,7 @@ cargo build --manifest-path src-tauri/Cargo.toml
 cd src-tauri
 cargo check --all-targets
 cargo clippy --all-targets -- -D warnings    # CI 同款
-cargo test                                    # 131 项，其中 2 项标了 ignored
+cargo test                                    # 全量单元测试 + command 奇偶性回归
 
 node --test web/tests/to-command.test.mjs     # 前端 ↔ 后端 command 契约
 ```

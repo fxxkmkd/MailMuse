@@ -11,8 +11,6 @@ use crate::model::Message;
 
 #[derive(Debug, Default, Clone)]
 pub struct SearchQuery {
-    #[allow(dead_code)]
-    pub raw: String,
     pub text: Vec<String>,
     pub from: Vec<String>,
     pub to: Vec<String>,
@@ -29,7 +27,7 @@ pub struct SearchQuery {
 
 impl SearchQuery {
     pub fn parse(raw: &str) -> Self {
-        let mut q = SearchQuery { raw: raw.trim().to_string(), ..Default::default() };
+        let mut q = SearchQuery::default();
         for token in split_tokens(raw) {
             let (key, value) = match token.split_once(':') {
                 Some((k, v)) => (k.to_ascii_lowercase(), v.trim().to_string()),

@@ -54,8 +54,6 @@ pub const GOOGLE_DEFAULT_CLIENT_SECRET: &str = "kSmqreRr0qwBWJgbf5Y-PjSU";
 pub const MICROSOFT_DEFAULT_CLIENT_ID: &str = "9e5f94bc-e8a4-4e73-b8be-63364c29d753";
 
 pub struct OauthClient {
-    #[allow(dead_code)]
-    pub key: &'static str,
     pub label: &'static str,
     pub auth_url: &'static str,
     pub token_url: &'static str,
@@ -90,7 +88,6 @@ pub struct OauthClient {
 /// `include_granted_scopes` is deprecated by Google, serves no purpose here
 /// and is what Thunderbird does not send, so it goes.
 pub const GOOGLE: OauthClient = OauthClient {
-    key: "google",
     label: "Google",
     auth_url: "https://accounts.google.com/o/oauth2/auth",
     token_url: "https://oauth2.googleapis.com/token",
@@ -104,7 +101,6 @@ pub const GOOGLE: OauthClient = OauthClient {
 };
 
 pub const MICROSOFT: OauthClient = OauthClient {
-    key: "microsoft",
     label: "Microsoft",
     auth_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
     token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token",

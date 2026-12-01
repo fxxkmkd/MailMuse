@@ -676,21 +676,6 @@ fn render_inner(outgoing: &Outgoing, include_bcc: bool) -> Vec<u8> {
     raw.into_bytes()
 }
 
-/// Types a mail client may show inline without asking (also used when serving
-/// downloads, so a stored `.html` cannot execute in the app's origin).
-///
-/// This is about *serving* a stored attachment over HTTP, not about the
-/// `Content-Disposition` we write when sending — see `render`.
-#[allow(dead_code)]
-pub fn is_inlineable(mime: &str) -> bool {
-    let m = mime.to_ascii_lowercase();
-    m.starts_with("image/")
-        || m == "application/pdf"
-        || m == "text/plain"
-        || m.starts_with("audio/")
-        || m.starts_with("video/")
-}
-
 fn ascii_fallback(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -709,17 +694,6 @@ fn rfc2231_filename(name: &str) -> String {
         return format!("filename=\"{name}\"");
     }
     format!("filename*=UTF-8''{}", pct(name))
-}
-
-/// Full `Content-Disposition` value carrying both the ASCII fallback and the
-/// RFC 5987 form, which is what browsers actually honour.
-#[allow(dead_code)]
-pub fn content_disposition(kind: &str, name: &str) -> String {
-    format!(
-        "{kind}; filename=\"{}\"; filename*=UTF-8''{}",
-        ascii_fallback(name),
-        pct(name)
-    )
 }
 
 fn pct(name: &str) -> String {

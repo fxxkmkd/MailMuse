@@ -962,18 +962,6 @@ pub fn resolve_folder_on(session: &mut Session, role: &str) -> Result<(String, S
         .ok_or_else(|| format!("服务器上没有找到 {role} 文件夹"))
 }
 
-#[allow(dead_code)]
-pub fn store_flags(
-    acc: &Account,
-    cred: &Credential,
-    mailbox: &str,
-    uid: u32,
-    add: &[&str],
-    remove: &[&str],
-) -> Result<(), String> {
-    store_flags_many(acc, cred, mailbox, &[uid], add, remove)
-}
-
 /// Set/clear flags on several UIDs of one mailbox in a single SELECT + UID
 /// STORE. Opening one connection per message (the old `store_flags` loop) made
 /// "mark this whole thread read" cost one IMAP login per child message.
@@ -1020,24 +1008,6 @@ pub fn store_flags_many(
     })
 }
 
-#[allow(dead_code)]
-pub fn copy_message(
-    acc: &Account,
-    cred: &Credential,
-    mailbox: &str,
-    uid: u32,
-    target: &str,
-) -> Result<(), String> {
-    with_session(acc, cred, |session| {
-        session
-            .select(mailbox)
-            .map_err(|e| format!("打开文件夹失败: {e}"))?;
-        session
-            .uid_copy(uid.to_string(), target)
-            .map_err(|e| format!("复制到 {target} 失败: {e}"))
-    })
-}
-
 /// MOVE when the server advertises it, COPY + \Deleted otherwise.
 pub fn move_message(
     acc: &Account,
@@ -1063,21 +1033,6 @@ pub fn move_message(
             let _ = session.expunge();
         }
         Ok(())
-    })
-}
-
-#[allow(dead_code)]
-pub fn append_to_sent(acc: &Account, cred: &Credential, raw: &[u8]) -> Result<(), String> {
-    with_session(acc, cred, |session| {
-        // APPEND needs the wire name, same as SELECT.
-        let folder = resolve_folder_on(session, "sent")
-            .map(|(wire, _)| wire)
-            .unwrap_or_else(|_| "Sent".to_string());
-        session
-            .append(folder.as_str(), raw)
-            .finish()
-            .map(|_| ())
-            .map_err(|e| format!("写入已发送文件夹失败: {e}"))
     })
 }
 

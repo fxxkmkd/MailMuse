@@ -390,15 +390,6 @@ pub fn send(
     Ok(reply.text())
 }
 
-#[allow(dead_code)]
-pub fn test(acc: &Account, cred: &Credential) -> Result<(), String> {
-    let mut reader = open(acc, cred)?;
-    let _ = reader.get_mut().write_all(b"QUIT\r\n");
-    let _ = reader.get_mut().flush();
-    let _ = read_reply(&mut reader);
-    Ok(())
-}
-
 /* --------------------------------------------------------------------- tests */
 
 #[cfg(test)]

@@ -279,18 +279,8 @@ where
     }
 
     /// Rewrite the file with one line per live row and reset the counters.
-    /// Kept as a public entry point for an explicit maintenance call; the
-    /// automatic trigger inside `put`/`put_many` uses `compact_locked`.
-    #[allow(dead_code)]
-    pub fn compact(&self) {
-        // Public entry point: acquire the file_lock ourselves, then defer to
-        // compact_locked so the internal caller in `put`/`put_many` can reuse
-        // the same path without double-locking.
-        let _guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.compact_locked();
-    }
-
-    /// Caller already holds `file_lock`.
+    /// The automatic trigger inside `put`/`put_many` calls `compact_locked`
+    /// directly, which reuses the caller-held `file_lock` without re-locking.
     fn compact_locked(&self) {
         let rows: Vec<T> = self.all();
         let tmp = self.path.with_extension("compact");
@@ -323,8 +313,6 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
 }
 
 pub struct Store {
-    #[allow(dead_code)]
-    pub dir: PathBuf,
     pub accounts: Jsonl<Account>,
     pub messages: Jsonl<Message>,
     pub drafts: Jsonl<Draft>,
@@ -356,7 +344,6 @@ impl Store {
             contacts: Jsonl::open(dir.join("contacts.jsonl")),
             bayes_tokens: Jsonl::open(dir.join("bayes_tokens.jsonl")),
             bayes_meta: Jsonl::open(dir.join("bayes_meta.jsonl")),
-            dir,
         }
     }
 
@@ -421,18 +408,6 @@ impl Store {
             .all()
             .into_iter()
             .filter(|m| m.account_id == account_id)
-            .collect();
-        rows.sort_by(|a, b| a.date.cmp(&b.date).then(a.uid.cmp(&b.uid)));
-        rows
-    }
-
-    #[allow(dead_code)]
-    pub fn messages_in(&self, account_id: &str, mailbox: &str) -> Vec<Message> {
-        let mut rows: Vec<Message> = self
-            .messages
-            .all()
-            .into_iter()
-            .filter(|m| m.account_id == account_id && m.mailbox == mailbox)
             .collect();
         rows.sort_by(|a, b| a.date.cmp(&b.date).then(a.uid.cmp(&b.uid)));
         rows
