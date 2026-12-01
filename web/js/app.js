@@ -1932,7 +1932,6 @@ function messageCard(m, expanded, { blockRemote = false } = {}) {
     : `<div class="email-text">${esc(visible)}</div>`;
   if (split) {
     pendingQuotes.set(m.id, { quoted: split.quoted, html: Boolean(m.html), blockRemote });
-    body += quoteToggleHtml(m.id);
   }
   return `<article class="message-card ${expanded ? 'expanded' : ''}" data-message="${esc(m.id)}">
     <header class="message-head">
@@ -1947,14 +1946,14 @@ function messageCard(m, expanded, { blockRemote = false } = {}) {
       <span class="date" title="${esc(fmtFull(m.date))}">${esc(fmtDate(m.date))}</span>
     </header>
     <div class="message-body">
-      ${body}
+      <div class="message-original" data-original-for="${esc(m.id)}">${body}${split ? quoteToggleHtml(m.id) : ''}</div>
+      <div class="translated-block" data-translation-for="${esc(m.id)}" hidden></div>
       ${m.attachments?.length ? `<div class="attachments">${m.attachments.map((a, i) => attachmentChip(a, m.id, i)).join('')}</div>` : ''}
       <div class="msg-ai-row">
-        <button class="mini-btn" data-msg-act="translate" data-id="${esc(m.id)}">${icon('globe')}翻译</button>
+        <button class="mini-btn" data-msg-act="translate" data-id="${esc(m.id)}" data-translation-toggle="${esc(m.id)}">${icon('globe')}翻译</button>
         <button class="mini-btn" data-msg-act="speak" data-id="${esc(m.id)}">${icon('speaker')}朗读</button>
         <button class="mini-btn" data-msg-act="reply" data-id="${esc(m.id)}">${icon('reply')}回复</button>
       </div>
-      <div class="translated-block" data-translation-for="${esc(m.id)}" hidden></div>
     </div>
   </article>`;
 }
@@ -2735,30 +2734,50 @@ async function exportEml() {
   }
 }
 
+async function translateText(text, target, provider) {
+  return api('/translate', { method: 'POST', body: { text, target, provider } });
+}
+
 async function translateMessage(messageId) {
   const block = $(`[data-translation-for="${CSS.escape(messageId)}"]`);
-  if (!block) return;
+  const original = $(`[data-original-for="${CSS.escape(messageId)}"]`);
+  const toggle = $(`[data-translation-toggle="${CSS.escape(messageId)}"]`);
+  if (!block || !original) return;
   if (!block.hidden) {
     block.hidden = true;
+    original.hidden = false;
+    if (toggle) toggle.innerHTML = `${icon('globe')}翻译`;
+    return;
+  }
+  if (block.dataset.translated === 'true') {
+    original.hidden = true;
+    block.hidden = false;
+    if (toggle) toggle.innerHTML = `${icon('globe')}显示原文`;
     return;
   }
   const message = state.thread?.messages.find((m) => m.id === messageId);
   if (!message) return;
   block.hidden = false;
+  original.hidden = true;
+  if (toggle) toggle.innerHTML = `${icon('globe')}显示原文`;
   block.innerHTML = `<div class="label">${icon('globe')}正在翻译…</div>`;
   try {
-    const data = await api('/translate', {
-      method: 'POST',
-      body: { text: message.text, target: state.settings?.translation?.targetLang || 'zh-CN', threadId: state.thread.id },
-    });
+    const data = await translateText(
+      message.text,
+      state.settings?.translation?.targetLang || 'zh-CN',
+      state.settings?.translation?.provider || 'edge-free',
+    );
     const fallback = data.fallbackFrom
-      ? ` · 首选 ${esc(translatorLabel(data.fallbackFrom))} 不可达，已自动切换`
+      ? ` · 首选 ${esc(translatorLabel(data.fallbackFrom))} 不可用，已自动切换`
       : '';
     block.innerHTML = `<div class="label">${icon('globe')}${esc(data.providerLabel || '翻译')}${
       data.detected ? ` · 检测到 ${esc(data.detected)}` : ''
     }${fallback}${data.demo ? ' · 演示' : ''}</div><div class="body">${esc(data.text)}</div>`;
+    block.dataset.translated = 'true';
   } catch (err) {
     block.innerHTML = `<div class="label">${icon('alert')}${esc(err.message)}</div>`;
+    original.hidden = false;
+    if (toggle) toggle.innerHTML = `${icon('globe')}翻译`;
   }
 }
 
@@ -4744,7 +4763,7 @@ function renderTranslationSettings(body) {
       <span class="sub" id="tr-test" style="margin:0"></span>
     </div>
     <div class="notice" style="margin-top:18px">${icon('alert')}
-      <span>「Google 翻译（免密钥）」走公开端点，适合读信；对稳定性有要求时请配置官方 Key 或自建 LibreTranslate。</span>
+      <span>Microsoft Edge 在线翻译无需 API Key 或下载本地语言模型。在线服务可能调整接口或限制请求。</span>
     </div>`;
 }
 
@@ -6781,11 +6800,12 @@ async function handleTranslationAction(action) {
     const el = $('#tr-test');
     el.textContent = '翻译中…';
     try {
-      const data = await api('/translate', {
-        method: 'POST',
-        body: { text: 'The launch is on September 18. Please confirm the release notes by Friday.', target: $('#tr-target').value },
-      });
-      el.textContent = `→ ${data.text}`;
+      const data = await translateText(
+        'The launch is on September 18. Please confirm the release notes by Friday.',
+        $('#tr-target').value,
+        $('#tr-provider').value,
+      );
+      el.textContent = `${data.fallbackFrom ? 'Edge 不可用，已回退 · ' : ''}→ ${data.text}`;
     } catch (err) {
       el.textContent = `✗ ${err.message}`;
     }

@@ -117,7 +117,10 @@ fn window(text: &str, n: usize) -> &str {
 }
 
 fn domain_of(email: &str) -> String {
-    email.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default()
+    email
+        .rsplit_once('@')
+        .map(|(_, d)| d.to_string())
+        .unwrap_or_default()
 }
 
 /// The feature vector for one message: sender identity, a bulk-header marker,
@@ -280,7 +283,9 @@ pub fn is_junk_folder(role: &str, mailbox: &str) -> bool {
         return true;
     }
     let name = mailbox.to_lowercase();
-    ["junk", "spam", "垃圾邮件", "垃圾箱"].iter().any(|marker| name.contains(marker))
+    ["junk", "spam", "垃圾邮件", "垃圾箱"]
+        .iter()
+        .any(|marker| name.contains(marker))
 }
 
 fn hits_important(subject: &str) -> bool {
@@ -371,7 +376,12 @@ impl Engine {
 /// The feature vector for a stored row — the same one ingest used, so manual
 /// feedback trains exactly the tokens that would have decided the row.
 pub fn features_for_message(message: &Message) -> Vec<String> {
-    features(&message.from.email, &message.subject, &message.text, message.bulk_hint)
+    features(
+        &message.from.email,
+        &message.subject,
+        &message.text,
+        message.bulk_hint,
+    )
 }
 
 #[cfg(test)]
@@ -425,7 +435,12 @@ mod tests {
         assert!(feats.contains(&"from:a@b.com".to_string()));
         assert!(feats.contains(&"domain:b.com".to_string()));
         assert!(feats.contains(&"hdr:bulk".to_string()));
-        let tokens = feats.iter().filter(|f| !f.starts_with("from:") && !f.starts_with("domain:") && !f.starts_with("hdr:")).count();
+        let tokens = feats
+            .iter()
+            .filter(|f| {
+                !f.starts_with("from:") && !f.starts_with("domain:") && !f.starts_with("hdr:")
+            })
+            .count();
         assert!(tokens <= MAX_FEATURES);
         assert_eq!(feats.iter().filter(|f| *f == "invoice").count(), 1);
     }
@@ -433,40 +448,71 @@ mod tests {
     #[test]
     fn junk_folder_outranks_everything() {
         let vip = vec![contact("boss@corp.com", "重要VIP", true)];
-        assert_eq!(engine(vip).priority_for("boss@corp.com", "验证码", "", false, true), LOW);
+        assert_eq!(
+            engine(vip).priority_for("boss@corp.com", "验证码", "", false, true),
+            LOW
+        );
     }
 
     #[test]
     fn vip_is_important_even_for_bulk_mail() {
         let vip = vec![contact("boss@corp.com", "重要VIP", true)];
-        assert_eq!(engine(vip).priority_for("boss@corp.com", "newsletter", "", true, false), HIGH);
+        assert_eq!(
+            engine(vip).priority_for("boss@corp.com", "newsletter", "", true, false),
+            HIGH
+        );
     }
 
     #[test]
     fn known_sender_is_never_low() {
         let known = vec![contact("friend@x.com", "默认", false)];
-        assert_eq!(engine(known).priority_for("friend@x.com", "weekly digest", "", true, false), NORMAL);
+        assert_eq!(
+            engine(known).priority_for("friend@x.com", "weekly digest", "", true, false),
+            NORMAL
+        );
     }
 
     #[test]
     fn important_subject_beats_bulk_header() {
-        assert_eq!(engine(vec![]).priority_for("a@b.com", "Re: 账单确认", "", false, false), HIGH);
-        assert_eq!(engine(vec![]).priority_for("a@b.com", "sale", "", true, false), LOW);
+        assert_eq!(
+            engine(vec![]).priority_for("a@b.com", "Re: 账单确认", "", false, false),
+            HIGH
+        );
+        assert_eq!(
+            engine(vec![]).priority_for("a@b.com", "sale", "", true, false),
+            LOW
+        );
     }
 
     #[test]
     fn no_samples_falls_back_to_sender_heuristics() {
-        assert_eq!(engine(vec![]).priority_for("noreply@shop.com", "sale", "", false, false), LOW);
-        assert_eq!(engine(vec![]).priority_for("alice@shop.com", "hi", "", false, false), NORMAL);
+        assert_eq!(
+            engine(vec![]).priority_for("noreply@shop.com", "sale", "", false, false),
+            LOW
+        );
+        assert_eq!(
+            engine(vec![]).priority_for("alice@shop.com", "hi", "", false, false),
+            NORMAL
+        );
     }
 
     #[test]
     fn laplace_never_reaches_zero_or_one() {
         let model = BayesModel::from_rows(
-            vec![BayesToken { id: "免费".into(), spam_count: 40, ham_count: 0 }],
+            vec![BayesToken {
+                id: "免费".into(),
+                spam_count: 40,
+                ham_count: 0,
+            }],
             vec![
-                BayesMeta { id: "total_spam".into(), value: 40 },
-                BayesMeta { id: "total_ham".into(), value: 0 },
+                BayesMeta {
+                    id: "total_spam".into(),
+                    value: 40,
+                },
+                BayesMeta {
+                    id: "total_ham".into(),
+                    value: 0,
+                },
             ],
         );
         let p = model.token_probability("免费");
@@ -481,30 +527,57 @@ mod tests {
         let mut ham = 0;
         for i in 0..30 {
             let token = format!("promo{i}");
-            tokens.push(BayesToken { id: token, spam_count: 6, ham_count: 0 });
+            tokens.push(BayesToken {
+                id: token,
+                spam_count: 6,
+                ham_count: 0,
+            });
             spam += 6;
             if i == 0 {
-                tokens.push(BayesToken { id: "invoice".into(), spam_count: 0, ham_count: 9 });
+                tokens.push(BayesToken {
+                    id: "invoice".into(),
+                    spam_count: 0,
+                    ham_count: 9,
+                });
                 ham += 9;
             }
         }
         let model = BayesModel::from_rows(
             tokens,
             vec![
-                BayesMeta { id: "total_spam".into(), value: spam },
-                BayesMeta { id: "total_ham".into(), value: ham },
+                BayesMeta {
+                    id: "total_spam".into(),
+                    value: spam,
+                },
+                BayesMeta {
+                    id: "total_ham".into(),
+                    value: ham,
+                },
             ],
         );
         let engine = Engine::from_parts(HashMap::new(), model);
-        assert_eq!(engine.priority_for("x@y.com", "promo0 大促销", "promo1", false, false), LOW);
-        assert_eq!(engine.priority_for("x@y.com", "invoice", "invoice", false, false), HIGH);
+        assert_eq!(
+            engine.priority_for("x@y.com", "promo0 大促销", "promo1", false, false),
+            LOW
+        );
+        assert_eq!(
+            engine.priority_for("x@y.com", "invoice", "invoice", false, false),
+            HIGH
+        );
     }
 
     #[test]
     fn model_abstains_below_ten_samples() {
         let model = BayesModel::from_rows(
-            vec![BayesToken { id: "promo".into(), spam_count: 5, ham_count: 0 }],
-            vec![BayesMeta { id: "total_spam".into(), value: 5 }],
+            vec![BayesToken {
+                id: "promo".into(),
+                spam_count: 5,
+                ham_count: 0,
+            }],
+            vec![BayesMeta {
+                id: "total_spam".into(),
+                value: 5,
+            }],
         );
         assert_eq!(model.samples(), 5);
         assert_eq!(model.spam_probability(&["promo".to_string()]), None);

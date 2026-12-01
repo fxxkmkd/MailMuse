@@ -204,7 +204,9 @@ impl AppState {
         // no-op on a clean profile.
         let folded = crate::store::dedupe_messages(&store, &data_dir);
         if folded > 0 {
-            crate::trace::log(&format!("startup | folded {folded} duplicate message row(s)"));
+            crate::trace::log(&format!(
+                "startup | folded {folded} duplicate message row(s)"
+            ));
         }
         let proxy = crate::proxy::resolve(&settings.get().network);
         // Publish for the blocking mail transports (spawn_blocking threads
@@ -304,7 +306,10 @@ impl AppState {
 
     /// Record whether an account currently holds a live streaming subscription.
     pub fn set_streaming_live(&self, account_id: &str, live: bool) {
-        let mut set = self.streaming_live.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = self
+            .streaming_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if live {
             set.insert(account_id.to_string());
         } else {

@@ -121,8 +121,14 @@ mod imp {
         unsafe extern "system" fn(LhSession, usize, *mut MapiMessageW, u32, u32) -> u32;
     type FnFindNext =
         unsafe extern "system" fn(LhSession, usize, *const u8, *const u8, u32, u32, *mut u8) -> u32;
-    type FnReadMail =
-        unsafe extern "system" fn(LhSession, usize, *const u8, u32, u32, *mut *mut MapiMessageA) -> u32;
+    type FnReadMail = unsafe extern "system" fn(
+        LhSession,
+        usize,
+        *const u8,
+        u32,
+        u32,
+        *mut *mut MapiMessageA,
+    ) -> u32;
     type FnFreeBuffer = unsafe extern "system" fn(*mut c_void) -> u32;
 
     #[link(name = "kernel32")]
@@ -178,8 +184,9 @@ mod imp {
             Ok(Api {
                 logon: symbol(module, b"MAPILogon\0").ok_or_else(missing)?,
                 logoff: symbol(module, b"MAPILogoff\0").ok_or_else(missing)?,
-                send_mail_w: symbol(module, b"MAPISendMailW\0")
-                    .ok_or_else(|| "此 Outlook 版本不支持 Unicode 发送（缺少 MAPISendMailW）".to_string())?,
+                send_mail_w: symbol(module, b"MAPISendMailW\0").ok_or_else(|| {
+                    "此 Outlook 版本不支持 Unicode 发送（缺少 MAPISendMailW）".to_string()
+                })?,
                 find_next: symbol(module, b"MAPIFindNext\0").ok_or_else(missing)?,
                 read_mail: symbol(module, b"MAPIReadMail\0").ok_or_else(missing)?,
                 free_buffer: symbol(module, b"MAPIFreeBuffer\0").ok_or_else(missing)?,
@@ -225,7 +232,7 @@ mod imp {
             19 => "接收者过多",
             // Most providers return HRESULTs instead of the classic SIMPLE-MAPI codes.
             0x8000_4005 => "E_FAIL：Outlook 未安装、没有配置账户，或位数与 MailMuse 不一致",
-0x8004_011D => "配置文件的邮件服务连不上（Outlook 可能处于离线状态）",
+            0x8004_011D => "配置文件的邮件服务连不上（Outlook 可能处于离线状态）",
             other if other >= 0x8000_0000 => return format!("HRESULT 0x{other:08X}"),
             _ => return format!("MAPI 错误码 {code}"),
         };
@@ -267,7 +274,14 @@ mod imp {
             let mut session: LhSession = 0;
             let flags = MAPI_EXTENDED | MAPI_USE_DEFAULT | if ui { MAPI_LOGON_UI } else { 0 };
             let code = unsafe {
-                (api.logon)(0, ptr::null(), ptr::null(), flags, 0, &mut session as *mut LhSession)
+                (api.logon)(
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    flags,
+                    0,
+                    &mut session as *mut LhSession,
+                )
             };
             if code != 0 {
                 return Err(format!("无法登录 MAPI：{}", reason(code)));
@@ -325,8 +339,7 @@ mod imp {
                 crate::util::new_id("att").trim_start_matches('_'),
                 crate::util::slug(&file.filename)
             ));
-            std::fs::write(&path, &file.data)
-                .map_err(|e| format!("写入临时附件失败: {e}"))?;
+            std::fs::write(&path, &file.data).map_err(|e| format!("写入临时附件失败: {e}"))?;
             wide_paths.push(wide(&path.to_string_lossy()));
             wide_names.push(wide(&file.filename));
             temp_files.push(path);
@@ -352,7 +365,11 @@ mod imp {
             (MAPI_BCC, &outgoing.bcc),
         ] {
             for addr in list {
-                let name = if addr.name.is_empty() { addr.email.clone() } else { addr.name.clone() };
+                let name = if addr.name.is_empty() {
+                    addr.email.clone()
+                } else {
+                    addr.name.clone()
+                };
                 recipients.push((class, wide(&name), wide(&addr.email)));
             }
         }
@@ -395,14 +412,19 @@ mod imp {
             n_recip_count: recip_descs.len() as u32,
             lp_recips: recip_descs.as_mut_ptr(),
             n_file_count: files.len() as u32,
-            lp_files: if files.is_empty() { ptr::null_mut() } else { files.as_mut_ptr() },
+            lp_files: if files.is_empty() {
+                ptr::null_mut()
+            } else {
+                files.as_mut_ptr()
+            },
         };
 
         let session = Session::open(false)?;
         // MAPI_DIALOG would show Outlook's compose window and hand control to the
         // user; we want the message to go out as composed in MailMuse.
         let api = api()?;
-        let code = unsafe { (api.send_mail_w)(session.0, 0, &mut message as *mut MapiMessageW, 0, 0) };
+        let code =
+            unsafe { (api.send_mail_w)(session.0, 0, &mut message as *mut MapiMessageW, 0, 0) };
 
         for path in &temp_files {
             let _ = std::fs::remove_file(path);
@@ -416,7 +438,11 @@ mod imp {
 
     /* ----------------------------------------------------------------- read */
 
-    pub fn fetch_inbox(limit: u32, data_dir: &Path, message_id_prefix: &str) -> Result<Vec<Parsed>, String> {
+    pub fn fetch_inbox(
+        limit: u32,
+        data_dir: &Path,
+        message_id_prefix: &str,
+    ) -> Result<Vec<Parsed>, String> {
         let session = Session::open(false)?;
         let api = api()?;
         let mut out: Vec<Parsed> = Vec::new();
@@ -429,7 +455,15 @@ mod imp {
                 None => ptr::null(),
             };
             let code = unsafe {
-                (api.find_next)(session.0, 0, ptr::null(), seed_ptr, MAPI_LONG_MSGID, 0, id.as_mut_ptr())
+                (api.find_next)(
+                    session.0,
+                    0,
+                    ptr::null(),
+                    seed_ptr,
+                    MAPI_LONG_MSGID,
+                    0,
+                    id.as_mut_ptr(),
+                )
             };
             if code != 0 {
                 // MAPI_E_FAILURE here simply means "no more messages".
@@ -443,7 +477,14 @@ mod imp {
 
             let mut msg: *mut MapiMessageA = ptr::null_mut();
             let code = unsafe {
-                (api.read_mail)(session.0, 0, id.as_ptr(), MAPI_PEEK, 0, &mut msg as *mut *mut MapiMessageA)
+                (api.read_mail)(
+                    session.0,
+                    0,
+                    id.as_ptr(),
+                    MAPI_PEEK,
+                    0,
+                    &mut msg as *mut *mut MapiMessageA,
+                )
             };
             if code != 0 || msg.is_null() {
                 continue;
@@ -498,7 +539,10 @@ mod imp {
 
         // Attachments: MAPI spills each one to a temp file we must read now.
         let mut attachments: Vec<Attachment> = Vec::new();
-        let message_id = format!("{id_prefix}::MAPI::{}", short_hash(&conversation, &subject, &date));
+        let message_id = format!(
+            "{id_prefix}::MAPI::{}",
+            short_hash(&conversation, &subject, &date)
+        );
         if !m.lp_files.is_null() {
             for index in 0..m.n_file_count as usize {
                 let file = &*m.lp_files.add(index);
@@ -531,7 +575,11 @@ mod imp {
             }
         }
 
-        let text = if body.trim().is_empty() { "(无内容)".to_string() } else { body };
+        let text = if body.trim().is_empty() {
+            "(无内容)".to_string()
+        } else {
+            body
+        };
 
         Some(Parsed {
             message_id,
@@ -541,8 +589,16 @@ mod imp {
             to,
             cc,
             reply_to: None,
-            subject: if subject.is_empty() { "(无主题)".to_string() } else { subject },
-            date: if date.is_empty() { crate::util::now_iso() } else { date },
+            subject: if subject.is_empty() {
+                "(无主题)".to_string()
+            } else {
+                subject
+            },
+            date: if date.is_empty() {
+                crate::util::now_iso()
+            } else {
+                date
+            },
             text,
             html: None,
             attachments,
@@ -556,7 +612,11 @@ mod imp {
 
     fn short_hash(conversation: &str, subject: &str, date: &str) -> String {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in conversation.bytes().chain(subject.bytes()).chain(date.bytes()) {
+        for byte in conversation
+            .bytes()
+            .chain(subject.bytes())
+            .chain(date.bytes())
+        {
             hash ^= byte as u64;
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }

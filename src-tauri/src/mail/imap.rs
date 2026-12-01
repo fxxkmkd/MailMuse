@@ -878,7 +878,13 @@ fn list_entries(session: &mut Session) -> Result<Vec<FolderEntry>, String> {
             .map(str::to_string)
             .unwrap_or_else(|| providers::role_for_folder(&decoded));
         let mirror = is_mirror_mailbox(&decoded, name.attributes());
-        out.push(FolderEntry { wire, name: decoded, role, selectable, mirror });
+        out.push(FolderEntry {
+            wire,
+            name: decoded,
+            role,
+            selectable,
+            mirror,
+        });
     }
     Ok(out)
 }
@@ -890,7 +896,10 @@ pub fn list_folders(acc: &Account, cred: &Credential) -> Result<Vec<FolderRow>, 
     Ok(entries
         .into_iter()
         .filter(|e| e.selectable && !e.mirror && !providers::is_hidden_folder(&e.name, &e.role))
-        .map(|e| FolderRow { name: e.name, role: e.role })
+        .map(|e| FolderRow {
+            name: e.name,
+            role: e.role,
+        })
         .collect())
 }
 
@@ -930,18 +939,18 @@ fn match_folder<'a>(entries: &'a [FolderEntry], wanted: &str) -> Option<&'a Fold
             }
         }
         for alias in providers::folder_aliases(&role) {
-            if let Some(found) = entries.iter().find(|e| {
-                e.selectable && e.name.to_lowercase().ends_with(&alias.to_lowercase())
-            }) {
+            if let Some(found) = entries
+                .iter()
+                .find(|e| e.selectable && e.name.to_lowercase().ends_with(&alias.to_lowercase()))
+            {
                 return Some(found);
             }
         }
     }
-    entries.iter().find(|e| {
-        e.name.eq_ignore_ascii_case(wanted) || e.wire.eq_ignore_ascii_case(wanted)
-    })
+    entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(wanted) || e.wire.eq_ignore_ascii_case(wanted))
 }
-
 
 /// Resolve a role ("sent", "trash"…) to a folder that exists on this server.
 ///
@@ -983,7 +992,11 @@ pub fn store_flags_many(
 
         // UID STORE accepts a comma-separated sequence set: one round-trip for
         // the whole batch instead of one per message.
-        let set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        let set = uids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
         if !add.is_empty() {
             let items = add
                 .iter()
@@ -1057,10 +1070,7 @@ fn plan_from_entries(entries: &[FolderEntry], mailbox: &str) -> ArchivePlan {
     // in one pool and "folders" are labels on top of it. Moving into it would
     // be a no-op that leaves the Inbox label in place — which is exactly why
     // 归档 looked broken on Gmail: the row moved locally, the server never did.
-    if entries
-        .iter()
-        .any(|e| e.mirror && e.role == "archive")
-    {
+    if entries.iter().any(|e| e.mirror && e.role == "archive") {
         return ArchivePlan::DropInboxLabel;
     }
     match entries
@@ -1092,7 +1102,8 @@ pub fn archive_message(
             .select(mailbox)
             .map_err(|e| format!("打开文件夹失败: {e}"))?;
         let entities = folder_entries(session)?;
-        let plan = plan_from_entries(&entities, mailbox);        let Some(uid) = live_uid(session, uid, message_id) else {
+        let plan = plan_from_entries(&entities, mailbox);
+        let Some(uid) = live_uid(session, uid, message_id) else {
             // Already gone from this mailbox: the goal state is reached.
             return Ok(plan);
         };
@@ -1169,7 +1180,9 @@ fn expunge_one(session: &mut Session, uid: u32) -> Result<(), String> {
         .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
         .map_err(|e| format!("标记删除失败: {e}"))?;
     if session.uid_expunge(uid.to_string()).is_err() {
-        session.expunge().map_err(|e| format!("清除邮件失败: {e}"))?;
+        session
+            .expunge()
+            .map_err(|e| format!("清除邮件失败: {e}"))?;
     }
     Ok(())
 }
@@ -1313,7 +1326,8 @@ mod tests {
 
     /// The window math behind "each mailbox only shows 31 messages".
     #[test]
-    fn recency_window_asks_for_exactly_limit_messages() {        // 30-message window over 31 messages: 2..=31, not 1..=31.
+    fn recency_window_asks_for_exactly_limit_messages() {
+        // 30-message window over 31 messages: 2..=31, not 1..=31.
         assert_eq!(recency_range(31, 30), "2:31");
         assert_eq!(recency_range(372, 300), "73:372");
         // A small mailbox is fetched whole, never with a negative/zero start.

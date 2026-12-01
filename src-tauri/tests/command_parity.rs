@@ -28,7 +28,9 @@ fn project_root() -> PathBuf {
 fn frontend_commands(api_js: &str) -> BTreeSet<String> {
     const SINGLE_WORD: &[&str] = &["bootstrap", "health", "stats", "folders"];
 
-    let start = api_js.find("function toCommand(").expect("api.js must define toCommand()");
+    let start = api_js
+        .find("function toCommand(")
+        .expect("api.js must define toCommand()");
     // The signature destructures its options (`{ method = 'GET', … } = {}`), so
     // the body does not start at the first `{` — it starts after the `) {` that
     // closes the parameter list.
@@ -90,7 +92,10 @@ fn backend_commands(lib_rs: &str) -> BTreeSet<String> {
     let start = lib_rs
         .find("tauri::generate_handler![")
         .expect("lib.rs must register commands with generate_handler!");
-    let end = start + lib_rs[start..].find("])").expect("generate_handler! block is unterminated");
+    let end = start
+        + lib_rs[start..]
+            .find("])")
+            .expect("generate_handler! block is unterminated");
     lib_rs[start..end]
         .lines()
         .filter_map(|l| l.trim().strip_prefix("api::"))
@@ -103,8 +108,8 @@ fn backend_commands(lib_rs: &str) -> BTreeSet<String> {
 fn frontend_and_backend_commands_match_exactly() {
     let root = project_root();
     let api_js = fs::read_to_string(root.join("web/js/api.js")).expect("web/js/api.js is readable");
-    let lib_rs =
-        fs::read_to_string(root.join("src-tauri/src/lib.rs")).expect("src-tauri/src/lib.rs is readable");
+    let lib_rs = fs::read_to_string(root.join("src-tauri/src/lib.rs"))
+        .expect("src-tauri/src/lib.rs is readable");
 
     let frontend = frontend_commands(&api_js);
     let backend = backend_commands(&lib_rs);
@@ -130,13 +135,15 @@ fn frontend_and_backend_commands_match_exactly() {
 #[test]
 fn every_registered_command_is_a_tauri_command_function() {
     let root = project_root();
-    let lib_rs =
-        fs::read_to_string(root.join("src-tauri/src/lib.rs")).expect("src-tauri/src/lib.rs is readable");
+    let lib_rs = fs::read_to_string(root.join("src-tauri/src/lib.rs"))
+        .expect("src-tauri/src/lib.rs is readable");
     let api_rs = fs::read_to_string(root.join("src-tauri/src/api.rs")).expect("api.rs is readable");
 
     for name in backend_commands(&lib_rs) {
         let Some(pos) = api_rs.find(&format!("fn {name}(")) else {
-            panic!("`api::{name}` is registered in lib.rs but no function `{name}` exists in api.rs");
+            panic!(
+                "`api::{name}` is registered in lib.rs but no function `{name}` exists in api.rs"
+            );
         };
         // Walk upward from the `fn` line over attribute / doc lines.
         let annotated = api_rs[..pos]

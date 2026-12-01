@@ -320,7 +320,10 @@ mod tests {
             message_id: "<x@y>".into(),
             in_reply_to: None,
             references: vec![],
-            from: Address { name: "n".into(), email: "e@x".into() },
+            from: Address {
+                name: "n".into(),
+                email: "e@x".into(),
+            },
             to: vec![],
             cc: vec![],
             bcc: vec![],

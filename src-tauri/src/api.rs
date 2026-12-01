@@ -1706,8 +1706,7 @@ fn counts_as_important(thread: &Thread) -> bool {
         } else {
             m.folder_role.as_str()
         };
-        role_counts_as_mail(role)
-            && (m.flags.flagged || m.priority >= crate::classifier::HIGH)
+        role_counts_as_mail(role) && (m.flags.flagged || m.priority >= crate::classifier::HIGH)
     })
 }
 
@@ -1725,7 +1724,10 @@ fn apply_list_filters(
 ) -> Vec<Thread> {
     let mut list = list;
     let virtual_view = unread == Some(true) || starred == Some(true);
-    if let Some(folder) = folder.filter(|f| !f.is_empty() && *f != "all").filter(|_| !virtual_view) {
+    if let Some(folder) = folder
+        .filter(|f| !f.is_empty() && *f != "all")
+        .filter(|_| !virtual_view)
+    {
         list.retain(|t| in_folder(t, folder));
     }
     if let Some(true) = unread {
@@ -1761,7 +1763,9 @@ pub async fn list_threads(
     // row stays a permanently empty view even though the provider has mail in
     // it. `sync_folder` throttles per account+folder, so repeated list queries
     // (search keystrokes, badge refreshes) cost one IMAP round-trip per window.
-    if let (Some(account_id), Some(folder)) = (params.account_id.as_deref(), params.folder.as_deref()) {
+    if let (Some(account_id), Some(folder)) =
+        (params.account_id.as_deref(), params.folder.as_deref())
+    {
         let virtual_view = params.unread == Some(true) || params.starred == Some(true);
         if !virtual_view && !folder.is_empty() && folder != "all" {
             let role = crate::mail::providers::role_for_folder(folder);
@@ -1769,7 +1773,10 @@ pub async fn list_threads(
                 if let Err(err) =
                     crate::mail::sync::sync_folder(state.inner().clone(), account_id, folder).await
                 {
-                    crate::trace::log(&format!("list_threads | 拉取 {folder} 失败: {}", err.message));
+                    crate::trace::log(&format!(
+                        "list_threads | 拉取 {folder} 失败: {}",
+                        err.message
+                    ));
                 }
             }
         }
@@ -2041,14 +2048,9 @@ pub async fn set_flags(
                 // server returns is written back so the *next* write (star after
                 // read) does not hit ErrorIrresolvableConflict.
                 "ews" => {
-                    remote_ok = write_ews_flags(
-                        &state,
-                        &account,
-                        &mut messages,
-                        body.seen,
-                        body.flagged,
-                    )
-                    .await;
+                    remote_ok =
+                        write_ews_flags(&state, &account, &mut messages, body.seen, body.flagged)
+                            .await;
                 }
                 // POP3 has no flags at all and MAPI's flag write is not
                 // implemented: the local value is the only truth, so the guard
@@ -2061,7 +2063,11 @@ pub async fn set_flags(
         // guard without touching the star, and vice versa. Sharing one field
         // would let a star click pin `seen` for a day (or a failed read write
         // pin a star), which is exactly the cross-talk this split avoids.
-        let guard_at = if remote_ok { None } else { Some(crate::util::now_ms()) };
+        let guard_at = if remote_ok {
+            None
+        } else {
+            Some(crate::util::now_ms())
+        };
         for message in messages.iter_mut() {
             if body.seen.is_some() {
                 message.flags_updated_at = guard_at;
@@ -2098,7 +2104,12 @@ pub async fn set_flags(
     }
 }
 
-fn add_or_remove(on: bool, flag: &'static str, add: &mut Vec<&'static str>, remove: &mut Vec<&'static str>) {
+fn add_or_remove(
+    on: bool,
+    flag: &'static str,
+    add: &mut Vec<&'static str>,
+    remove: &mut Vec<&'static str>,
+) {
     if on {
         add.push(flag);
     } else {
@@ -2201,7 +2212,8 @@ async fn write_ews_flags(
             if attempt == 0 && !retry.is_empty() {
                 let mut fresh = Vec::with_capacity(retry.len());
                 for slot in retry {
-                    match ews::get_item_ref(&http, account, &cred, &messages[slot].remote_id).await {
+                    match ews::get_item_ref(&http, account, &cred, &messages[slot].remote_id).await
+                    {
                         Ok((id, key)) => {
                             messages[slot].remote_id = id;
                             messages[slot].change_key = key;
@@ -2222,7 +2234,6 @@ async fn write_ews_flags(
 
     all_ok
 }
-
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2443,7 +2454,10 @@ pub async fn upsert_contact(
 }
 
 #[tauri::command]
-pub async fn delete_contact(state: tauri::State<'_, Arc<AppState>>, id: String) -> ApiResult<Value> {
+pub async fn delete_contact(
+    state: tauri::State<'_, Arc<AppState>>,
+    id: String,
+) -> ApiResult<Value> {
     let removed = crate::contacts::remove(&state.store, &id).map_err(ApiError::bad)?;
     Ok(json!({ "ok": true, "removed": removed }))
 }
@@ -2524,11 +2538,19 @@ pub async fn list_all_attachments(
             return;
         }
         let role = m.folder_role.to_ascii_lowercase();
-        if matches!(role.as_str(), "trash" | "spam" | "junk" | "drafts" | "outbox") {
+        if matches!(
+            role.as_str(),
+            "trash" | "spam" | "junk" | "drafts" | "outbox"
+        ) {
             return;
         }
         for (index, att) in m.attachments.iter().enumerate() {
-            if att.content_id.as_deref().map(|id| !id.trim().is_empty()).unwrap_or(false) {
+            if att
+                .content_id
+                .as_deref()
+                .map(|id| !id.trim().is_empty())
+                .unwrap_or(false)
+            {
                 continue;
             }
             if !needle.is_empty() && !att.filename.to_lowercase().contains(&needle) {
@@ -2579,7 +2601,9 @@ pub async fn update_message_priority(
     state: tauri::State<'_, Arc<AppState>>,
     body: PriorityPatch,
 ) -> ApiResult<Value> {
-    let level = body.priority.clamp(crate::classifier::LOW, crate::classifier::HIGH);
+    let level = body
+        .priority
+        .clamp(crate::classifier::LOW, crate::classifier::HIGH);
     let mut message = find_message(&state, &body.id)?;
     let account = accounts::get(&state, &message.account_id)?;
 
@@ -2907,8 +2931,14 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
         // EWS returns the id of the copy it filed into Sent Items. Keeping it
         // (plus the change key) means starring or re-reading that row from the
         // UI writes back to the real item instead of falling back to local-only.
-        remote_id: sent_ref.as_ref().map(|r| r.item_id.clone()).unwrap_or_default(),
-        change_key: sent_ref.as_ref().map(|r| r.change_key.clone()).unwrap_or_default(),
+        remote_id: sent_ref
+            .as_ref()
+            .map(|r| r.item_id.clone())
+            .unwrap_or_default(),
+        change_key: sent_ref
+            .as_ref()
+            .map(|r| r.change_key.clone())
+            .unwrap_or_default(),
         // Sent mail is normal by definition: it never goes through the
         // classifier, there is nobody to protect the user from.
         priority: crate::classifier::NORMAL,
@@ -4558,7 +4588,11 @@ mod list_filter_tests {
             snippet: String::new(),
             text: String::new(),
             html: None,
-            flags: Flags { seen, flagged, ..Default::default() },
+            flags: Flags {
+                seen,
+                flagged,
+                ..Default::default()
+            },
             size: 1,
             attachments: vec![],
             labels: vec![],
@@ -4602,7 +4636,13 @@ mod list_filter_tests {
 
         // Same for the 重要 (starred) view.
         let starred = thread(vec![msg("INBOX", "inbox", true, true)]);
-        let starred_view = apply_list_filters(vec![odd.clone(), inbox, starred.clone()], Some("inbox"), None, Some(true), None);
+        let starred_view = apply_list_filters(
+            vec![odd.clone(), inbox, starred.clone()],
+            Some("inbox"),
+            None,
+            Some(true),
+            None,
+        );
         assert_eq!(starred_view.len(), 1);
         assert_eq!(starred_view[0].id, starred.id);
     }
@@ -4674,7 +4714,11 @@ mod list_filter_tests {
         reply.subject = "high".into();
         reply.priority = crate::classifier::HIGH;
         let high = thread(vec![first, reply]);
-        assert_eq!(high.messages.len(), 2, "the reply must land in the same thread");
+        assert_eq!(
+            high.messages.len(),
+            2,
+            "the reply must land in the same thread"
+        );
         assert_eq!(high.priority(), crate::classifier::HIGH);
 
         let normal = one("normal", "inbox", false, crate::classifier::NORMAL);
@@ -4706,7 +4750,9 @@ mod list_filter_tests {
     #[test]
     fn unread_view_ignores_junk_trash_and_drafts() {
         let mut list = Vec::new();
-        for role in ["inbox", "archive", "custom", "spam", "junk", "trash", "drafts", "sent"] {
+        for role in [
+            "inbox", "archive", "custom", "spam", "junk", "trash", "drafts", "sent",
+        ] {
             list.push(thread(vec![msg("M", role, false, false)]));
         }
         let view = apply_list_filters(list.clone(), Some(""), Some(true), None, None);

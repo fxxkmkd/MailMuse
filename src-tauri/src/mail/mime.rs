@@ -14,7 +14,10 @@ use encoding_rs::{Encoding, GB18030};
 use mailparse::{DispositionType, MailHeaderMap, ParsedMail};
 
 use crate::model::{Address, Attachment};
-use crate::util::{b64, encode_header_value, html_to_text, parse_address, parse_address_list, snippet, truncate_chars};
+use crate::util::{
+    b64, encode_header_value, html_to_text, parse_address, parse_address_list, snippet,
+    truncate_chars,
+};
 
 pub struct Parsed {
     pub message_id: String,
@@ -89,7 +92,11 @@ pub fn parse(raw: &[u8]) -> Parsed {
         bulk: false,
         list_unsubscribe: String::new(),
         list_unsubscribe_post: false,
-        raw: if raw.len() <= RAW_KEEP_LIMIT { Some(raw.to_vec()) } else { None },
+        raw: if raw.len() <= RAW_KEEP_LIMIT {
+            Some(raw.to_vec())
+        } else {
+            None
+        },
     };
 
     let Ok(mail) = mailparse::parse_mail(raw) else {
@@ -116,7 +123,10 @@ pub fn parse(raw: &[u8]) -> Parsed {
 
     let date_raw = header("Date");
     let date = chrono::DateTime::parse_from_rfc2822(&date_raw)
-        .map(|d| d.with_timezone(&chrono::Utc).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .map(|d| {
+            d.with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        })
         .unwrap_or_else(|_| crate::util::now_iso());
 
     let message_id = header("Message-ID").trim().to_string();
@@ -145,7 +155,10 @@ pub fn parse(raw: &[u8]) -> Parsed {
     // Prefer a real text/plain part; otherwise derive readable text from the
     // HTML. `html` itself is kept verbatim (sanitised in the webview), never
     // replaced by the plain-text alternative.
-    let html = bodies.html.as_ref().map(|h| inline_images(h, &bodies.inline));
+    let html = bodies
+        .html
+        .as_ref()
+        .map(|h| inline_images(h, &bodies.inline));
     let text = match (&bodies.text, &html) {
         (Some(t), _) if !t.trim().is_empty() => truncate_chars(t, TEXT_LIMIT),
         (_, Some(h)) => truncate_chars(&html_to_text(h), TEXT_LIMIT),
@@ -160,7 +173,11 @@ pub fn parse(raw: &[u8]) -> Parsed {
         to,
         cc,
         reply_to,
-        subject: if subject.trim().is_empty() { String::from("(无主题)") } else { subject },
+        subject: if subject.trim().is_empty() {
+            String::from("(无主题)")
+        } else {
+            subject
+        },
         date,
         text,
         html: html.map(|h| truncate_chars(&h, HTML_LIMIT)),
@@ -172,7 +189,11 @@ pub fn parse(raw: &[u8]) -> Parsed {
             .trim()
             .to_lowercase()
             .contains("one-click"),
-        raw: if raw.len() <= RAW_KEEP_LIMIT { Some(raw.to_vec()) } else { None },
+        raw: if raw.len() <= RAW_KEEP_LIMIT {
+            Some(raw.to_vec())
+        } else {
+            None
+        },
     }
 }
 
@@ -209,7 +230,9 @@ fn decode_rfc2047(value: &str) -> String {
         };
         let payload = &after_encoding[..end];
         let decoded = match encoding.to_ascii_uppercase().as_str() {
-            "B" => base64::engine::general_purpose::STANDARD.decode(payload).ok(),
+            "B" => base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .ok(),
             "Q" => {
                 let mut buf = Vec::with_capacity(payload.len());
                 let mut bytes = payload.bytes();
@@ -262,9 +285,14 @@ fn decode_rfc2047(value: &str) -> String {
 /// superset, so a GB2312 declaration that actually carries GBK-only characters
 /// (extremely common) decodes instead of producing replacement glyphs.
 pub fn decode_bytes(bytes: &[u8], charset: &str) -> String {
-    let label = charset.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+    let label = charset
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_ascii_lowercase();
     let label = match label.as_str() {
-        "gb2312" | "gb_2312" | "gb_2312-80" | "gbk" | "x-gbk" | "cp936" | "ms936" | "gb18030" | "euc-cn" => "gb18030",
+        "gb2312" | "gb_2312" | "gb_2312-80" | "gbk" | "x-gbk" | "cp936" | "ms936" | "gb18030"
+        | "euc-cn" => "gb18030",
         "" => "",
         other => other,
     };
@@ -325,7 +353,12 @@ fn classify(part: &ParsedMail<'_>) -> PartKind {
     let content_id = part
         .headers
         .get_first_value("Content-ID")
-        .map(|value| value.trim().trim_matches(|c| c == '<' || c == '>').to_string())
+        .map(|value| {
+            value
+                .trim()
+                .trim_matches(|c| c == '<' || c == '>')
+                .to_string()
+        })
         .filter(|value| !value.is_empty());
     let declared_attachment = disposition.disposition == DispositionType::Attachment;
 
@@ -347,7 +380,11 @@ fn classify(part: &ParsedMail<'_>) -> PartKind {
     }
 
     if declared_attachment || filename.is_some() || content_id.is_some() {
-        return PartKind::Attachment { filename, mime: ctype, content_id };
+        return PartKind::Attachment {
+            filename,
+            mime: ctype,
+            content_id,
+        };
     }
     PartKind::Other
 }
@@ -384,16 +421,25 @@ fn walk(part: &ParsedMail<'_>, out: &mut Bodies, depth: usize) {
             }
         }
         PartKind::Inline(cid) => {
-            let Ok(bytes) = part.get_body_raw() else { return };
+            let Ok(bytes) = part.get_body_raw() else {
+                return;
+            };
             let used: usize = out.inline.iter().map(|(_, _, data)| data.len()).sum();
             if used + bytes.len() <= INLINE_BUDGET {
                 out.inline.push((cid, ctype, bytes));
             }
         }
-        PartKind::Attachment { filename, mime, content_id } => {
-            let Ok(bytes) = part.get_body_raw() else { return };
+        PartKind::Attachment {
+            filename,
+            mime,
+            content_id,
+        } => {
+            let Ok(bytes) = part.get_body_raw() else {
+                return;
+            };
             out.attachments.push(Attachment {
-                filename: filename.unwrap_or_else(|| default_filename(&mime, out.attachments.len())),
+                filename: filename
+                    .unwrap_or_else(|| default_filename(&mime, out.attachments.len())),
                 mime,
                 size: bytes.len() as u64,
                 content_id,
@@ -417,7 +463,8 @@ fn trim_body_breaks(text: String) -> String {
     text.trim_end_matches(['\r', '\n']).to_string()
 }
 
-fn default_filename(mime: &str, index: usize) -> String {    let ext = match mime {
+fn default_filename(mime: &str, index: usize) -> String {
+    let ext = match mime {
         "image/png" => "png",
         "image/jpeg" => "jpg",
         "image/gif" => "gif",
@@ -554,7 +601,9 @@ pub fn render_for_ews(outgoing: &Outgoing) -> Vec<u8> {
 fn render_inner(outgoing: &Outgoing, include_bcc: bool) -> Vec<u8> {
     let boundary = format!(
         "=_mailmuse_{}",
-        crate::util::new_id("").trim_start_matches('_').replace(['-', '_'], "")
+        crate::util::new_id("")
+            .trim_start_matches('_')
+            .replace(['-', '_'], "")
     );
     let domain = outgoing
         .from
@@ -569,26 +618,51 @@ fn render_inner(outgoing: &Outgoing, include_bcc: bool) -> Vec<u8> {
     if !outgoing.to.is_empty() {
         headers.push(format!(
             "To: {}",
-            outgoing.to.iter().map(|a| a.header()).collect::<Vec<_>>().join(", ")
+            outgoing
+                .to
+                .iter()
+                .map(|a| a.header())
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     if !outgoing.cc.is_empty() {
         headers.push(format!(
             "Cc: {}",
-            outgoing.cc.iter().map(|a| a.header()).collect::<Vec<_>>().join(", ")
+            outgoing
+                .cc
+                .iter()
+                .map(|a| a.header())
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     if include_bcc && !outgoing.bcc.is_empty() {
         headers.push(format!(
             "Bcc: {}",
-            outgoing.bcc.iter().map(|a| a.header()).collect::<Vec<_>>().join(", ")
+            outgoing
+                .bcc
+                .iter()
+                .map(|a| a.header())
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
-    headers.push(format!("Subject: {}", encode_header_value(&outgoing.subject)));
+    headers.push(format!(
+        "Subject: {}",
+        encode_header_value(&outgoing.subject)
+    ));
     headers.push(format!("Date: {}", chrono::Local::now().to_rfc2822()));
-    headers.push(format!("Message-ID: <{}@{}>", crate::util::new_id("m"), domain));
+    headers.push(format!(
+        "Message-ID: <{}@{}>",
+        crate::util::new_id("m"),
+        domain
+    ));
     if let Some(irt) = &outgoing.in_reply_to {
-        headers.push(format!("In-Reply-To: <{}>", irt.trim_matches(|c| c == '<' || c == '>')));
+        headers.push(format!(
+            "In-Reply-To: <{}>",
+            irt.trim_matches(|c| c == '<' || c == '>')
+        ));
     }
     if !outgoing.references.is_empty() {
         let refs = outgoing
@@ -640,7 +714,9 @@ fn render_inner(outgoing: &Outgoing, include_bcc: bool) -> Vec<u8> {
         ));
         alt
     } else {
-        headers.push(format!("Content-Type: multipart/mixed; boundary=\"{mixed_boundary}\""));
+        headers.push(format!(
+            "Content-Type: multipart/mixed; boundary=\"{mixed_boundary}\""
+        ));
         let mut mixed = String::new();
         mixed.push_str(&format!("\r\n--{mixed_boundary}\r\n"));
         mixed.push_str(&format!(
@@ -679,7 +755,13 @@ fn render_inner(outgoing: &Outgoing, include_bcc: bool) -> Vec<u8> {
 fn ascii_fallback(name: &str) -> String {
     let cleaned: String = name
         .chars()
-        .map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_graphic() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if cleaned.is_empty() {
         "attachment".into()
@@ -709,7 +791,6 @@ fn pct(name: &str) -> String {
     out
 }
 
-
 fn wrap76(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(bytes.len() + bytes.len() / 60);
@@ -737,8 +818,14 @@ mod tests {
     #[test]
     fn renders_threading_headers_and_alternative_parts() {
         let outgoing = Outgoing {
-            from: Address { name: "我".into(), email: "me@example.com".into() },
-            to: vec![Address { name: "Ada".into(), email: "ada@example.com".into() }],
+            from: Address {
+                name: "我".into(),
+                email: "me@example.com".into(),
+            },
+            to: vec![Address {
+                name: "Ada".into(),
+                email: "ada@example.com".into(),
+            }],
             cc: vec![],
             bcc: vec![],
             subject: "Re: 第三季度计划".into(),
@@ -761,10 +848,19 @@ mod tests {
         // blind recipients. EWS has no envelope, so without the header a
         // blind-copied recipient is never delivered at all.
         let outgoing = Outgoing {
-            from: Address { name: "Me".into(), email: "me@example.com".into() },
-            to: vec![Address { email: "ada@example.com".into(), ..Default::default() }],
+            from: Address {
+                name: "Me".into(),
+                email: "me@example.com".into(),
+            },
+            to: vec![Address {
+                email: "ada@example.com".into(),
+                ..Default::default()
+            }],
             cc: vec![],
-            bcc: vec![Address { email: "secret@example.com".into(), ..Default::default() }],
+            bcc: vec![Address {
+                email: "secret@example.com".into(),
+                ..Default::default()
+            }],
             subject: "s".into(),
             text: "t".into(),
             html: None,
@@ -781,8 +877,14 @@ mod tests {
     #[test]
     fn parses_what_it_renders() {
         let outgoing = Outgoing {
-            from: Address { name: "Me".into(), email: "me@example.com".into() },
-            to: vec![Address { email: "ada@example.com".into(), ..Default::default() }],
+            from: Address {
+                name: "Me".into(),
+                email: "me@example.com".into(),
+            },
+            to: vec![Address {
+                email: "ada@example.com".into(),
+                ..Default::default()
+            }],
             cc: vec![],
             bcc: vec![],
             subject: "Hello".into(),
@@ -801,8 +903,14 @@ mod tests {
     #[test]
     fn attachments_survive_the_round_trip() {
         let outgoing = Outgoing {
-            from: Address { email: "me@example.com".into(), ..Default::default() },
-            to: vec![Address { email: "ada@example.com".into(), ..Default::default() }],
+            from: Address {
+                email: "me@example.com".into(),
+                ..Default::default()
+            },
+            to: vec![Address {
+                email: "ada@example.com".into(),
+                ..Default::default()
+            }],
             cc: vec![],
             bcc: vec![],
             subject: "报表".into(),
@@ -826,7 +934,10 @@ mod tests {
         let raw = render(&outgoing);
         let text = String::from_utf8_lossy(&raw);
         assert!(text.contains("multipart/mixed"));
-        assert!(text.contains("filename*=UTF-8''"), "non-ascii name must use RFC 2231");
+        assert!(
+            text.contains("filename*=UTF-8''"),
+            "non-ascii name must use RFC 2231"
+        );
         // Nothing in the body references a Content-ID, so marking a file
         // `inline` would make clients paint it next to the text.
         assert_eq!(text.matches("Content-Disposition: attachment;").count(), 2);
@@ -835,7 +946,10 @@ mod tests {
         let parsed = parse(&raw);
         assert_eq!(parsed.attachments.len(), 2);
         assert_eq!(parsed.attachments[0].filename, "季度报告.pdf");
-        assert!(parsed.raw.is_some(), "raw bytes are kept for later download");
+        assert!(
+            parsed.raw.is_some(),
+            "raw bytes are kept for later download"
+        );
 
         let first = attachment_at(&raw, 0).expect("first attachment");
         assert_eq!(first.filename, "季度报告.pdf");
@@ -859,7 +973,10 @@ mod tests {
         raw.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4]);
 
         let parsed = parse(&raw);
-        assert_eq!(parsed.text, "中文", "GB2312 must be decoded via encoding_rs");
+        assert_eq!(
+            parsed.text, "中文",
+            "GB2312 must be decoded via encoding_rs"
+        );
         assert!(parsed.html.is_none());
     }
 
@@ -914,9 +1031,18 @@ mod tests {
         );
         let parsed = parse(raw.as_bytes());
         let html = parsed.html.expect("html body");
-        assert!(html.contains("src=\"data:image/png;base64,iVBORw0KGgo=\""), "got: {html}");
-        assert!(!html.contains("cid:"), "cid reference left unresolved: {html}");
-        assert!(parsed.attachments.is_empty(), "inline image must not be listed as a file");
+        assert!(
+            html.contains("src=\"data:image/png;base64,iVBORw0KGgo=\""),
+            "got: {html}"
+        );
+        assert!(
+            !html.contains("cid:"),
+            "cid reference left unresolved: {html}"
+        );
+        assert!(
+            parsed.attachments.is_empty(),
+            "inline image must not be listed as a file"
+        );
     }
 
     /// A text part with a filename is a file, not the message body.
@@ -935,6 +1061,9 @@ mod tests {
         assert_eq!(parsed.attachments.len(), 1);
         assert_eq!(parsed.attachments[0].filename, "log.txt");
         // 7bit parts keep the CRLF before the boundary; base64 ones are exact.
-        assert!(attachment_at(raw.as_bytes(), 0).unwrap().bytes.starts_with(b"lines"));
+        assert!(attachment_at(raw.as_bytes(), 0)
+            .unwrap()
+            .bytes
+            .starts_with(b"lines"));
     }
 }

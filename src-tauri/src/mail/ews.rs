@@ -69,7 +69,9 @@ fn is_flagged(status: Option<&str>) -> bool {
 fn endpoint(acc: &Account) -> Result<String, String> {
     let url = acc.ews.url.trim();
     if url.is_empty() {
-        return Err("该账号没有配置 EWS 地址（形如 https://mail.corp.com/EWS/Exchange.asmx）".into());
+        return Err(
+            "该账号没有配置 EWS 地址（形如 https://mail.corp.com/EWS/Exchange.asmx）".into(),
+        );
     }
     Ok(url.to_string())
 }
@@ -291,7 +293,9 @@ pub async fn send(
     match call(http, acc, cred, &create_item_mime_body(&raw)).await {
         Ok(xml) => parse_sent_ref(&xml),
         Err(err) if mime_content_unsupported(&err) => {
-            crate::trace::log(&format!("ews | MimeContent 被拒，改用结构化 CreateItem: {err}"));
+            crate::trace::log(&format!(
+                "ews | MimeContent 被拒，改用结构化 CreateItem: {err}"
+            ));
             let xml = call(http, acc, cred, &create_item_structured_body(outgoing)).await?;
             parse_sent_ref(&xml)
         }
@@ -331,8 +335,15 @@ pub fn create_item_structured_body(outgoing: &Outgoing) -> String {
             .collect::<Vec<_>>()
             .join("")
     };
-    let body_type = if outgoing.html.is_some() { "HTML" } else { "Text" };
-    let body_text = outgoing.html.clone().unwrap_or_else(|| outgoing.text.clone());
+    let body_type = if outgoing.html.is_some() {
+        "HTML"
+    } else {
+        "Text"
+    };
+    let body_text = outgoing
+        .html
+        .clone()
+        .unwrap_or_else(|| outgoing.text.clone());
     let attachments = if outgoing.attachments.is_empty() {
         String::new()
     } else {
@@ -495,7 +506,9 @@ pub async fn update_items(
                 item_id: response
                     .and_then(|r| r.item_id.clone())
                     .unwrap_or_else(|| request.item_id.clone()),
-                change_key: response.and_then(|r| r.change_key.clone()).unwrap_or_default(),
+                change_key: response
+                    .and_then(|r| r.change_key.clone())
+                    .unwrap_or_default(),
                 error: response
                     .map(|r| r.error.clone())
                     .unwrap_or_else(|| "EWS 没有返回该条目的处理结果".to_string()),
@@ -650,7 +663,11 @@ pub async fn resolve_folder_id(
 
 pub fn delete_item_body(item_id: &str, change_key: &str, permanent: bool) -> String {
     // `HardDelete` skips 已删除的项目 entirely — that is what 彻底删除 means.
-    let kind = if permanent { "HardDelete" } else { "SoftDelete" };
+    let kind = if permanent {
+        "HardDelete"
+    } else {
+        "SoftDelete"
+    };
     format!(
         r#"<m:DeleteItem DeleteType="{kind}">
       <m:ItemIds>{}</m:ItemIds>
@@ -715,7 +732,13 @@ pub async fn delete_item(
     change_key: &str,
     permanent: bool,
 ) -> Result<(), String> {
-    let xml = call(http, acc, cred, &delete_item_body(item_id, change_key, permanent)).await?;
+    let xml = call(
+        http,
+        acc,
+        cred,
+        &delete_item_body(item_id, change_key, permanent),
+    )
+    .await?;
     single_result(&xml, "删除")
 }
 
@@ -793,7 +816,11 @@ pub async fn subscribe(
     let id = first_tag_text(&text, "SubscriptionId")
         .ok_or_else(|| "EWS 订阅响应里没有 SubscriptionId".to_string())?;
     let watermark = first_tag_text(&text, "Watermark").unwrap_or_default();
-    Ok(Subscription { id, watermark, cookies })
+    Ok(Subscription {
+        id,
+        watermark,
+        cookies,
+    })
 }
 
 /// Fire the long-poll. The caller streams the body; this only issues it.
@@ -809,12 +836,16 @@ pub async fn get_streaming_events(
     cookies: &[String],
 ) -> Result<reqwest::Response, String> {
     let url = endpoint(acc)?;
-    let mut req = authed(http.post(&url), acc, cred)
-        .body(envelope(&get_streaming_events_body(subscription_id, timeout_minutes)));
+    let mut req = authed(http.post(&url), acc, cred).body(envelope(&get_streaming_events_body(
+        subscription_id,
+        timeout_minutes,
+    )));
     if !cookies.is_empty() {
         req = req.header("Cookie", cookies.join("; "));
     }
-    req.send().await.map_err(|e| format!("EWS 推送连接失败: {e}"))
+    req.send()
+        .await
+        .map_err(|e| format!("EWS 推送连接失败: {e}"))
 }
 
 /// Best-effort: a subscription left behind also expires server-side, but
@@ -994,7 +1025,11 @@ pub fn parse_stream_batch(xml: &str) -> StreamBatch {
 fn is_event_element(name: &str) -> bool {
     matches!(
         name,
-        "NewMailEvent" | "CreatedEvent" | "ModifiedEvent" | "DeletedEvent" | "MovedEvent"
+        "NewMailEvent"
+            | "CreatedEvent"
+            | "ModifiedEvent"
+            | "DeletedEvent"
+            | "MovedEvent"
             | "CopiedEvent"
     )
 }
@@ -1299,7 +1334,10 @@ fn parse_sent_ref(xml: &str) -> Result<SentRef, String> {
 
 fn normalize_datetime(raw: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(raw)
-        .map(|d| d.with_timezone(&chrono::Utc).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .map(|d| {
+            d.with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        })
         .unwrap_or_else(|_| now_iso())
 }
 
@@ -1379,12 +1417,25 @@ pub fn to_parsed(item: &EwsItem) -> Parsed {
         to: vec![],
         cc: vec![],
         reply_to: None,
-        subject: if item.subject.is_empty() { "(无主题)".into() } else { item.subject.clone() },
+        subject: if item.subject.is_empty() {
+            "(无主题)".into()
+        } else {
+            item.subject.clone()
+        },
         date: item.date.clone(),
-        text: if item.body.trim().is_empty() { "(无正文)".into() } else { item.body.clone() },
+        text: if item.body.trim().is_empty() {
+            "(无正文)".into()
+        } else {
+            item.body.clone()
+        },
         html: None,
         attachments: if item.has_attachments {
-            vec![Attachment { filename: "附件".into(), mime: "application/octet-stream".into(), size: 0, content_id: None }]
+            vec![Attachment {
+                filename: "附件".into(),
+                mime: "application/octet-stream".into(),
+                size: 0,
+                content_id: None,
+            }]
         } else {
             vec![]
         },
@@ -1398,7 +1449,11 @@ pub fn to_parsed(item: &EwsItem) -> Parsed {
 }
 
 pub fn flags_for(item: &EwsItem) -> Flags {
-    Flags { seen: item.is_read, flagged: item.flagged(), ..Default::default() }
+    Flags {
+        seen: item.is_read,
+        flagged: item.flagged(),
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]
@@ -1470,7 +1525,8 @@ mod tests {
     fn a_custom_folder_is_addressed_by_id_not_by_role() {
         // Every system role maps onto a distinguished id; a user-created folder
         // has none, so `MoveItem` has to send the real `FolderId`.
-        assert!(move_item_body("I", "K", "trash").contains(r#"<t:DistinguishedFolderId Id="deleteditems"/>"#));
+        assert!(move_item_body("I", "K", "trash")
+            .contains(r#"<t:DistinguishedFolderId Id="deleteditems"/>"#));
         let custom = move_item_to_folder_body("I", "K", "AAMkAD==");
         assert!(custom.contains(r#"<t:FolderId Id="AAMkAD=="/>"#));
         assert!(!custom.contains("DistinguishedFolderId"));
@@ -1556,7 +1612,10 @@ mod tests {
             flagged: Some(false),
         }]);
         assert!(body.contains("<t:FlagStatus>NotFlagged</t:FlagStatus>"));
-        assert!(!body.contains("IsRead"), "a star toggle must not touch IsRead");
+        assert!(
+            !body.contains("IsRead"),
+            "a star toggle must not touch IsRead"
+        );
     }
 
     #[test]
@@ -1623,10 +1682,22 @@ mod tests {
     #[test]
     fn structured_fallback_splits_recipient_kinds() {
         let outgoing = Outgoing {
-            from: Address { name: "Me".into(), email: "me@x.com".into() },
-            to: vec![Address { name: "A".into(), email: "a@x.com".into() }],
-            cc: vec![Address { name: "B".into(), email: "b@x.com".into() }],
-            bcc: vec![Address { name: "C".into(), email: "c@x.com".into() }],
+            from: Address {
+                name: "Me".into(),
+                email: "me@x.com".into(),
+            },
+            to: vec![Address {
+                name: "A".into(),
+                email: "a@x.com".into(),
+            }],
+            cc: vec![Address {
+                name: "B".into(),
+                email: "b@x.com".into(),
+            }],
+            bcc: vec![Address {
+                name: "C".into(),
+                email: "c@x.com".into(),
+            }],
             subject: "S".into(),
             text: "T".into(),
             html: None,
@@ -1645,7 +1716,9 @@ mod tests {
     fn splitter_reassembles_frames_across_chunk_boundaries() {
         let mut splitter = StreamSplitter::new();
         // Cut in the middle of the closing tag on purpose.
-        assert!(splitter.push(b"<soap:Envelope><soap:Body>a</soap:Env").is_empty());
+        assert!(splitter
+            .push(b"<soap:Envelope><soap:Body>a</soap:Env")
+            .is_empty());
         assert!(splitter.pending() > 0);
         let frames = splitter.push(b"elope>");
         assert_eq!(frames.len(), 1);
@@ -1717,7 +1790,12 @@ mod tests {
     #[test]
     fn subscribe_body_asks_for_the_four_event_kinds() {
         let body = subscribe_body();
-        for event in ["NewMailEvent", "ModifiedEvent", "DeletedEvent", "MovedEvent"] {
+        for event in [
+            "NewMailEvent",
+            "ModifiedEvent",
+            "DeletedEvent",
+            "MovedEvent",
+        ] {
             assert!(body.contains(event), "missing {event}");
         }
         assert!(body.contains(r#"<t:DistinguishedFolderId Id="inbox"/>"#));

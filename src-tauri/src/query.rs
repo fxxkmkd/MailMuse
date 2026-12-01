@@ -91,7 +91,11 @@ impl SearchQuery {
         }
         if !self.label.is_empty() {
             let labels: Vec<String> = m.labels.iter().map(|l| l.to_ascii_lowercase()).collect();
-            if !self.label.iter().all(|l| labels.contains(&l.to_ascii_lowercase())) {
+            if !self
+                .label
+                .iter()
+                .all(|l| labels.contains(&l.to_ascii_lowercase()))
+            {
                 return false;
             }
         }
@@ -115,14 +119,13 @@ impl SearchQuery {
             return false;
         }
 
-        let to_blob = m
-            .to
-            .iter()
-            .chain(m.cc.iter())
-            .map(|a| format!("{} {}", a.name, a.email))
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_lowercase();
+        let to_blob =
+            m.to.iter()
+                .chain(m.cc.iter())
+                .map(|a| format!("{} {}", a.name, a.email))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
         if !self.to.is_empty() && !self.to.iter().all(|t| to_blob.contains(t)) {
             return false;
         }
@@ -192,7 +195,10 @@ fn parse_size(value: &str) -> Option<u64> {
     } else {
         (v.as_str(), 1)
     };
-    num.trim().parse::<f64>().ok().map(|n| (n * mult as f64) as u64)
+    num.trim()
+        .parse::<f64>()
+        .ok()
+        .map(|n| (n * mult as f64) as u64)
 }
 
 #[cfg(test)]
@@ -209,7 +215,10 @@ mod tests {
             message_id: "<x@y>".into(),
             in_reply_to: None,
             references: vec![],
-            from: Address { name: "Ada".into(), email: from.into() },
+            from: Address {
+                name: "Ada".into(),
+                email: from.into(),
+            },
             to: vec![],
             cc: vec![],
             bcc: vec![],
@@ -219,7 +228,10 @@ mod tests {
             snippet: String::new(),
             text: body.into(),
             html: None,
-            flags: Flags { seen: true, ..Default::default() },
+            flags: Flags {
+                seen: true,
+                ..Default::default()
+            },
             size: 2_000_000,
             attachments: vec![],
             labels: vec![],

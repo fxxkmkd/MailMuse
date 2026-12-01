@@ -41,7 +41,10 @@ pub fn log(message: &str) {
             // Rewrite instead of append: the recent sign-ins are what matters.
             std::fs::write(&path, b"--- log rotated ---\n")?;
         }
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
         file.write_all(line.as_bytes())
     })();
     let _ = result;

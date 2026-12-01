@@ -59,13 +59,21 @@ pub fn load(data_dir: &Path, message_id: &str) -> Option<Vec<u8>> {
 
 /// Transports that hand us decoded attachment bytes (MAPI) never had a raw
 /// message to slice from, so their parts are stored next to the blobs.
-pub fn save_attachment(data_dir: &Path, message_id: &str, index: usize, bytes: &[u8]) -> Option<()> {
+pub fn save_attachment(
+    data_dir: &Path,
+    message_id: &str,
+    index: usize,
+    bytes: &[u8],
+) -> Option<()> {
     if bytes.is_empty() || bytes.len() > MAX_BLOB {
         return None;
     }
     let target = dir(data_dir);
     std::fs::create_dir_all(&target).ok()?;
-    write_atomically(&target.join(format!("{}.att-{index}", key(message_id))), bytes)?;
+    write_atomically(
+        &target.join(format!("{}.att-{index}", key(message_id))),
+        bytes,
+    )?;
     Some(())
 }
 
@@ -124,7 +132,9 @@ pub fn prune(data_dir: &Path, keep: &std::collections::HashSet<String>) -> usize
     let mut removed = 0;
     for entry in entries.flatten() {
         let path = entry.path();
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
         if keep.contains(stem) {
             continue;
         }
@@ -158,11 +168,28 @@ mod debug_tests {
         println!("KEY={}", super::key("acc_test::INBOX::4"));
         let base = std::path::Path::new("C:/Users/TOM/AppData/Local/Temp/mm-test");
         println!("MSG_EXISTS={}", base.join("messages.jsonl").exists());
-        println!("BASE_LIST={:?}", std::fs::read_dir(base).map(|it| it.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>()));
+        println!(
+            "BASE_LIST={:?}",
+            std::fs::read_dir(base).map(|it| it
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect::<Vec<_>>())
+        );
         println!("DIR_IS_DIR={:?}", super::dir(base).is_dir());
-        println!("ENTRIES={:?}", std::fs::read_dir(super::dir(base)).map(|it| it.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>()));
+        println!(
+            "ENTRIES={:?}",
+            std::fs::read_dir(super::dir(base)).map(|it| it
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect::<Vec<_>>())
+        );
         let p = super::dir(base).join(format!("{}.eml", super::key("acc_test::INBOX::4")));
         println!("PATH={:?} EXISTS={}", p, p.exists());
-        println!("READ={:?}", std::fs::read(&p).map(|b| b.len()).map_err(|e| e.to_string()));
+        println!(
+            "READ={:?}",
+            std::fs::read(&p)
+                .map(|b| b.len())
+                .map_err(|e| e.to_string())
+        );
     }
 }

@@ -79,14 +79,8 @@ fn acceptable(hay: &[char], at: usize, token: &str) -> bool {
         return false;
     }
     let digits = token.chars().filter(char::is_ascii_digit).count();
-    let upper = token
-        .chars()
-        .filter(|c| c.is_ascii_uppercase())
-        .count();
-    let lower = token
-        .chars()
-        .filter(|c| c.is_ascii_lowercase())
-        .count();
+    let upper = token.chars().filter(|c| c.is_ascii_uppercase()).count();
+    let lower = token.chars().filter(|c| c.is_ascii_lowercase()).count();
     // Pure digits, or an upper-case + digit mixture (A1B2C3). A run with
     // lower-case letters is a word or a host name, not a code.
     if lower > 0 {
@@ -113,11 +107,17 @@ fn acceptable(hay: &[char], at: usize, token: &str) -> bool {
         | Some('$') | Some('€') => return false,
         _ => {}
     }
-    if matches!(char_before(hay, at, 2), Some('¥') | Some('￥') | Some('$') | Some('€')) {
+    if matches!(
+        char_before(hay, at, 2),
+        Some('¥') | Some('￥') | Some('$') | Some('€')
+    ) {
         return false;
     }
     let after = at + len;
-    !matches!(hay.get(after), Some('元') | Some('%') | Some('万') | Some('/'))
+    !matches!(
+        hay.get(after),
+        Some('元') | Some('%') | Some('万') | Some('/')
+    )
 }
 
 /// First acceptable token of a window. `from_end` walks the window backwards
@@ -269,7 +269,11 @@ pub fn unsubscribe_targets(header: &str) -> (Option<String>, Option<String>) {
     let mut url: Option<String> = None;
     let mut mail: Option<String> = None;
     for raw in header.split(',') {
-        let entry = raw.trim().trim_start_matches('<').trim_end_matches('>').trim();
+        let entry = raw
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .trim();
         let lower = entry.to_lowercase();
         if lower.starts_with("https://") || lower.starts_with("http://") {
             if url.is_none() {
@@ -351,7 +355,8 @@ mod tests {
 
     #[test]
     fn unsubscribe_targets_are_split_out_of_the_header() {
-        let (url, mail) = unsubscribe_targets("<https://lists.example.com/u/1>, <mailto:leave@example.com>");
+        let (url, mail) =
+            unsubscribe_targets("<https://lists.example.com/u/1>, <mailto:leave@example.com>");
         assert_eq!(url.as_deref(), Some("https://lists.example.com/u/1"));
         assert_eq!(mail.as_deref(), Some("leave@example.com"));
 
@@ -365,7 +370,10 @@ mod tests {
 
     #[test]
     fn message_ids_compare_without_brackets_or_case() {
-        assert_eq!(normalize_message_id(" <ABC@Example.COM> "), "abc@example.com");
+        assert_eq!(
+            normalize_message_id(" <ABC@Example.COM> "),
+            "abc@example.com"
+        );
         assert_eq!(normalize_message_id(""), "");
     }
 }

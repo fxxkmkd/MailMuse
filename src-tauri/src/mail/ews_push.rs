@@ -267,8 +267,16 @@ async fn watch(state: Arc<AppState>, account_id: String, stop: Arc<PushStop>) {
         // none (restart, network drop). One incremental sync closes the gap.
         resync(&state, &account_id).await;
 
-        match stream_until_closed(&state, &account_id, &account, &cred, &http, &subscription, &stop)
-            .await
+        match stream_until_closed(
+            &state,
+            &account_id,
+            &account,
+            &cred,
+            &http,
+            &subscription,
+            &stop,
+        )
+        .await
         {
             StreamEnd::Stopped => {
                 let _ = tokio::time::timeout(
@@ -281,9 +289,7 @@ async fn watch(state: Arc<AppState>, account_id: String, stop: Arc<PushStop>) {
             }
             StreamEnd::Gone => {
                 state.set_streaming_live(&account_id, false);
-                crate::trace::log(&format!(
-                    "ews-push | {account_id} 订阅已失效，重新订阅"
-                ));
+                crate::trace::log(&format!("ews-push | {account_id} 订阅已失效，重新订阅"));
             }
             StreamEnd::Network => {
                 state.set_streaming_live(&account_id, false);
@@ -427,9 +433,7 @@ async fn stream_until_closed(
         if frames == 0 && hold_started.elapsed() < MIN_HOLD {
             empty_rounds += 1;
             if empty_rounds >= 3 {
-                crate::trace::log(&format!(
-                    "ews-push | {account_id} 长连接连续空转，重建订阅"
-                ));
+                crate::trace::log(&format!("ews-push | {account_id} 长连接连续空转，重建订阅"));
                 return StreamEnd::Network;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -446,7 +450,10 @@ async fn stream_until_closed(
 async fn resync(state: &Arc<AppState>, account_id: &str) {
     match sync::sync_incremental(state.clone(), account_id).await {
         Ok(report) => sync::emit_new(state, &report),
-        Err(err) => crate::trace::log(&format!("ews-push | {account_id} 同步失败: {}", err.message)),
+        Err(err) => crate::trace::log(&format!(
+            "ews-push | {account_id} 同步失败: {}",
+            err.message
+        )),
     }
 }
 
@@ -481,7 +488,9 @@ mod tests {
         // Give the task a chance to register before cancelling.
         tokio::task::yield_now().await;
         stop.request();
-        assert!(tokio::time::timeout(Duration::from_secs(1), waiter).await.is_ok());
+        assert!(tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
@@ -490,7 +499,9 @@ mod tests {
         let stop = PushStop::default();
         stop.request();
         assert!(
-            tokio::time::timeout(Duration::from_secs(1), stop.wait()).await.is_ok(),
+            tokio::time::timeout(Duration::from_secs(1), stop.wait())
+                .await
+                .is_ok(),
             "an already-cancelled watcher must not block"
         );
         assert!(wait_or_stop(&stop, Duration::from_secs(30)).await);

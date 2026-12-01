@@ -66,7 +66,11 @@ pub fn list(state: &AppState) -> Vec<Value> {
 }
 
 pub fn get(state: &AppState, id: &str) -> ApiResult<Account> {
-    state.store.accounts.get(id).ok_or_else(|| ApiError::not_found("账号不存在"))
+    state
+        .store
+        .accounts
+        .get(id)
+        .ok_or_else(|| ApiError::not_found("账号不存在"))
 }
 
 pub fn create(state: &AppState, input: NewAccount) -> ApiResult<Account> {
@@ -150,7 +154,10 @@ pub fn create(state: &AppState, input: NewAccount) -> ApiResult<Account> {
         email,
         display_name: input.display_name.unwrap_or_default(),
         auth: preset.auth.clone(),
-        username: input.username.filter(|u| !u.trim().is_empty()).unwrap_or_default(),
+        username: input
+            .username
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_default(),
         password: input.password.unwrap_or_default(),
         oauth: None,
         oauth_provider: preset.oauth.clone(),
@@ -169,7 +176,11 @@ pub fn create(state: &AppState, input: NewAccount) -> ApiResult<Account> {
         created_at: now_iso(),
     };
 
-    state.store.accounts.put(account.clone()).map_err(ApiError::from)?;
+    state
+        .store
+        .accounts
+        .put(account.clone())
+        .map_err(ApiError::from)?;
     Ok(account)
 }
 
@@ -220,7 +231,11 @@ pub fn update(state: &AppState, id: &str, patch: Value) -> ApiResult<Account> {
     if let Some(v) = patch.get("color").and_then(|v| v.as_str()) {
         account.color = v.to_string();
     }
-    state.store.accounts.put(account.clone()).map_err(ApiError::from)?;
+    state
+        .store
+        .accounts
+        .put(account.clone())
+        .map_err(ApiError::from)?;
     // The password / host / proxy may have changed: a pooled IMAP session was
     // authenticated with the old settings and must not serve the next request.
     imap::forget(&account.id);
@@ -327,7 +342,9 @@ pub async fn credential(state: &AppState, account: &Account) -> ApiResult<Creden
             failed.status = "auth-error".into();
             failed.status_message = err.clone();
             let _ = state.store.accounts.put(failed);
-            Err(ApiError::unauthorized(format!("刷新令牌失败，请重新登录：{err}")))
+            Err(ApiError::unauthorized(format!(
+                "刷新令牌失败，请重新登录：{err}"
+            )))
         }
     }
 }
@@ -352,7 +369,11 @@ pub fn upsert_oauth_account(
         .or_else(|| fallback_email.map(str::to_string))
         .ok_or_else(|| ApiError::bad("OAuth 未返回邮箱地址，无法创建账号"))?;
 
-    let provider_id = if provider == "google" { "gmail" } else { "microsoft" };
+    let provider_id = if provider == "google" {
+        "gmail"
+    } else {
+        "microsoft"
+    };
     let preset = providers::provider_by_id(provider_id);
 
     let mut account = state
@@ -399,7 +420,11 @@ pub fn upsert_oauth_account(
             .to_string();
     }
 
-    state.store.accounts.put(account.clone()).map_err(ApiError::from)?;
+    state
+        .store
+        .accounts
+        .put(account.clone())
+        .map_err(ApiError::from)?;
     Ok(account)
 }
 

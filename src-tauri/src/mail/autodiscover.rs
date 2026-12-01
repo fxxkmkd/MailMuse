@@ -42,8 +42,8 @@
 //!
 //! Stages overlap too: levels 1 and 2 start together, level 4's four best
 //! guesses launch after 800 ms if the cheap stages have not delivered yet, and
-//! as soon as a mailbox (IMAP/POP3 plus SMTP) is in hand the remaining probes
-//! are aborted rather than awaited.
+//! mailbox candidates are collected independently so a working IMAP server
+//! does not hide POP3 or Exchange Autodiscover results.
 //!
 //! SRV records are looked up over DNS-over-HTTPS, racing Alibaba's resolver
 //! against Cloudflare so a cold TLS handshake to one resolver cannot sink the
@@ -211,26 +211,19 @@ pub async fn discover(email: &str) -> Result<Value, String> {
             }
             _ = tokio::time::sleep_until(early_at), if !early_started => {
                 early_started = true;
-                if !report.ready() {
-                    let plan = guess_plan(&domain, report.wants(), GuessMode::Priority);
+                let wants = report.wants();
+                if wants.any() {
+                    let plan = guess_plan(&domain, wants, GuessMode::Priority);
                     report.note_probed(&plan);
                     early.spawn(guess_stage(plan, deadline));
                     guess_ran = true;
                 }
             }
         }
-
-        // A mailbox and an outgoing server are all the caller needs; anything
-        // still running is now pointless.
-        if report.ready() {
-            cheap.abort_all();
-            early.abort_all();
-            break;
-        }
     }
 
     // ---- levels 3 + 4, side by side ------------------------------------
-    if !report.ready() && remaining(deadline).is_some() {
+    if remaining(deadline).is_some() {
         // One round of probes is all the tail needs. Handing it the whole
         // budget turns a typo'd domain into twelve seconds of spinner, which is
         // the one case where waiting longer cannot possibly help.
@@ -238,8 +231,9 @@ pub async fn discover(email: &str) -> Result<Value, String> {
         let mut tail_ews: JoinSet<Option<String>> = JoinSet::new();
         let mut tail_guess: JoinSet<Vec<Server>> = JoinSet::new();
 
-        // EWS is only a mailbox protocol when IMAP/POP3 are absent, so it is
-        // not worth a request once one of them answered.
+        // Collect all supported receive protocols. Users may need Exchange
+        // even when a provider also exposes IMAP, and POP3 must not disappear
+        // merely because the same host serves IMAP.
         tail_ews.spawn(ews_stage(
             client,
             domain.clone(),
@@ -269,11 +263,6 @@ pub async fn discover(email: &str) -> Result<Value, String> {
                         report.add_guesses(servers);
                     }
                 }
-            }
-            if report.ready() {
-                tail_ews.abort_all();
-                tail_guess.abort_all();
-                break;
             }
         }
     }
@@ -356,19 +345,11 @@ impl Report {
 
     /// What the caller still lacks.
     fn wants(&self) -> Wants {
-        let have_mail = self.best("imap").is_some() || self.best("pop3").is_some();
         Wants {
-            // IMAP is strictly better than POP3, so a domain that already
-            // answered IMAP never gets its `pop.` host probed.
-            imap: !have_mail,
-            pop3: !have_mail,
+            imap: self.best("imap").is_none(),
+            pop3: self.best("pop3").is_none(),
             smtp: self.best("smtp").is_none(),
         }
-    }
-
-    /// A mailbox plus something to send with: nothing else can improve on this.
-    fn ready(&self) -> bool {
-        (self.best("imap").is_some() || self.best("pop3").is_some()) && self.best("smtp").is_some()
     }
 
     fn note_probed(&mut self, plan: &[Endpoint]) {
@@ -387,9 +368,9 @@ impl Report {
 
     /// Write the level 3/4 rows that only become knowable once the tail stages
     /// are done. `guess_ran` / `ews_ran` separate "asked and found nothing"
-    /// from "never asked because an earlier level was enough".
+    /// from a stage that could not run before the overall deadline.
     fn settle_levels(&mut self, guess_ran: bool, ews_ran: bool) {
-        const SKIPPED: &str = "已在前面的级别找到收信服务器，跳过";
+        const INCOMPLETE: &str = "探测未完成";
 
         if self.levels.get(2).and_then(Option::as_ref).is_none() {
             let (ok, detail) = match self.ews.as_deref() {
@@ -399,7 +380,7 @@ impl Report {
                     "autodiscover.<domain> 没有给出 EwsUrl，也没有 _autodiscover._tcp 记录"
                         .to_string(),
                 ),
-                None => (false, SKIPPED.to_string()),
+                None => (false, INCOMPLETE.to_string()),
             };
             self.set_level(
                 3,
@@ -424,7 +405,7 @@ impl Report {
                     "detail": if guess_ran {
                         "mail./imap./pop./smtp. 的标准端口都没有应答邮件协议问候语"
                     } else {
-                        SKIPPED
+                        INCOMPLETE
                     },
                 })
             };
@@ -460,18 +441,23 @@ impl Report {
                     "none"
                 });
 
-        let have_mail = imap.is_some() || pop3.is_some();
         let mut levels: Vec<Value> = Vec::with_capacity(4);
         for index in 0..4usize {
             let level = u8::try_from(index + 1).unwrap_or_default();
-            levels.push(self.levels.get(index).cloned().flatten().unwrap_or_else(|| {
-                json!({
-                    "level": level,
-                    "title": level_title(level),
-                    "ok": false,
-                    "detail": if have_mail { "已在前面的级别找到收信服务器，跳过" } else { "探测超时，未完成" },
-                })
-            }));
+            levels.push(
+                self.levels
+                    .get(index)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        json!({
+                            "level": level,
+                            "title": level_title(level),
+                            "ok": false,
+                            "detail": "探测未完成",
+                        })
+                    }),
+            );
         }
 
         json!({
@@ -1175,6 +1161,10 @@ struct Wants {
 }
 
 impl Wants {
+    fn any(&self) -> bool {
+        self.imap || self.pop3 || self.smtp
+    }
+
     fn wants(&self, protocol: &str) -> bool {
         match protocol {
             "imap" => self.imap,
@@ -1757,24 +1747,31 @@ mod tests {
     }
 
     #[test]
-    fn a_mailbox_plus_smtp_is_enough_to_stop() {
+    fn each_receive_protocol_is_probed_independently() {
         let mut report = Report::default();
         report
             .servers
             .push(server("imap", "imap.example.com", 993, "ssl", "srv"));
-        assert!(!report.ready());
-        // POP3 is no longer worth hunting once IMAP answered.
         let wants = report.wants();
-        assert!(!wants.imap && !wants.pop3 && wants.smtp);
+        assert!(!wants.imap && wants.pop3 && wants.smtp);
         report
             .servers
             .push(server("smtp", "smtp.example.com", 587, "starttls", "srv"));
-        assert!(report.ready());
-        assert!(!report.wants().smtp);
+        assert!(report.wants().pop3);
+        report
+            .servers
+            .push(server("pop3", "pop.example.com", 995, "ssl", "guess"));
+        report.ews = Some("https://exchange.example.com/EWS/Exchange.asmx".into());
+        let result = report.finish("ada@example.com", "example.com", Instant::now());
+        assert_eq!(result["protocols"], json!(["imap", "pop3", "ews"]));
+        assert_eq!(
+            result["ews"]["url"],
+            "https://exchange.example.com/EWS/Exchange.asmx"
+        );
     }
 
     #[test]
-    fn a_skipped_level_says_so_instead_of_claiming_a_timeout() {
+    fn an_unrun_level_is_reported_as_incomplete() {
         let mut report = Report::default();
         report
             .servers
@@ -1782,14 +1779,8 @@ mod tests {
         report.settle_levels(false, false);
         let levels = &report.levels;
         assert_eq!(levels.len(), 4);
-        assert_eq!(
-            levels[2].as_ref().unwrap()["detail"],
-            "已在前面的级别找到收信服务器，跳过"
-        );
-        assert_eq!(
-            levels[3].as_ref().unwrap()["detail"],
-            "已在前面的级别找到收信服务器，跳过"
-        );
+        assert_eq!(levels[2].as_ref().unwrap()["detail"], "探测未完成");
+        assert_eq!(levels[3].as_ref().unwrap()["detail"], "探测未完成");
     }
 
     #[test]

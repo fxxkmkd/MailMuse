@@ -47,6 +47,14 @@ const TRAY_SHOW: &str = "tray_show";
 const TRAY_SYNC: &str = "tray_sync";
 const TRAY_QUIT: &str = "tray_quit";
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
 // Pull Tauri's compiled Windows resources into the lib's **unit-test**
 // executable.
 //
@@ -105,15 +113,21 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // A second launch: surface the running window instead of starting
             // a second process.
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            show_main_window(app);
         }))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            use tauri_plugin_notification::NotificationExt;
+
+            let notification_app = app.handle().clone();
+            app.notification().on_action(move |action| {
+                if action.action_id() == "tap" {
+                    show_main_window(&notification_app);
+                }
+            })?;
+
             let data_dir = crate::paths::resolve_data_dir();
             let state = Arc::new(AppState::new(data_dir)?);
             app.manage(state.clone());
@@ -308,12 +322,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .icon(icon)
         .tooltip("MailMuse")
         .menu(&menu)
+        .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             TRAY_SHOW => {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+                show_main_window(app);
             }
             TRAY_SYNC => {
                 let state = app.state::<std::sync::Arc<AppState>>();
@@ -338,17 +350,19 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_tray_icon_event(|tray, event| {
             // A single left click shows the window — the common "click the
             // tray to bring the app back" gesture.
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                let app = tray.app_handle();
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
+            let should_show = matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
                 }
+            );
+            if should_show {
+                show_main_window(tray.app_handle());
             }
         })
         .build(app)?;

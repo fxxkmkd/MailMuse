@@ -96,7 +96,9 @@ pub fn html_to_text(html: &str) -> String {
             if lower[i..].starts_with("</script") || lower[i..].starts_with("</style") {
                 in_script = false;
             }
-            for tag in ["<br", "</p", "</div", "</li", "</tr", "</h1", "</h2", "</h3"] {
+            for tag in [
+                "<br", "</p", "</div", "</li", "</tr", "</h1", "</h2", "</h3",
+            ] {
                 if lower[i..].starts_with(tag) {
                     out.push('\n');
                     break;
@@ -131,7 +133,12 @@ pub fn html_to_text(html: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     for line in decoded.lines() {
         let trimmed = line.trim_end();
-        if trimmed.trim().is_empty() && lines.last().map(|l: &String| l.trim().is_empty()).unwrap_or(true) {
+        if trimmed.trim().is_empty()
+            && lines
+                .last()
+                .map(|l: &String| l.trim().is_empty())
+                .unwrap_or(true)
+        {
             continue;
         }
         lines.push(trimmed.to_string());
@@ -191,7 +198,10 @@ pub fn parse_address(raw: &str) -> Address {
             return Address { name, email };
         }
     }
-    Address { name: String::new(), email: raw.trim_matches('"').to_string() }
+    Address {
+        name: String::new(),
+        email: raw.trim_matches('"').to_string(),
+    }
 }
 
 /// "Re: [EXTERNAL] Fwd: Q3 numbers" → "q3 numbers"
@@ -200,7 +210,16 @@ pub fn normalize_subject(subject: &str) -> String {
     loop {
         let lower = s.to_ascii_lowercase();
         let mut stripped = false;
-        for prefix in ["re:", "fw:", "fwd:", "aw:", "sv:", "回复：", "答复：", "转发："] {
+        for prefix in [
+            "re:",
+            "fw:",
+            "fwd:",
+            "aw:",
+            "sv:",
+            "回复：",
+            "答复：",
+            "转发：",
+        ] {
             if lower.starts_with(prefix) {
                 s = s[prefix.len()..].trim_start().to_string();
                 stripped = true;
@@ -211,7 +230,10 @@ pub fn normalize_subject(subject: &str) -> String {
             break;
         }
     }
-    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// RFC 2047 encoded-word, required for non-ASCII subjects.

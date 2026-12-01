@@ -20,11 +20,23 @@ pub struct Provider {
 }
 
 fn server(host: &str, port: u16, secure: bool) -> ServerConfig {
-    ServerConfig { host: host.into(), port, secure, plain: false, insecure: false }
+    ServerConfig {
+        host: host.into(),
+        port,
+        secure,
+        plain: false,
+        insecure: false,
+    }
 }
 
 fn empty_server() -> ServerConfig {
-    ServerConfig { host: String::new(), port: 0, secure: true, plain: false, insecure: false }
+    ServerConfig {
+        host: String::new(),
+        port: 0,
+        secure: true,
+        plain: false,
+        insecure: false,
+    }
 }
 
 impl Provider {
@@ -358,7 +370,15 @@ pub fn folder_aliases(role: &str) -> Vec<&'static str> {
             "垃圾邮件",
             "垃圾箱",
         ],
-        "archive" => vec!["Archive", "Archives", "All Mail", "[Gmail]/All Mail", "存档", "归档", "所有邮件"],
+        "archive" => vec![
+            "Archive",
+            "Archives",
+            "All Mail",
+            "[Gmail]/All Mail",
+            "存档",
+            "归档",
+            "所有邮件",
+        ],
         // Gmail exposes these two as real IMAP folders in localized builds;
         // they duplicate the top-level virtual views, so they map to a role
         // and are kept out of the custom-folder tree.
@@ -448,7 +468,16 @@ pub fn is_hidden_folder(name: &str, role: &str) -> bool {
 pub fn role_for_folder(name: &str) -> String {
     let decoded = decode_modified_utf7(name);
     let lower = decoded.to_lowercase();
-    for role in ["inbox", "sent", "drafts", "trash", "spam", "archive", "starred", "important"] {
+    for role in [
+        "inbox",
+        "sent",
+        "drafts",
+        "trash",
+        "spam",
+        "archive",
+        "starred",
+        "important",
+    ] {
         for alias in folder_aliases(role) {
             let alias_lower = alias.to_lowercase();
             if lower == alias_lower || lower.ends_with(&format!("/{alias_lower}")) {
@@ -470,7 +499,10 @@ mod tests {
         assert_eq!(decode_modified_utf7("&V4NXPpCuTvY-"), "垃圾邮件");
         // Plain names pass through untouched.
         assert_eq!(decode_modified_utf7("INBOX"), "INBOX");
-        assert_eq!(decode_modified_utf7("[Gmail]/Sent Mail"), "[Gmail]/Sent Mail");
+        assert_eq!(
+            decode_modified_utf7("[Gmail]/Sent Mail"),
+            "[Gmail]/Sent Mail"
+        );
         // `&-` is an escaped literal ampersand.
         assert_eq!(decode_modified_utf7("Ben &- Jerry"), "Ben & Jerry");
         // Mixed ASCII + shifted run (QQ 邮箱 style).

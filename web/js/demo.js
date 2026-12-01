@@ -621,7 +621,7 @@ const settings = {
     },
   },
   translation: {
-    provider: 'google-free',
+    provider: 'edge-free',
     targetLang: 'zh-CN',
     autoTranslate: false,
     keys: { google: { configured: false, hint: null }, microsoft: { configured: false, hint: null }, microsoftRegion: '', deepl: { configured: false, hint: null }, libretranslateUrl: 'http://localhost:5000' },
@@ -652,6 +652,7 @@ const AI_PROVIDERS = [
 ];
 
 const TRANSLATORS = [
+  { id: 'edge-free', label: 'Microsoft Edge 翻译（在线免费）', needsKey: '', note: '调用 Edge 在线翻译服务，无需 API Key 或下载本地模型。' },
   { id: 'google-free', label: 'Google 翻译（免密钥）', needsKey: '', note: '无需 API Key，高频可能限流。' },
   { id: 'google', label: 'Google Cloud Translation v2', needsKey: 'google', note: '官方接口，按字符计费。' },
   { id: 'microsoft', label: 'Microsoft Translator (Azure)', needsKey: 'microsoft', note: '需要 Key 与区域。' },
@@ -1019,7 +1020,7 @@ export const DEMO = {
       translate: ({ body }) => {
         const id = body?.threadId || 'demo-launch';
         const text = TRANSLATION[id] || '演示模式：启动 Rust 后端并配置翻译服务后，这里会显示真实译文。';
-        return { text, provider: 'google-free', providerLabel: 'Google 翻译（演示）', target: body?.target || 'zh-CN', detected: 'en', skipped: false, demo: true };
+        return { text, provider: 'edge-free', providerLabel: 'Microsoft Edge 翻译（演示）', target: body?.target || 'zh-CN', detected: 'en', skipped: false, demo: true };
       },
 
       settings: ({ method, body }) => {

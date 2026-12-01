@@ -21,7 +21,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-
 use crate::error::ApiResult;
 // `imap` is our own transport module here, so the crate needs an explicit path.
 use ::imap::extensions::idle::WaitOutcome;

@@ -44,7 +44,13 @@ fn cache_set(key: String, value: Value) {
         if guard.len() > 400 {
             guard.clear();
         }
-        guard.insert(key, Cached { at: crate::util::now_ms(), value });
+        guard.insert(
+            key,
+            Cached {
+                at: crate::util::now_ms(),
+                value,
+            },
+        );
     }
 }
 
@@ -54,11 +60,16 @@ fn redact(text: &str) -> String {
     // Cheap PII scrub for users who route mail through a hosted model.
     let mut out = String::with_capacity(text.len());
     for token in text.split(' ') {
-        let looks_like_email = token.contains('@') && token.contains('.') && !token.starts_with('@');
+        let looks_like_email =
+            token.contains('@') && token.contains('.') && !token.starts_with('@');
         let digits = token.chars().filter(|c| c.is_ascii_digit()).count();
         if looks_like_email {
             out.push_str("[email]");
-        } else if digits >= 9 && token.chars().all(|c| c.is_ascii_digit() || "+-() ".contains(c)) {
+        } else if digits >= 9
+            && token
+                .chars()
+                .all(|c| c.is_ascii_digit() || "+-() ".contains(c))
+        {
             out.push_str("[phone]");
         } else {
             out.push_str(token);
@@ -90,7 +101,13 @@ pub fn build_thread_context(thread: &Thread, max_messages: usize, redact_pii: bo
     let participants = thread
         .participants
         .iter()
-        .map(|p| if p.name.is_empty() { p.email.clone() } else { format!("{} <{}>", p.name, p.email) })
+        .map(|p| {
+            if p.name.is_empty() {
+                p.email.clone()
+            } else {
+                format!("{} <{}>", p.name, p.email)
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -101,8 +118,19 @@ pub fn build_thread_context(thread: &Thread, max_messages: usize, redact_pii: bo
     )
 }
 
-async fn ask(state: &AppState, system: &str, user: &str, max_tokens: u32, temperature: f32, json_mode: bool) -> ApiResult<String> {
-    let (provider, cfg) = state.settings.read().unwrap_or_else(|e| e.into_inner()).active_model();
+async fn ask(
+    state: &AppState,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    temperature: f32,
+    json_mode: bool,
+) -> ApiResult<String> {
+    let (provider, cfg) = state
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .active_model();
     let req = ChatRequest::new(system, user)
         .max_tokens(max_tokens)
         .temperature(temperature);
@@ -111,11 +139,16 @@ async fn ask(state: &AppState, system: &str, user: &str, max_tokens: u32, temper
 }
 
 fn parse_json(text: &str, what: &str) -> ApiResult<Value> {
-    extract_json(text).ok_or_else(|| ApiError::upstream(format!("{what}: 模型没有返回可解析的 JSON")))
+    extract_json(text)
+        .ok_or_else(|| ApiError::upstream(format!("{what}: 模型没有返回可解析的 JSON")))
 }
 
 fn model_tag(state: &AppState) -> String {
-    let (provider, cfg) = state.settings.read().unwrap_or_else(|e| e.into_inner()).active_model();
+    let (provider, cfg) = state
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .active_model();
     format!("{provider}:{}", cfg.model)
 }
 
@@ -140,7 +173,12 @@ Return STRICT JSON only, no markdown fence:
 }"#;
 
 pub async fn summarize(state: &AppState, thread: &Thread, refresh: bool) -> ApiResult<Value> {
-    let key = format!("sum:{}:{}:{}", thread.id, thread.messages.len(), model_tag(state));
+    let key = format!(
+        "sum:{}:{}:{}",
+        thread.id,
+        thread.messages.len(),
+        model_tag(state)
+    );
     if !refresh {
         if let Some(hit) = cache_get(&key) {
             return Ok(hit);
@@ -150,10 +188,21 @@ pub async fn summarize(state: &AppState, thread: &Thread, refresh: bool) -> ApiR
     let (max_messages, redact_pii) = {
         let guard = state.settings.read().unwrap_or_else(|e| e.into_inner());
         let settings = guard.get();
-        (settings.ai.features.max_thread_messages, settings.ai.features.redact_pii)
+        (
+            settings.ai.features.max_thread_messages,
+            settings.ai.features.redact_pii,
+        )
     };
     let context = build_thread_context(thread, max_messages.max(4), redact_pii);
-    let text = ask(state, SUMMARY_SYSTEM, &format!("{context}\n\nSummarise this thread now."), 1400, 0.15, true).await?;
+    let text = ask(
+        state,
+        SUMMARY_SYSTEM,
+        &format!("{context}\n\nSummarise this thread now."),
+        1400,
+        0.15,
+        true,
+    )
+    .await?;
     let value = parse_json(&text, "线程摘要")?;
 
     let summary = ThreadSummary {
@@ -167,15 +216,31 @@ pub async fn summarize(state: &AppState, thread: &Thread, refresh: bool) -> ApiR
             .map(|arr| {
                 arr.iter()
                     .filter_map(|d| {
-                        let what = d.get("what").or_else(|| d.get("title")).and_then(|v| v.as_str()).unwrap_or("");
+                        let what = d
+                            .get("what")
+                            .or_else(|| d.get("title"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
                         if what.is_empty() {
                             return None;
                         }
                         Some(Deadline {
                             what: what.to_string(),
-                            due: d.get("due").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            owner: d.get("owner").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            confidence: d.get("confidence").and_then(|v| v.as_str()).unwrap_or("medium").to_string(),
+                            due: d
+                                .get("due")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            owner: d
+                                .get("owner")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            confidence: d
+                                .get("confidence")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("medium")
+                                .to_string(),
                         })
                     })
                     .collect()
@@ -205,8 +270,17 @@ Rules:
 Return STRICT JSON only:
 { "tasks": [ { "title": "imperative, <= 12 words", "detail": "1 sentence of context", "due": "yyyy-mm-dd" or null, "owner": "name" or "me" or null, "priority": "high|normal|low", "source": "#3" } ] }"##;
 
-pub async fn extract_tasks(state: &AppState, thread: &Thread, refresh: bool) -> ApiResult<TaskList> {
-    let key = format!("task:{}:{}:{}", thread.id, thread.messages.len(), model_tag(state));
+pub async fn extract_tasks(
+    state: &AppState,
+    thread: &Thread,
+    refresh: bool,
+) -> ApiResult<TaskList> {
+    let key = format!(
+        "task:{}:{}:{}",
+        thread.id,
+        thread.messages.len(),
+        model_tag(state)
+    );
     if !refresh {
         if let Some(hit) = cache_get(&key) {
             if let Ok(list) = serde_json::from_value::<TaskList>(hit) {
@@ -218,7 +292,10 @@ pub async fn extract_tasks(state: &AppState, thread: &Thread, refresh: bool) -> 
     let (max_messages, redact_pii) = {
         let guard = state.settings.read().unwrap_or_else(|e| e.into_inner());
         let settings = guard.get();
-        (settings.ai.features.max_thread_messages.min(30), settings.ai.features.redact_pii)
+        (
+            settings.ai.features.max_thread_messages.min(30),
+            settings.ai.features.redact_pii,
+        )
     };
     let context = build_thread_context(thread, max_messages.max(4), redact_pii);
     let text = ask(
@@ -243,14 +320,33 @@ pub async fn extract_tasks(state: &AppState, thread: &Thread, refresh: bool) -> 
                     if title.is_empty() {
                         return None;
                     }
-                    let priority = t.get("priority").and_then(|v| v.as_str()).unwrap_or("normal");
+                    let priority = t
+                        .get("priority")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("normal");
                     Some(Task {
                         id: format!("t{i}"),
                         title,
-                        detail: t.get("detail").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        due: t.get("due").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string),
-                        owner: t.get("owner").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string),
-                        priority: if ["high", "normal", "low"].contains(&priority) { priority.to_string() } else { "normal".into() },
+                        detail: t
+                            .get("detail")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        due: t
+                            .get("due")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        owner: t
+                            .get("owner")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        priority: if ["high", "normal", "low"].contains(&priority) {
+                            priority.to_string()
+                        } else {
+                            "normal".into()
+                        },
                         source: t.get("source").and_then(|v| v.as_str()).map(str::to_string),
                         done: false,
                     })
@@ -259,7 +355,10 @@ pub async fn extract_tasks(state: &AppState, thread: &Thread, refresh: bool) -> 
         })
         .unwrap_or_default();
 
-    let list = TaskList { tasks, generated_at: now_iso() };
+    let list = TaskList {
+        tasks,
+        generated_at: now_iso(),
+    };
     if let Ok(value) = serde_json::to_value(&list) {
         cache_set(key, value);
     }
@@ -287,7 +386,10 @@ pub async fn draft(
     let (max_messages, redact_pii) = {
         let guard = state.settings.read().unwrap_or_else(|e| e.into_inner());
         let settings = guard.get();
-        (settings.ai.features.max_thread_messages.min(25), settings.ai.features.redact_pii)
+        (
+            settings.ai.features.max_thread_messages.min(25),
+            settings.ai.features.redact_pii,
+        )
     };
     let context = build_thread_context(thread, max_messages.max(4), redact_pii);
     let last = thread.last_message();
@@ -338,7 +440,11 @@ Rules:
 - "answer" is one or two sentences in the user's language, citing senders and dates, not ids.
 Return STRICT JSON only: { "ids": ["..."], "answer": "...", "explanation": "<= 15 words" }"#;
 
-pub async fn semantic_search(state: &AppState, query: &str, candidates: &[Message]) -> ApiResult<Value> {
+pub async fn semantic_search(
+    state: &AppState,
+    query: &str,
+    candidates: &[Message],
+) -> ApiResult<Value> {
     let compact = candidates
         .iter()
         .map(|m| {
@@ -357,7 +463,10 @@ pub async fn semantic_search(state: &AppState, query: &str, candidates: &[Messag
     let text = ask(
         state,
         SEARCH_SYSTEM,
-        &format!("Request: {query}\n\nCandidates ({}):\n{compact}", candidates.len()),
+        &format!(
+            "Request: {query}\n\nCandidates ({}):\n{compact}",
+            candidates.len()
+        ),
         900,
         0.0,
         true,
@@ -387,11 +496,20 @@ pub async fn semantic_search(state: &AppState, query: &str, candidates: &[Messag
 
 /* --------------------------------------------------------------- compose UX */
 
-pub async fn compose_assist(state: &AppState, instruction: &str, subject: &str, body: &str) -> ApiResult<Value> {
+pub async fn compose_assist(
+    state: &AppState,
+    instruction: &str,
+    subject: &str,
+    body: &str,
+) -> ApiResult<Value> {
     let system = "You improve an email the user is writing. Keep their intent and every fact. Return STRICT JSON only: { \"subject\": \"...\", \"body\": \"...\" }";
     let user = format!(
         "Instruction: {}\n\nSubject: {subject}\n\nBody:\n{body}",
-        if instruction.trim().is_empty() { "Polish for clarity and concision." } else { instruction }
+        if instruction.trim().is_empty() {
+            "Polish for clarity and concision."
+        } else {
+            instruction
+        }
     );
     let text = ask(state, system, &user, 1200, 0.4, true).await?;
     let value = parse_json(&text, "写信助手")?;
@@ -402,11 +520,18 @@ pub async fn compose_assist(state: &AppState, instruction: &str, subject: &str, 
 }
 
 pub async fn ping(state: &AppState) -> ApiResult<Value> {
-    let (provider, cfg) = state.settings.read().unwrap_or_else(|e| e.into_inner()).active_model();
+    let (provider, cfg) = state
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .active_model();
     let started = std::time::Instant::now();
-    let req = ChatRequest::new("You are a health check. Reply with the single word: pong", "ping")
-        .max_tokens(20)
-        .temperature(0.0);
+    let req = ChatRequest::new(
+        "You are a health check. Reply with the single word: pong",
+        "ping",
+    )
+    .max_tokens(20)
+    .temperature(0.0);
     let reply = providers::chat(&state.http(), &cfg, &provider, &req).await?;
     Ok(json!({
         "ok": true,
@@ -420,7 +545,11 @@ pub async fn ping(state: &AppState) -> ApiResult<Value> {
 /* ---------------------------------------------------------------- tiny utils */
 
 fn str_field(value: &Value, key: &str) -> String {
-    value.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string()
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 fn str_list(value: &Value, key: &str) -> Vec<String> {

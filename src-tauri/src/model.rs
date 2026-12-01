@@ -288,7 +288,12 @@ impl Message {
         } else {
             format!("{} <{}>", self.from.name, self.from.email)
         };
-        let to = self.to.iter().map(|a| a.email.clone()).collect::<Vec<_>>().join(", ");
+        let to = self
+            .to
+            .iter()
+            .map(|a| a.email.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
         format!(
             "#{index} | From: {from} | To: {to} | Date: {} | Subject: {}",
             self.date, self.subject
@@ -638,7 +643,11 @@ impl Thread {
 
     /// Highest priority across the thread (2 > 1 > 0).
     pub fn priority(&self) -> i64 {
-        self.messages.iter().map(|m| m.priority).max().unwrap_or(crate::classifier::NORMAL)
+        self.messages
+            .iter()
+            .map(|m| m.priority)
+            .max()
+            .unwrap_or(crate::classifier::NORMAL)
     }
 
     pub fn detail(&self) -> Value {

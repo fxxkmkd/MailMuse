@@ -22,7 +22,8 @@ fn main() {
 }
 
 fn link_windows_resources_into_tests() {
-    let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR").map(std::path::PathBuf::from) else {
+    let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR").map(std::path::PathBuf::from)
+    else {
         return;
     };
     let Some(out_dir) = std::env::var_os("OUT_DIR").map(std::path::PathBuf::from) else {
@@ -50,7 +51,11 @@ fn link_windows_resources_into_tests() {
     // target; `tests/command_parity.rs` is that target. All three mechanisms
     // cover disjoint target kinds, so no executable gets the resource twice.
     let has_integration_tests = std::fs::read_dir(manifest_dir.join("tests"))
-        .map(|entries| entries.flatten().any(|e| e.path().extension().is_some_and(|x| x == "rs")))
+        .map(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == "rs"))
+        })
         .unwrap_or(false);
 
     if has_integration_tests {

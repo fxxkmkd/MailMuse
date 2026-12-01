@@ -160,14 +160,26 @@ pub fn credentials(key: &str) -> Credentials {
     let env_secret = std::env::var(secret_var).unwrap_or_default();
 
     if filled(saved_id) || filled(&env_id) {
-        let id = if filled(saved_id) { saved_id.trim() } else { env_id.trim() };
+        let id = if filled(saved_id) {
+            saved_id.trim()
+        } else {
+            env_id.trim()
+        };
         // Pure PKCE for a custom id. The secret that belongs to the built-in
         // client is never paired with someone else's client id — Google would
         // reject that with `unauthorized_client`. A secret the user typed for
         // their own registration is honoured, because a "Web application" client
         // needs one and this is the only place it can come from.
-        let secret = if filled(saved_secret) { saved_secret.trim() } else { env_secret.trim() };
-        return Credentials { id: id.to_string(), secret: secret.to_string(), builtin: false };
+        let secret = if filled(saved_secret) {
+            saved_secret.trim()
+        } else {
+            env_secret.trim()
+        };
+        return Credentials {
+            id: id.to_string(),
+            secret: secret.to_string(),
+            builtin: false,
+        };
     }
 
     let (id, secret) = if key == "google" {
@@ -175,7 +187,11 @@ pub fn credentials(key: &str) -> Credentials {
     } else {
         (MICROSOFT_DEFAULT_CLIENT_ID, "")
     };
-    Credentials { id: id.to_string(), secret: secret.to_string(), builtin: true }
+    Credentials {
+        id: id.to_string(),
+        secret: secret.to_string(),
+        builtin: true,
+    }
 }
 
 /// Credentials entered in the settings UI, mirrored into a process-wide slot.
@@ -258,7 +274,11 @@ pub struct AuthRequest {
     pub verifier: String,
 }
 
-pub fn build_auth_request(key: &str, redirect_uri: &str, login_hint: Option<&str>) -> Result<AuthRequest, String> {
+pub fn build_auth_request(
+    key: &str,
+    redirect_uri: &str,
+    login_hint: Option<&str>,
+) -> Result<AuthRequest, String> {
     let client = client_for(key).ok_or_else(|| format!("不支持的 OAuth 提供方: {key}"))?;
     let cred = credentials(key);
 
@@ -291,7 +311,11 @@ pub fn build_auth_request(key: &str, redirect_uri: &str, login_hint: Option<&str
         .map(|(k, v)| format!("{}={}", k, percent_encode(v)))
         .collect::<Vec<_>>()
         .join("&");
-    Ok(AuthRequest { url: format!("{}?{}", client.auth_url, query), state, verifier })
+    Ok(AuthRequest {
+        url: format!("{}?{}", client.auth_url, query),
+        state,
+        verifier,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -337,9 +361,13 @@ pub async fn exchange_code(
     let status = res.status();
     let body = res.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("令牌交换被拒绝 ({status}): {}", truncate_body(&body)));
+        return Err(format!(
+            "令牌交换被拒绝 ({status}): {}",
+            truncate_body(&body)
+        ));
     }
-    let token: TokenResponse = serde_json::from_str(&body).map_err(|e| format!("令牌响应无法解析: {e}"))?;
+    let token: TokenResponse =
+        serde_json::from_str(&body).map_err(|e| format!("令牌响应无法解析: {e}"))?;
 
     let profile = token.id_token.as_deref().and_then(decode_id_token);
     let tokens = OauthTokens {
@@ -351,7 +379,11 @@ pub async fn exchange_code(
     Ok((tokens, profile))
 }
 
-pub async fn refresh(http: &reqwest::Client, key: &str, refresh_token: &str) -> Result<OauthTokens, String> {
+pub async fn refresh(
+    http: &reqwest::Client,
+    key: &str,
+    refresh_token: &str,
+) -> Result<OauthTokens, String> {
     let client = client_for(key).ok_or("不支持的 OAuth 提供方")?;
     let cred = credentials(key);
     let mut form: HashMap<&str, String> = HashMap::new();
@@ -373,10 +405,13 @@ pub async fn refresh(http: &reqwest::Client, key: &str, refresh_token: &str) -> 
     if !status.is_success() {
         return Err(format!("刷新令牌失败 ({status}): {}", truncate_body(&body)));
     }
-    let token: TokenResponse = serde_json::from_str(&body).map_err(|e| format!("令牌响应无法解析: {e}"))?;
+    let token: TokenResponse =
+        serde_json::from_str(&body).map_err(|e| format!("令牌响应无法解析: {e}"))?;
     Ok(OauthTokens {
         access_token: token.access_token,
-        refresh_token: token.refresh_token.or_else(|| Some(refresh_token.to_string())),
+        refresh_token: token
+            .refresh_token
+            .or_else(|| Some(refresh_token.to_string())),
         expires_at: now_ms() + (token.expires_in.unwrap_or(3600) - 60) * 1000,
         scope: token.scope.unwrap_or_default(),
     })
@@ -385,7 +420,9 @@ pub async fn refresh(http: &reqwest::Client, key: &str, refresh_token: &str) -> 
 /// Decode a JWT payload (no signature check) to learn who just signed in.
 pub fn decode_id_token(id_token: &str) -> Option<Value> {
     let payload = id_token.split('.').nth(1)?;
-    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
     serde_json::from_slice(&decoded).ok()
 }
 
@@ -398,7 +435,9 @@ fn random_alnum(len: usize) -> String {
     use rand::Rng;
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut rng = rand::thread_rng();
-    (0..len).map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char).collect()
+    (0..len)
+        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+        .collect()
 }
 
 fn percent_encode(value: &str) -> String {
@@ -424,7 +463,10 @@ mod tests {
         apply_settings(&OauthSettings::default());
 
         let google = credentials("google");
-        assert!(google.builtin, "a fresh install must fall back to the built-in id");
+        assert!(
+            google.builtin,
+            "a fresh install must fall back to the built-in id"
+        );
         assert_eq!(google.id, GOOGLE_DEFAULT_CLIENT_ID);
         assert_eq!(
             google.secret, GOOGLE_DEFAULT_CLIENT_SECRET,
@@ -434,10 +476,16 @@ mod tests {
         let ms = credentials("microsoft");
         assert!(ms.builtin);
         assert_eq!(ms.id, MICROSOFT_DEFAULT_CLIENT_ID);
-        assert!(ms.secret.is_empty(), "the Microsoft public client is pure PKCE");
+        assert!(
+            ms.secret.is_empty(),
+            "the Microsoft public client is pure PKCE"
+        );
 
         // A custom id wins, and never inherits Thunderbird's secret.
-        let mut custom = OauthSettings { google_client_id: "mine.apps.googleusercontent.com".into(), ..Default::default() };
+        let mut custom = OauthSettings {
+            google_client_id: "mine.apps.googleusercontent.com".into(),
+            ..Default::default()
+        };
         apply_settings(&custom);
         assert_eq!(credentials("google").id, "mine.apps.googleusercontent.com");
         assert_eq!(credentials("google").secret, "");
@@ -450,20 +498,30 @@ mod tests {
         assert_eq!(credentials("google").secret, "my-own-secret");
 
         apply_settings(&OauthSettings::default());
-        assert!(credentials("google").builtin, "slot must be restored for other tests");
+        assert!(
+            credentials("google").builtin,
+            "slot must be restored for other tests"
+        );
         assert_eq!(source("google"), "builtin");
     }
 
     #[test]
     fn state_and_verifier_are_plain_alphanumeric() {
-        let request = build_auth_request("google", "http://localhost:4567/callback", None).expect("built-in client");
-        assert!(request.state.chars().all(|c| c.is_ascii_alphanumeric()), "state: {}", request.state);
+        let request = build_auth_request("google", "http://localhost:4567/callback", None)
+            .expect("built-in client");
+        assert!(
+            request.state.chars().all(|c| c.is_ascii_alphanumeric()),
+            "state: {}",
+            request.state
+        );
         assert!(request.verifier.chars().all(|c| c.is_ascii_alphanumeric()));
         assert!(request.state.len() >= 16);
         // RFC 7636 requires 43–128 characters for the verifier.
         assert!(request.verifier.len() >= 43 && request.verifier.len() <= 128);
         // The redirect must survive encoding and reach the provider unchanged.
-        assert!(request.url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A4567%2Fcallback"));
+        assert!(request
+            .url
+            .contains("redirect_uri=http%3A%2F%2Flocalhost%3A4567%2Fcallback"));
         assert!(request.url.contains("code_challenge_method=S256"));
     }
 
@@ -474,15 +532,21 @@ mod tests {
     /// legacy endpoint without `prompt` — this pins that proven shape.
     #[test]
     fn google_authorize_matches_the_shape_that_gets_the_gmail_scope_granted() {
-        assert!(GOOGLE.auth_url.starts_with("https://accounts.google.com/o/oauth2/auth"));
+        assert!(GOOGLE
+            .auth_url
+            .starts_with("https://accounts.google.com/o/oauth2/auth"));
         assert_eq!(GOOGLE.scopes.first(), Some(&"https://mail.google.com/"));
         assert!(GOOGLE.scopes.contains(&"openid"));
-        assert!(GOOGLE.scopes.iter().any(|s| s.ends_with("/auth/userinfo.email")));
+        assert!(GOOGLE
+            .scopes
+            .iter()
+            .any(|s| s.ends_with("/auth/userinfo.email")));
         assert!(
             GOOGLE.extra_auth.iter().all(|(k, _)| *k != "prompt"),
             "prompt must stay out of the request: it is the only remaining suspect for the silent scope drop"
         );
-        let request = build_auth_request("google", "http://localhost:4567/callback", None).expect("built-in client");
+        let request = build_auth_request("google", "http://localhost:4567/callback", None)
+            .expect("built-in client");
         assert!(!request.url.contains("prompt="));
     }
 

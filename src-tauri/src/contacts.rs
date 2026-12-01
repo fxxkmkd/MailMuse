@@ -73,7 +73,10 @@ pub fn upsert(
     }
     row.updated_at = now;
 
-    store.contacts.put(row.clone()).map_err(|e| format!("保存联系人失败: {e}"))?;
+    store
+        .contacts
+        .put(row.clone())
+        .map_err(|e| format!("保存联系人失败: {e}"))?;
     Ok(row)
 }
 
@@ -122,14 +125,19 @@ pub fn remember_recipients(store: &Store, recipients: &[Address]) -> usize {
 }
 
 pub fn remove(store: &Store, id: &str) -> Result<bool, String> {
-    store.contacts.delete(id).map_err(|e| format!("删除联系人失败: {e}"))
+    store
+        .contacts
+        .delete(id)
+        .map_err(|e| format!("删除联系人失败: {e}"))
 }
 
 /// Address-book rows, filtered then ordered by "who matters most":
 /// VIP → interactions → recency.
 pub fn list(store: &Store, query: Option<&str>, group: Option<&str>) -> Vec<Contact> {
     let needle = query.unwrap_or("").trim().to_lowercase();
-    let group = group.map(str::trim).filter(|g| !g.is_empty() && *g != "全部");
+    let group = group
+        .map(str::trim)
+        .filter(|g| !g.is_empty() && *g != "全部");
     let mut rows: Vec<Contact> = store
         .contacts
         .all()
@@ -260,7 +268,9 @@ fn local_part(email: &str) -> &str {
 
 fn is_machine_local(email: &str) -> bool {
     let local = local_part(email);
-    MACHINE_LOCALS.iter().any(|marker| local.starts_with(marker))
+    MACHINE_LOCALS
+        .iter()
+        .any(|marker| local.starts_with(marker))
 }
 
 /// Is the user already spelling out the machine address on purpose?
@@ -277,7 +287,9 @@ fn is_sent_copy(message: &Message) -> bool {
         return true;
     }
     let mailbox = message.mailbox.to_lowercase();
-    ["sent", "已发送", "已寄出"].iter().any(|marker| mailbox.contains(marker))
+    ["sent", "已发送", "已寄出"]
+        .iter()
+        .any(|marker| mailbox.contains(marker))
 }
 
 /// Mail the user actually corresponded with: not junk, not deleted, not a
@@ -483,8 +495,14 @@ pub fn export_vcf(contacts: &[Contact]) -> String {
             contact.display_name.trim().to_string()
         };
         out.push_str(&format!("FN:{}\r\n", escape_value(&name)));
-        out.push_str(&format!("EMAIL;TYPE=INTERNET:{}\r\n", escape_value(&contact.email)));
-        out.push_str(&format!("CATEGORIES:{}\r\n", escape_value(&contact.group_name)));
+        out.push_str(&format!(
+            "EMAIL;TYPE=INTERNET:{}\r\n",
+            escape_value(&contact.email)
+        ));
+        out.push_str(&format!(
+            "CATEGORIES:{}\r\n",
+            escape_value(&contact.group_name)
+        ));
         if !contact.note.trim().is_empty() {
             out.push_str(&format!("NOTE:{}\r\n", escape_value(&contact.note)));
         }
@@ -507,7 +525,12 @@ pub struct VcfCard {
 fn split_property(line: &str) -> Option<(String, String)> {
     let (head, value) = line.split_once(':')?;
     let head = head.split('.').next_back().unwrap_or(head);
-    let name = head.split(';').next().unwrap_or(head).trim().to_ascii_uppercase();
+    let name = head
+        .split(';')
+        .next()
+        .unwrap_or(head)
+        .trim()
+        .to_ascii_uppercase();
     // A quoted parameter may itself contain a colon; splitting on the first one
     // is still right because the value we want comes after it.
     Some((name, value.trim().to_string()))
@@ -577,14 +600,24 @@ pub fn parse_vcf(text: &str) -> Vec<VcfCard> {
             "FN" if card.name.is_empty() => card.name = decoded,
             "N" if card.name.is_empty() => {
                 let parts: Vec<&str> = decoded.split(';').collect();
-                let joined = parts.iter().filter(|p| !p.trim().is_empty()).copied().collect::<Vec<_>>().join(" ");
+                let joined = parts
+                    .iter()
+                    .filter(|p| !p.trim().is_empty())
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 if !joined.is_empty() {
                     card.name = joined;
                 }
             }
             "EMAIL" if card.email.is_empty() => card.email = decoded,
             "CATEGORIES" if card.group.is_empty() => {
-                card.group = decoded.split(',').next().unwrap_or_default().trim().to_string();
+                card.group = decoded
+                    .split(',')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
             }
             "NOTE" if card.note.is_empty() => card.note = decoded,
             _ => {}
@@ -744,10 +777,16 @@ mod tests {
                 message_id: String::new(),
                 in_reply_to: None,
                 references: vec![],
-                from: Address { name: from.0.into(), email: from.1.into() },
+                from: Address {
+                    name: from.0.into(),
+                    email: from.1.into(),
+                },
                 to: to
                     .iter()
-                    .map(|(name, email)| Address { name: (*name).into(), email: (*email).into() })
+                    .map(|(name, email)| Address {
+                        name: (*name).into(),
+                        email: (*email).into(),
+                    })
                     .collect(),
                 cc: vec![],
                 bcc: vec![],
@@ -801,13 +840,32 @@ mod tests {
         let store = temp_store();
         put_contact(&store, "normal@acme.io", "Normal Person", "工作", 9);
         put_contact(&store, "vip@acme.io", "Very Important", "家人", 0);
-        put_mail(&store, 1, ("me@acme.io", "me@acme.io"), &[("Sent To", "sent@acme.io")], "sent", "Sent Items");
-        put_mail(&store, 2, ("Received From", "recv@acme.io"), &[("Me", "me@acme.io")], "inbox", "INBOX");
+        put_mail(
+            &store,
+            1,
+            ("me@acme.io", "me@acme.io"),
+            &[("Sent To", "sent@acme.io")],
+            "sent",
+            "Sent Items",
+        );
+        put_mail(
+            &store,
+            2,
+            ("Received From", "recv@acme.io"),
+            &[("Me", "me@acme.io")],
+            "inbox",
+            "INBOX",
+        );
 
         let rows = suggest(&store, "acme.io", SUGGEST_LIMIT);
         assert_eq!(
             emails(&rows),
-            vec!["vip@acme.io", "normal@acme.io", "sent@acme.io", "recv@acme.io"]
+            vec![
+                "vip@acme.io",
+                "normal@acme.io",
+                "sent@acme.io",
+                "recv@acme.io"
+            ]
         );
         assert_eq!(rows[0].source, "contact");
         assert_eq!(rows[3].source, "received");
@@ -818,8 +876,22 @@ mod tests {
     fn one_address_appears_once_with_the_stronger_source() {
         let store = temp_store();
         put_contact(&store, "ada@acme.io", "Ada Lovelace", "工作", 4);
-        put_mail(&store, 1, ("Me", "me@acme.io"), &[("Ada", "Ada@Acme.IO")], "sent", "Sent Items");
-        put_mail(&store, 2, ("Ada", "ada@acme.io"), &[("Me", "me@acme.io")], "inbox", "INBOX");
+        put_mail(
+            &store,
+            1,
+            ("Me", "me@acme.io"),
+            &[("Ada", "Ada@Acme.IO")],
+            "sent",
+            "Sent Items",
+        );
+        put_mail(
+            &store,
+            2,
+            ("Ada", "ada@acme.io"),
+            &[("Me", "me@acme.io")],
+            "inbox",
+            "INBOX",
+        );
 
         let rows = suggest(&store, "ada", SUGGEST_LIMIT);
         assert_eq!(rows.len(), 1);
@@ -830,8 +902,22 @@ mod tests {
     #[test]
     fn machine_senders_stay_hidden_until_typed_out() {
         let store = temp_store();
-        put_mail(&store, 1, ("No Reply", "noreply@acme.io"), &[("Me", "me@acme.io")], "inbox", "INBOX");
-        put_mail(&store, 2, ("Real", "real@acme.io"), &[("Me", "me@acme.io")], "inbox", "INBOX");
+        put_mail(
+            &store,
+            1,
+            ("No Reply", "noreply@acme.io"),
+            &[("Me", "me@acme.io")],
+            "inbox",
+            "INBOX",
+        );
+        put_mail(
+            &store,
+            2,
+            ("Real", "real@acme.io"),
+            &[("Me", "me@acme.io")],
+            "inbox",
+            "INBOX",
+        );
 
         let rows = suggest(&store, "acme.io", SUGGEST_LIMIT);
         assert_eq!(emails(&rows), vec!["real@acme.io"]);
@@ -844,9 +930,30 @@ mod tests {
     #[test]
     fn junk_and_trash_senders_are_not_suggested() {
         let store = temp_store();
-        put_mail(&store, 1, ("Spammer", "spam@acme.io"), &[("Me", "me@acme.io")], "spam", "Junk");
-        put_mail(&store, 2, ("Deleted", "gone@acme.io"), &[("Me", "me@acme.io")], "trash", "Trash");
-        put_mail(&store, 3, ("Draft", "draft@acme.io"), &[("Me", "me@acme.io")], "drafts", "Drafts");
+        put_mail(
+            &store,
+            1,
+            ("Spammer", "spam@acme.io"),
+            &[("Me", "me@acme.io")],
+            "spam",
+            "Junk",
+        );
+        put_mail(
+            &store,
+            2,
+            ("Deleted", "gone@acme.io"),
+            &[("Me", "me@acme.io")],
+            "trash",
+            "Trash",
+        );
+        put_mail(
+            &store,
+            3,
+            ("Draft", "draft@acme.io"),
+            &[("Me", "me@acme.io")],
+            "drafts",
+            "Drafts",
+        );
 
         assert!(suggest(&store, "acme.io", SUGGEST_LIMIT).is_empty());
     }

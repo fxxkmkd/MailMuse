@@ -49,7 +49,10 @@ pub fn group(messages: Vec<Message>) -> Vec<Thread> {
 fn build_thread(key: String, msgs: Vec<Message>) -> Thread {
     let first = msgs.first().expect("non-empty by construction");
     let subject = if first.subject.is_empty() {
-        msgs.iter().map(|m| m.subject.clone()).find(|s| !s.is_empty()).unwrap_or_default()
+        msgs.iter()
+            .map(|m| m.subject.clone())
+            .find(|s| !s.is_empty())
+            .unwrap_or_default()
     } else {
         first.subject.clone()
     };
@@ -61,7 +64,10 @@ fn build_thread(key: String, msgs: Vec<Message>) -> Thread {
             if addr.email.is_empty() {
                 continue;
             }
-            if !participants.iter().any(|p| p.email.eq_ignore_ascii_case(&addr.email)) {
+            if !participants
+                .iter()
+                .any(|p| p.email.eq_ignore_ascii_case(&addr.email))
+            {
                 participants.push(addr.clone());
             }
         }
@@ -89,7 +95,10 @@ fn build_thread(key: String, msgs: Vec<Message>) -> Thread {
         starred: msgs.iter().any(|m| m.flags.flagged),
         has_attachments: msgs.iter().any(|m| !m.attachments.is_empty()),
         labels,
-        folder_role: msgs.last().map(|m| m.folder_role.clone()).unwrap_or_default(),
+        folder_role: msgs
+            .last()
+            .map(|m| m.folder_role.clone())
+            .unwrap_or_default(),
         participants,
         messages: msgs,
     }
@@ -116,11 +125,17 @@ fn root_key(idx: usize, messages: &[Message], index: &HashMap<String, usize>) ->
     }
     // No usable Message-ID: fall back to subject + month bucket so that unrelated
     // one-word subjects ("Hi") from different months do not collapse into one.
-    format!("subj:{}:{}", normalize_subject(&root.subject), &root.date[..7.min(root.date.len())])
+    format!(
+        "subj:{}:{}",
+        normalize_subject(&root.subject),
+        &root.date[..7.min(root.date.len())]
+    )
 }
 
 fn clean_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_matches(|c| c == '<' || c == '>' || c == ' ');
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| c == '<' || c == '>' || c == ' ');
     if trimmed.is_empty() {
         None
     } else {
@@ -142,7 +157,10 @@ mod tests {
             message_id: mid.into(),
             in_reply_to: irt.map(str::to_string),
             references: vec![],
-            from: Address { name: format!("u{uid}"), email: format!("u{uid}@x.com") },
+            from: Address {
+                name: format!("u{uid}"),
+                email: format!("u{uid}@x.com"),
+            },
             to: vec![],
             cc: vec![],
             bcc: vec![],

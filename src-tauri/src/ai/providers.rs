@@ -16,7 +16,10 @@ pub struct ChatMessage {
 
 impl ChatMessage {
     pub fn user(content: impl Into<String>) -> Self {
-        Self { role: "user", content: content.into() }
+        Self {
+            role: "user",
+            content: content.into(),
+        }
     }
 }
 
@@ -76,7 +79,11 @@ pub const PROVIDERS: &[ProviderMeta] = &[
         label: "Anthropic Claude",
         needs_key: true,
         default_base_url: "https://api.anthropic.com",
-        suggested_models: &["claude-3-5-sonnet-latest", "claude-3-5-haiku-latest", "claude-sonnet-4-20250514"],
+        suggested_models: &[
+            "claude-3-5-sonnet-latest",
+            "claude-3-5-haiku-latest",
+            "claude-sonnet-4-20250514",
+        ],
         note: "长上下文，适合几十封往来的邮件线程。",
     },
     ProviderMeta {
@@ -129,7 +136,11 @@ pub fn providers_json() -> Value {
 
 fn base_of(cfg: &ModelConfig, provider: &str) -> String {
     let fallback = meta(provider).map(|m| m.default_base_url).unwrap_or("");
-    let base = if cfg.base_url.trim().is_empty() { fallback } else { cfg.base_url.trim() };
+    let base = if cfg.base_url.trim().is_empty() {
+        fallback
+    } else {
+        cfg.base_url.trim()
+    };
     base.trim_end_matches('/').to_string()
 }
 
@@ -142,11 +153,17 @@ async fn post_json(
     // A model endpoint that hangs should not pin the request for the full
     // 120s client timeout — give the model a generous but bounded window so
     // the UI can surface a failure instead of spinning forever.
-    let mut req = http.post(url).json(&body).timeout(std::time::Duration::from_secs(90));
+    let mut req = http
+        .post(url)
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(90));
     for (key, value) in headers {
         req = req.header(key, value);
     }
-    let res = req.send().await.map_err(|e| ApiError::upstream(format!("模型请求失败: {e}")))?;
+    let res = req
+        .send()
+        .await
+        .map_err(|e| ApiError::upstream(format!("模型请求失败: {e}")))?;
     let status = res.status();
     let text = res.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -165,7 +182,11 @@ async fn post_json(
         .map_err(|e| ApiError::upstream(format!("模型响应不是合法 JSON: {e}")))
 }
 
-async fn get_json(http: &reqwest::Client, url: &str, headers: Vec<(&'static str, String)>) -> Option<Value> {
+async fn get_json(
+    http: &reqwest::Client,
+    url: &str,
+    headers: Vec<(&'static str, String)>,
+) -> Option<Value> {
     let mut req = http.get(url).timeout(std::time::Duration::from_secs(6));
     for (key, value) in headers {
         req = req.header(key, value);
@@ -178,7 +199,12 @@ async fn get_json(http: &reqwest::Client, url: &str, headers: Vec<(&'static str,
     serde_json::from_str::<Value>(&text).ok()
 }
 
-pub async fn chat(http: &reqwest::Client, cfg: &ModelConfig, provider: &str, req: &ChatRequest) -> ApiResult<String> {
+pub async fn chat(
+    http: &reqwest::Client,
+    cfg: &ModelConfig,
+    provider: &str,
+    req: &ChatRequest,
+) -> ApiResult<String> {
     let base = base_of(cfg, provider);
     if cfg.model.trim().is_empty() {
         return Err(ApiError::bad("尚未选择模型"));
@@ -206,11 +232,18 @@ pub async fn chat(http: &reqwest::Client, cfg: &ModelConfig, provider: &str, req
             let data = post_json(
                 http,
                 &url,
-                vec![("x-api-key", cfg.api_key.clone()), ("anthropic-version", "2023-06-01".into())],
+                vec![
+                    ("x-api-key", cfg.api_key.clone()),
+                    ("anthropic-version", "2023-06-01".into()),
+                ],
                 body,
             )
             .await?;
-            let blocks = data.get("content").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+            let blocks = data
+                .get("content")
+                .and_then(|c| c.as_array())
+                .cloned()
+                .unwrap_or_default();
             Ok(blocks
                 .iter()
                 .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
@@ -236,7 +269,13 @@ pub async fn chat(http: &reqwest::Client, cfg: &ModelConfig, provider: &str, req
                     .collect::<Vec<_>>(),
                 "generationConfig": config,
             });
-            let data = post_json(http, &url, vec![("x-goog-api-key", cfg.api_key.clone())], body).await?;
+            let data = post_json(
+                http,
+                &url,
+                vec![("x-goog-api-key", cfg.api_key.clone())],
+                body,
+            )
+            .await?;
             let parts = data
                 .pointer("/candidates/0/content/parts")
                 .and_then(|p| p.as_array())
@@ -250,7 +289,11 @@ pub async fn chat(http: &reqwest::Client, cfg: &ModelConfig, provider: &str, req
         "ollama" => {
             let url = format!("{base}/api/chat");
             let mut messages = vec![json!({ "role": "system", "content": req.system })];
-            messages.extend(req.messages.iter().map(|m| json!({ "role": m.role, "content": m.content })));
+            messages.extend(
+                req.messages
+                    .iter()
+                    .map(|m| json!({ "role": m.role, "content": m.content })),
+            );
             let mut body = Map::new();
             body.insert("model".into(), json!(cfg.model));
             body.insert("stream".into(), json!(false));
@@ -272,7 +315,11 @@ pub async fn chat(http: &reqwest::Client, cfg: &ModelConfig, provider: &str, req
         _ => {
             let url = format!("{base}/chat/completions");
             let mut messages = vec![json!({ "role": "system", "content": req.system })];
-            messages.extend(req.messages.iter().map(|m| json!({ "role": m.role, "content": m.content })));
+            messages.extend(
+                req.messages
+                    .iter()
+                    .map(|m| json!({ "role": m.role, "content": m.content })),
+            );
             let mut body = json!({
                 "model": cfg.model,
                 "messages": messages,
@@ -288,7 +335,11 @@ pub async fn chat(http: &reqwest::Client, cfg: &ModelConfig, provider: &str, req
                 vec![("authorization", format!("Bearer {}", cfg.api_key))]
             };
             let data = post_json(http, &url, headers, body).await?;
-            let choices = data.get("choices").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+            let choices = data
+                .get("choices")
+                .and_then(|c| c.as_array())
+                .cloned()
+                .unwrap_or_default();
             Ok(choices
                 .iter()
                 .filter_map(|c| c.pointer("/message/content").and_then(|t| t.as_str()))
@@ -305,35 +356,44 @@ pub async fn list_models(http: &reqwest::Client, cfg: &ModelConfig, provider: &s
     let base = base_of(cfg, provider);
 
     let discovered: Option<Vec<String>> = match provider {
-        "ollama" => get_json(http, &format!("{base}/api/tags"), vec![]).await.map(|v| {
+        "ollama" => get_json(http, &format!("{base}/api/tags"), vec![])
+            .await
+            .map(|v| {
+                v.get("models")
+                    .and_then(|m| m.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| {
+                                m.get("name").and_then(|n| n.as_str()).map(str::to_string)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }),
+        "gemini" => get_json(
+            http,
+            &format!("{base}/models?pageSize=100"),
+            vec![("x-goog-api-key", cfg.api_key.clone())],
+        )
+        .await
+        .map(|v| {
             v.get("models")
                 .and_then(|m| m.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                        .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
+                        .map(|n| n.trim_start_matches("models/").to_string())
                         .collect()
                 })
                 .unwrap_or_default()
         }),
-        "gemini" => {
-            get_json(http, &format!("{base}/models?pageSize=100"), vec![("x-goog-api-key", cfg.api_key.clone())])
-                .await
-                .map(|v| {
-                    v.get("models")
-                        .and_then(|m| m.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
-                                .map(|n| n.trim_start_matches("models/").to_string())
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                })
-        }
         "anthropic" => get_json(
             http,
             &format!("{base}/v1/models"),
-            vec![("x-api-key", cfg.api_key.clone()), ("anthropic-version", "2023-06-01".into())],
+            vec![
+                ("x-api-key", cfg.api_key.clone()),
+                ("anthropic-version", "2023-06-01".into()),
+            ],
         )
         .await
         .map(|v| {

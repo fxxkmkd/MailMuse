@@ -164,7 +164,7 @@ pub struct TranslationSettings {
 impl Default for TranslationSettings {
     fn default() -> Self {
         Self {
-            provider: "google-free".into(),
+            provider: "edge-free".into(),
             target_lang: "zh-CN".into(),
             auto_translate: false,
             keys: TranslationKeys::default(),
@@ -575,6 +575,11 @@ mod tests {
         assert_eq!(net.mode, "system");
         assert_eq!(net.protocol, "http");
         assert_eq!(net.port, 0);
+    }
+
+    #[test]
+    fn edge_translation_is_the_default_provider() {
+        assert_eq!(TranslationSettings::default().provider, "edge-free");
     }
 
     #[test]

@@ -25,6 +25,12 @@ pub struct Translator {
 
 pub const TRANSLATORS: &[Translator] = &[
     Translator {
+        id: "edge-free",
+        label: "Microsoft Edge 翻译（在线免费）",
+        needs_key: "",
+        note: "通过 Edge 在线翻译服务翻译，无需 API Key 或下载本地语言模型。",
+    },
+    Translator {
         id: "google-free",
         label: "Google 翻译（免密钥）",
         needs_key: "",
@@ -129,17 +135,27 @@ pub fn chunk_text(text: &str, limit: usize) -> Vec<String> {
     chunks
 }
 
-pub async fn translate(state: &AppState, text: &str, target: Option<&str>, provider: Option<&str>) -> ApiResult<Value> {
+pub async fn translate(
+    state: &AppState,
+    text: &str,
+    target: Option<&str>,
+    provider: Option<&str>,
+) -> ApiResult<Value> {
     let (provider_id, target_lang) = {
         let guard = state.settings.read().unwrap_or_else(|e| e.into_inner());
         let s = guard.get();
         (
-            provider.map(str::to_string).unwrap_or_else(|| s.translation.provider.clone()),
-            target.map(str::to_string).unwrap_or_else(|| s.translation.target_lang.clone()),
+            provider
+                .map(str::to_string)
+                .unwrap_or_else(|| s.translation.provider.clone()),
+            target
+                .map(str::to_string)
+                .unwrap_or_else(|| s.translation.target_lang.clone()),
         )
     };
 
-    let impl_meta = translator(&provider_id).ok_or_else(|| ApiError::bad(format!("未知的翻译服务: {provider_id}")))?;
+    let impl_meta = translator(&provider_id)
+        .ok_or_else(|| ApiError::bad(format!("未知的翻译服务: {provider_id}")))?;
     if !impl_meta.needs_key.is_empty() {
         let guard = state.settings.read().unwrap_or_else(|e| e.into_inner());
         let keys = &guard.get().translation.keys;
@@ -150,7 +166,10 @@ pub async fn translate(state: &AppState, text: &str, target: Option<&str>, provi
             _ => true,
         };
         if !present {
-            return Err(ApiError::bad(format!("{} 需要先在设置里填写 API Key", impl_meta.label)));
+            return Err(ApiError::bad(format!(
+                "{} 需要先在设置里填写 API Key",
+                impl_meta.label
+            )));
         }
     }
 
@@ -201,7 +220,10 @@ fn model_ready(state: &AppState) -> bool {
     let s = guard.get();
     let cfg = s.ai.providers.get(&s.ai.active_provider);
     match cfg {
-        Some(cfg) => !cfg.model.trim().is_empty() && (s.ai.active_provider == "ollama" || !cfg.api_key.trim().is_empty()),
+        Some(cfg) => {
+            !cfg.model.trim().is_empty()
+                && (s.ai.active_provider == "ollama" || !cfg.api_key.trim().is_empty())
+        }
         None => false,
     }
 }
@@ -236,6 +258,51 @@ async fn translate_chunk(
     provider: &str,
 ) -> ApiResult<(Option<String>, String)> {
     match provider {
+        "edge-free" => {
+            let to = match target {
+                "zh-CN" => "zh-Hans",
+                "zh-TW" | "zh-HK" => "zh-Hant",
+                other => other,
+            };
+            let url = format!(
+                "https://edge.microsoft.com/translate/translatetext?to={to}&isEnterpriseClient=false"
+            );
+            let response = state
+                .http()
+                .post(url)
+                .header("Origin", "https://www.microsoft.com")
+                .header("Referer", "https://www.microsoft.com/")
+                .json(&[text])
+                .send()
+                .await
+                .map_err(|e| ApiError::upstream(format!("Edge 在线翻译请求失败: {e}")))?;
+            let status = response.status();
+            let raw = response
+                .text()
+                .await
+                .map_err(|e| ApiError::upstream(format!("Edge 在线翻译响应读取失败: {e}")))?;
+            if !status.is_success() {
+                return Err(ApiError::upstream(format!(
+                    "Edge 在线翻译返回 {status}: {raw}"
+                )));
+            }
+            let data: Value = serde_json::from_str(&raw)
+                .map_err(|e| ApiError::upstream(format!("Edge 在线翻译响应解析失败: {e}")))?;
+            let first = data.get(0).cloned().unwrap_or(Value::Null);
+            let detected = first
+                .pointer("/detectedLanguage/language")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let translated = first
+                .pointer("/translations/0/text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if translated.is_empty() && !text.is_empty() {
+                return Err(ApiError::upstream("Edge 在线翻译没有返回译文"));
+            }
+            Ok((detected, translated))
+        }
         "google-free" => {
             let params: Vec<(String, String)> = vec![
                 ("client".into(), "gtx".into()),
@@ -247,7 +314,10 @@ async fn translate_chunk(
             let res = state
                 .http()
                 .post("https://translate.googleapis.com/translate_a/single")
-                .header("content-type", "application/x-www-form-urlencoded;charset=UTF-8")
+                .header(
+                    "content-type",
+                    "application/x-www-form-urlencoded;charset=UTF-8",
+                )
                 .form(&params)
                 .send()
                 .await
@@ -259,7 +329,11 @@ async fn translate_chunk(
             }
             let data: Value = serde_json::from_str(&raw)
                 .map_err(|e| ApiError::upstream(format!("Google 翻译响应解析失败: {e}")))?;
-            let segments = data.get(0).and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let segments = data
+                .get(0)
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
             let merged = segments
                 .iter()
                 .filter_map(|seg| seg.get(0).and_then(|v| v.as_str()))
@@ -284,10 +358,20 @@ async fn translate_chunk(
                 .json::<Value>()
                 .await
                 .map_err(|e| ApiError::upstream(format!("Google Cloud 翻译响应解析失败: {e}")))?;
-            let first = data.pointer("/data/translations/0").cloned().unwrap_or(Value::Null);
+            let first = data
+                .pointer("/data/translations/0")
+                .cloned()
+                .unwrap_or(Value::Null);
             Ok((
-                first.get("detectedSourceLanguage").and_then(|v| v.as_str()).map(str::to_string),
-                first.get("translatedText").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                first
+                    .get("detectedSourceLanguage")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                first
+                    .get("translatedText")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
             ))
         }
         "microsoft" => {
@@ -301,7 +385,9 @@ async fn translate_chunk(
                 "zh-TW" | "zh-HK" => "zh-Hant".to_string(),
                 other => other.to_string(),
             };
-            let url = format!("https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&to={to}");
+            let url = format!(
+                "https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&to={to}"
+            );
             let mut req = state
                 .http()
                 .post(&url)
@@ -319,8 +405,15 @@ async fn translate_chunk(
                 .map_err(|e| ApiError::upstream(format!("Azure 翻译响应解析失败: {e}")))?;
             let first = data.get(0).cloned().unwrap_or(Value::Null);
             Ok((
-                first.pointer("/detectedLanguage/language").and_then(|v| v.as_str()).map(str::to_string),
-                first.pointer("/translations/0/text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                first
+                    .pointer("/detectedLanguage/language")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                first
+                    .pointer("/translations/0/text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
             ))
         }
         "deepl" => {
@@ -328,7 +421,11 @@ async fn translate_chunk(
                 let guard = state.settings.read().unwrap_or_else(|e| e.into_inner());
                 guard.get().translation.keys.deepl.clone()
             };
-            let base = if key.trim().ends_with(":fx") { "https://api-free.deepl.com" } else { "https://api.deepl.com" };
+            let base = if key.trim().ends_with(":fx") {
+                "https://api-free.deepl.com"
+            } else {
+                "https://api.deepl.com"
+            };
             let target_lang = match target {
                 "zh-CN" | "zh-TW" => "ZH".to_string(),
                 "en" | "en-US" => "EN-US".to_string(),
@@ -346,17 +443,31 @@ async fn translate_chunk(
                 .json::<Value>()
                 .await
                 .map_err(|e| ApiError::upstream(format!("DeepL 响应解析失败: {e}")))?;
-            let first = data.pointer("/translations/0").cloned().unwrap_or(Value::Null);
+            let first = data
+                .pointer("/translations/0")
+                .cloned()
+                .unwrap_or(Value::Null);
             Ok((
-                first.get("detected_source_language").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase()),
-                first.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                first
+                    .get("detected_source_language")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_ascii_lowercase()),
+                first
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
             ))
         }
         "libretranslate" => {
             let base = {
                 let guard = state.settings.read().unwrap_or_else(|e| e.into_inner());
                 let url = guard.get().translation.keys.libretranslate_url.clone();
-                if url.trim().is_empty() { "http://localhost:5000".to_string() } else { url.trim_end_matches('/').to_string() }
+                if url.trim().is_empty() {
+                    "http://localhost:5000".to_string()
+                } else {
+                    url.trim_end_matches('/').to_string()
+                }
             };
             let simple_target = target.split('-').next().unwrap_or("en");
             let data = state
@@ -370,12 +481,21 @@ async fn translate_chunk(
                 .await
                 .map_err(|e| ApiError::upstream(format!("LibreTranslate 响应解析失败: {e}")))?;
             Ok((
-                data.pointer("/detectedLanguage/language").and_then(|v| v.as_str()).map(str::to_string),
-                data.get("translatedText").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                data.pointer("/detectedLanguage/language")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                data.get("translatedText")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
             ))
         }
         _ => {
-            let (provider_name, cfg) = state.settings.read().unwrap_or_else(|e| e.into_inner()).active_model();
+            let (provider_name, cfg) = state
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_model();
             let req = ChatRequest::new(
                 "You are a professional mail translator. Translate faithfully, keep paragraph breaks, keep names, code, URLs and numbers unchanged. Output only the translation.",
                 format!("Translate into {target}. If the text is already in {target}, return it unchanged.\n\n{text}"),
@@ -391,6 +511,16 @@ async fn translate_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_translator_is_available_without_a_key() {
+        let edge = translator("edge-free").expect("Edge translation provider");
+        assert!(edge.needs_key.is_empty());
+        assert_eq!(
+            TRANSLATORS.first().map(|provider| provider.id),
+            Some("edge-free")
+        );
+    }
 
     #[test]
     fn chunks_respect_limit_and_keep_text() {

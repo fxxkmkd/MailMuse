@@ -31,7 +31,11 @@ pub fn spawn(state: Arc<AppState>) {
 
 async fn run(state: Arc<AppState>) {
     loop {
-        let wait = tick(&state).await.unwrap_or(MAX_TICK).min(MAX_TICK).max(Duration::from_secs(1));
+        let wait = tick(&state)
+            .await
+            .unwrap_or(MAX_TICK)
+            .min(MAX_TICK)
+            .max(Duration::from_secs(1));
         tokio::time::sleep(wait).await;
     }
 }
@@ -61,7 +65,12 @@ async fn tick(state: &Arc<AppState>) -> Option<Duration> {
             continue;
         }
 
-        let subject = job.payload.get("subject").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let subject = job
+            .payload
+            .get("subject")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         match serde_json::from_value::<SendRequest>(job.payload.clone()) {
             Ok(mail) => match deliver(state, mail).await {
                 Ok(_) => {

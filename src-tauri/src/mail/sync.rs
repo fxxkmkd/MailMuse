@@ -58,23 +58,35 @@ pub struct RemoteRow {
 impl RemoteRow {
     /// A row whose body came down with this fetch.
     pub fn body(uid: u32, flags: Flags, parsed: mime::Parsed) -> Self {
-        Self { uid, flags, parsed: Some(parsed), remote: None }
+        Self {
+            uid,
+            flags,
+            parsed: Some(parsed),
+            remote: None,
+        }
     }
 
     /// A row that only refreshes flags: the body is already in the store.
     pub fn flags_only(uid: u32, flags: Flags) -> Self {
-        Self { uid, flags, parsed: None, remote: None }
+        Self {
+            uid,
+            flags,
+            parsed: None,
+            remote: None,
+        }
     }
 
     /// Attach the EWS identity so a later star/read can be written back.
     pub fn with_remote(mut self, id: &str, change_key: &str) -> Self {
         if !id.is_empty() {
-            self.remote = Some(RemoteRef { id: id.to_string(), change_key: change_key.to_string() });
+            self.remote = Some(RemoteRef {
+                id: id.to_string(),
+                change_key: change_key.to_string(),
+            });
         }
         self
     }
 }
-
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -129,10 +141,10 @@ async fn sync_account_locked(
 
     let (remote, total, mailbox) = fetch_role(&state, &account, &cred, "inbox", limit).await?;
 
-    let role = providers::role_for_folder(&mailbox);    // persist() does synchronous disk IO (jsonl reads/writes + blob writes).
-    // Running it on the async runtime blocks every other request on that
-    // worker; move it to the blocking pool so a large sync does not stall the
-    // server. The state Arc is cloned into the task so the closure is 'static.
+    let role = providers::role_for_folder(&mailbox); // persist() does synchronous disk IO (jsonl reads/writes + blob writes).
+                                                     // Running it on the async runtime blocks every other request on that
+                                                     // worker; move it to the blocking pool so a large sync does not stall the
+                                                     // server. The state Arc is cloned into the task so the closure is 'static.
     let state_for_persist = state.clone();
     let account_id_for_persist = account.id.clone();
     let mailbox_for_persist = mailbox.clone();
@@ -153,7 +165,9 @@ async fn sync_account_locked(
     // misfiled invoice never shows up in INBOX, so "sync everything the user
     // cares about" has to include it. Throttled per account to keep the 20 s
     // poll from re-downloading the junk folder on every tick.
-    pull_junk(&state, &account, &cred, limit).await;
+    // The inbox is already persisted, so do not keep the refresh waiting for
+    // an unrelated junk-folder round trip.
+    spawn_junk(state.clone(), account.clone(), cred.clone(), limit);
 
     let mut updated = account.clone();
     updated.last_sync_at = Some(now_iso());
@@ -235,14 +249,11 @@ pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResu
         .collect::<Vec<_>>();
     let report = ingest_remote(state.clone(), account_id, "INBOX", remote).await?;
     if uid_validity != 0 {
-        state.store.put_mailbox_cursor(
-            account_id,
-            "INBOX",
-            uid_validity,
-            highest.max(after),
-        );
+        state
+            .store
+            .put_mailbox_cursor(account_id, "INBOX", uid_validity, highest.max(after));
     }
-    pull_junk(&state, &account, &cred, 120).await;
+    spawn_junk(state.clone(), account.clone(), cred.clone(), 120);
     Ok(report)
 }
 
@@ -527,12 +538,11 @@ async fn fetch_imap_window(
     let acc = account.clone();
     let credential = cred.clone();
     let wanted = role.to_string();
-    let window = tokio::task::spawn_blocking(move || {
-        imap::fetch_window(&acc, &credential, &wanted, limit)
-    })
-    .await
-    .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
-    .map_err(ApiError::upstream)?;
+    let window =
+        tokio::task::spawn_blocking(move || imap::fetch_window(&acc, &credential, &wanted, limit))
+            .await
+            .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
+            .map_err(ApiError::upstream)?;
 
     // The mailbox may have been rebuilt on the server; UIDs then name other
     // messages, so the local copy is dropped *before* phase 2 decides what is
@@ -597,12 +607,9 @@ async fn finish_window(
         .unwrap_or(0)
         .max(previous);
     if window.uid_validity != 0 {
-        state.store.put_mailbox_cursor(
-            &account.id,
-            &window.mailbox,
-            window.uid_validity,
-            highest,
-        );
+        state
+            .store
+            .put_mailbox_cursor(&account.id, &window.mailbox, window.uid_validity, highest);
     }
 
     Ok((rows, window.total, window.mailbox))
@@ -638,15 +645,18 @@ async fn pull_junk(
             let account_id = account.id.clone();
             let mailbox_for_persist = mailbox.clone();
             let persisted = tokio::task::spawn_blocking(move || {
-                persist(&state_for_persist, &account_id, &mailbox_for_persist, &role, remote)
+                persist(
+                    &state_for_persist,
+                    &account_id,
+                    &mailbox_for_persist,
+                    &role,
+                    remote,
+                )
             })
             .await;
             match persisted {
                 Ok(count) if count > 0 => {
-                    crate::trace::log(&format!(
-                        "sync | {} 垃圾邮件新增 {count} 封",
-                        account.email
-                    ));
+                    crate::trace::log(&format!("sync | {} 垃圾邮件新增 {count} 封", account.email));
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -664,6 +674,17 @@ async fn pull_junk(
             ));
         }
     }
+}
+
+fn spawn_junk(
+    state: Arc<AppState>,
+    account: crate::model::Account,
+    cred: imap::Credential,
+    limit: u32,
+) {
+    tauri::async_runtime::spawn(async move {
+        pull_junk(&state, &account, &cred, limit).await;
+    });
 }
 
 /// Pull the next window of *older* mail for a folder into the local store.
@@ -711,12 +732,11 @@ pub async fn backfill(state: Arc<AppState>, account_id: &str, folder: &str) -> A
     let cred = accounts::credential(&state, &account).await?;
     let acc = account.clone();
     let wanted = folder.to_string();
-    let (rows, mailbox) = tokio::task::spawn_blocking(move || {
-        imap::fetch_before(&acc, &cred, &wanted, before, 200)
-    })
-    .await
-    .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
-    .map_err(ApiError::upstream)?;
+    let (rows, mailbox) =
+        tokio::task::spawn_blocking(move || imap::fetch_before(&acc, &cred, &wanted, before, 200))
+            .await
+            .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
+            .map_err(ApiError::upstream)?;
     if rows.is_empty() {
         return Ok(0);
     }
@@ -930,13 +950,22 @@ pub struct FlagAuthority {
 
 impl FlagAuthority {
     pub const fn read_only() -> Self {
-        Self { writable: false, star_is_authoritative: false }
+        Self {
+            writable: false,
+            star_is_authoritative: false,
+        }
     }
 
     pub fn for_transport(transport: &str) -> Self {
         match transport {
-            "imap" => Self { writable: true, star_is_authoritative: false },
-            "ews" => Self { writable: true, star_is_authoritative: true },
+            "imap" => Self {
+                writable: true,
+                star_is_authoritative: false,
+            },
+            "ews" => Self {
+                writable: true,
+                star_is_authoritative: true,
+            },
             // POP3 has no flags; MAPI's flag write is not implemented.
             _ => Self::read_only(),
         }
@@ -995,7 +1024,6 @@ fn merge_flags(
     (merged, seen_guard, star_guard)
 }
 
-
 /// Rows that share a `Message-ID` are one message seen through several
 /// folders. The inbox copy wins; then a copy that actually carries a body;
 /// then anything that is not junk/trash/drafts/sent.
@@ -1010,7 +1038,10 @@ fn duplicate_score(role: &str, has_body: bool, has_attachments: bool) -> i32 {
     let role = role.to_ascii_lowercase();
     if role == "inbox" {
         score += 4;
-    } else if matches!(role.as_str(), "trash" | "spam" | "junk" | "drafts" | "sent" | "outbox") {
+    } else if matches!(
+        role.as_str(),
+        "trash" | "spam" | "junk" | "drafts" | "sent" | "outbox"
+    ) {
         score -= 3;
     }
     score
@@ -1200,7 +1231,8 @@ fn persist(
         let (mut priority, mut priority_source) = match previous {
             Some(old) if old.priority_source == "manual" => (old.priority, "manual".to_string()),
             _ => {
-                let engine = classifier.get_or_insert_with(|| crate::classifier::Engine::load(store));
+                let engine =
+                    classifier.get_or_insert_with(|| crate::classifier::Engine::load(store));
                 let priority = engine.priority_for(
                     &parsed.from.email,
                     &parsed.subject,
@@ -1383,7 +1415,10 @@ mod tests {
             snippet: String::new(),
             text: String::new(),
             html: None,
-            flags: Flags { seen, ..Default::default() },
+            flags: Flags {
+                seen,
+                ..Default::default()
+            },
             size: 0,
             attachments: vec![],
             labels: vec![],
@@ -1418,16 +1453,30 @@ mod tests {
     #[test]
     fn a_local_read_survives_a_stale_remote_snapshot() {
         let now = 1_000_000;
-        let (flags, guard, _) =
-            merge_flags(Flags::default(), Some(&row(true, Some(now - 5_000))), now, imap());
-        assert!(flags.seen, "local read must outrank an unconfirmed snapshot");
-        assert_eq!(guard, Some(now - 5_000), "the guard must stay until it lands");
+        let (flags, guard, _) = merge_flags(
+            Flags::default(),
+            Some(&row(true, Some(now - 5_000))),
+            now,
+            imap(),
+        );
+        assert!(
+            flags.seen,
+            "local read must outrank an unconfirmed snapshot"
+        );
+        assert_eq!(
+            guard,
+            Some(now - 5_000),
+            "the guard must stay until it lands"
+        );
     }
 
     #[test]
     fn the_guard_clears_when_the_server_agrees_or_the_grace_ends() {
         let now = 1_000_000;
-        let confirmed = Flags { seen: true, ..Default::default() };
+        let confirmed = Flags {
+            seen: true,
+            ..Default::default()
+        };
         let (flags, guard, _) =
             merge_flags(confirmed, Some(&row(true, Some(now - 5_000))), now, imap());
         assert!(flags.seen);
@@ -1453,7 +1502,10 @@ mod tests {
             1_000_000,
             FlagAuthority::read_only(),
         );
-        assert!(flags.seen, "POP3/MAPI snapshots are not authoritative for seen");
+        assert!(
+            flags.seen,
+            "POP3/MAPI snapshots are not authoritative for seen"
+        );
         assert_eq!(guard, Some(1));
     }
 
@@ -1464,7 +1516,10 @@ mod tests {
         let mut old = row(true, None);
         old.flags.flagged = true;
         let (flags, _, _) = merge_flags(
-            Flags { seen: true, ..Default::default() },
+            Flags {
+                seen: true,
+                ..Default::default()
+            },
             Some(&old),
             1_000_000,
             imap(),
@@ -1479,7 +1534,10 @@ mod tests {
         let mut old = row(true, None);
         old.flags.flagged = true;
         let (flags, _, star_guard) = merge_flags(
-            Flags { seen: true, ..Default::default() },
+            Flags {
+                seen: true,
+                ..Default::default()
+            },
             Some(&old),
             1_000_000,
             ews(),
@@ -1497,7 +1555,11 @@ mod tests {
         old.flags.flagged = false;
         old.flagged_updated_at = Some(now - 3_000);
         let (flags, _, star_guard) = merge_flags(
-            Flags { seen: true, flagged: true, ..Default::default() },
+            Flags {
+                seen: true,
+                flagged: true,
+                ..Default::default()
+            },
             Some(&old),
             now,
             ews(),
@@ -1515,15 +1577,25 @@ mod tests {
         let mut old = row(true, Some(now - 1_000));
         old.flags.flagged = true;
         let (flags, seen_guard, star_guard) = merge_flags(
-            Flags { seen: false, flagged: true, ..Default::default() },
+            Flags {
+                seen: false,
+                flagged: true,
+                ..Default::default()
+            },
             Some(&old),
             now,
             ews(),
         );
-        assert!(flags.seen, "the pending local read still outranks the snapshot");
+        assert!(
+            flags.seen,
+            "the pending local read still outranks the snapshot"
+        );
         assert_eq!(seen_guard, Some(now - 1_000));
         assert!(flags.flagged);
-        assert_eq!(star_guard, None, "the star has its own guard, already cleared");
+        assert_eq!(
+            star_guard, None,
+            "the star has its own guard, already cleared"
+        );
     }
 
     fn window(uids: &[u32]) -> imap::Window {
@@ -1552,7 +1624,10 @@ mod tests {
     #[test]
     fn only_new_uids_are_downloaded() {
         let known: HashSet<u32> = [11, 12].into_iter().collect();
-        assert_eq!(uids_needing_bodies(&window(&[11, 12, 13, 14]), &known), vec![13, 14]);
+        assert_eq!(
+            uids_needing_bodies(&window(&[11, 12, 13, 14]), &known),
+            vec![13, 14]
+        );
         // Nothing known yet (first sync): the whole window still gets bodies,
         // otherwise the list would show empty rows.
         assert_eq!(

@@ -51,11 +51,7 @@ fn roaming_dir() -> Option<PathBuf> {
 
 /// Pure precedence rule, split out so the tests can pin every branch without
 /// touching the real filesystem or the process environment.
-pub fn pick_data_dir(
-    exe: Option<&Path>,
-    cwd: Option<&Path>,
-    roaming: Option<&Path>,
-) -> PathBuf {
+pub fn pick_data_dir(exe: Option<&Path>, cwd: Option<&Path>, roaming: Option<&Path>) -> PathBuf {
     if let Some(dir) = exe {
         return dir.join("data");
     }
@@ -146,13 +142,21 @@ mod tests {
     #[test]
     fn exe_directory_wins_without_any_marker_file() {
         // No `portable.txt` involved: the install dir is simply the default.
-        let dir = pick_data_dir(Some(Path::new("/opt/mailmuse")), None, Some(Path::new("/home/u/.config")));
+        let dir = pick_data_dir(
+            Some(Path::new("/opt/mailmuse")),
+            None,
+            Some(Path::new("/home/u/.config")),
+        );
         assert_eq!(dir, PathBuf::from("/opt/mailmuse").join("data"));
     }
 
     #[test]
     fn falls_back_to_cwd_then_roaming() {
-        let cwd = pick_data_dir(None, Some(Path::new("/work/mailmuse")), Some(Path::new("/home/u/.config")));
+        let cwd = pick_data_dir(
+            None,
+            Some(Path::new("/work/mailmuse")),
+            Some(Path::new("/home/u/.config")),
+        );
         assert_eq!(cwd, PathBuf::from("/work/mailmuse").join("data"));
 
         let roaming = pick_data_dir(None, None, Some(Path::new("/home/u/.config")));
@@ -181,13 +185,19 @@ mod tests {
         std::fs::write(legacy.join("blobs").join("a.eml"), b"raw").unwrap();
 
         migrate_legacy(&target, Some(&roaming));
-        assert_eq!(std::fs::read_to_string(target.join("accounts.jsonl")).unwrap(), "account");
+        assert_eq!(
+            std::fs::read_to_string(target.join("accounts.jsonl")).unwrap(),
+            "account"
+        );
         assert!(target.join("blobs").join("a.eml").is_file());
 
         // A fresh index in the target wins: the old profile is not copied over.
         std::fs::write(target.join("accounts.jsonl"), b"new").unwrap();
         migrate_legacy(&target, Some(&roaming));
-        assert_eq!(std::fs::read_to_string(target.join("accounts.jsonl")).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_to_string(target.join("accounts.jsonl")).unwrap(),
+            "new"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

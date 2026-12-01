@@ -16,7 +16,9 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::model::{Account, BayesMeta, BayesToken, Contact, Draft, MailboxState, Message, ScheduledMail};
+use crate::model::{
+    Account, BayesMeta, BayesToken, Contact, Draft, MailboxState, Message, ScheduledMail,
+};
 
 pub trait HasId {
     fn id(&self) -> &str;
@@ -114,7 +116,11 @@ where
             let Some(id) = value.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
                 continue;
             };
-            if value.get("__deleted").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if value
+                .get("__deleted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
                 out.remove(&id);
                 continue;
             }
@@ -196,7 +202,10 @@ where
             .collect::<Result<_, _>>()?;
         let _file_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
             for line in &serialized {
                 writeln!(file, "{line}")?;
             }
@@ -263,7 +272,10 @@ where
         }
         let _file_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
             for line in &tombstones {
                 writeln!(file, "{line}")?;
             }
@@ -285,7 +297,9 @@ where
         let rows: Vec<T> = self.all();
         let tmp = self.path.with_extension("compact");
         {
-            let Ok(mut file) = File::create(&tmp) else { return };
+            let Ok(mut file) = File::create(&tmp) else {
+                return;
+            };
             for row in &rows {
                 if let Ok(line) = serde_json::to_string(row) {
                     let _ = writeln!(file, "{line}");
@@ -380,7 +394,8 @@ impl Store {
 
     /// The stored cursor for one mailbox, if it has ever been synced.
     pub fn mailbox_cursor(&self, account_id: &str, mailbox: &str) -> Option<MailboxState> {
-        self.mailbox_state.get(&MailboxState::key(account_id, mailbox))
+        self.mailbox_state
+            .get(&MailboxState::key(account_id, mailbox))
     }
 
     /// Record the cursor after a successful sync of `mailbox`.
@@ -433,7 +448,10 @@ fn keep_score(role: &str, has_body: bool, has_attachments: bool) -> i32 {
     let role = role.to_ascii_lowercase();
     if role == "inbox" {
         score += 4;
-    } else if matches!(role.as_str(), "trash" | "spam" | "junk" | "drafts" | "sent" | "outbox") {
+    } else if matches!(
+        role.as_str(),
+        "trash" | "spam" | "junk" | "drafts" | "sent" | "outbox"
+    ) {
         score -= 3;
     }
     score
@@ -458,7 +476,11 @@ pub fn dedupe_messages(store: &Store, data_dir: &Path) -> usize {
         if mid.is_empty() {
             return;
         }
-        let score = keep_score(&m.folder_role, !m.text.trim().is_empty(), !m.attachments.is_empty());
+        let score = keep_score(
+            &m.folder_role,
+            !m.text.trim().is_empty(),
+            !m.attachments.is_empty(),
+        );
         groups
             .entry((m.account_id.clone(), mid))
             .or_default()
