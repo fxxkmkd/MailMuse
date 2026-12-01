@@ -3506,7 +3506,10 @@ pub async fn ai_models(
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranslateRequest {
-    pub text: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub texts: Option<Vec<String>>,
     #[serde(default)]
     pub target: Option<String>,
     #[serde(default)]
@@ -3518,17 +3521,30 @@ pub async fn translate_text(
     state: tauri::State<'_, Arc<AppState>>,
     body: TranslateRequest,
 ) -> ApiResult<Value> {
-    if body.text.trim().is_empty() {
+    if let Some(texts) = body.texts.as_deref() {
+        if texts.is_empty() || texts.iter().all(|text| text.trim().is_empty()) {
+            return Err(ApiError::bad("没有可翻译的内容"));
+        }
+        return translate::translate_many(
+            state.inner(),
+            texts,
+            body.target.as_deref(),
+            body.provider.as_deref(),
+        )
+        .await;
+    }
+
+    let text = body.text.as_deref().unwrap_or_default();
+    if text.trim().is_empty() {
         return Err(ApiError::bad("没有可翻译的内容"));
     }
-    let out = translate::translate(
+    translate::translate(
         state.inner(),
-        &body.text,
+        text,
         body.target.as_deref(),
         body.provider.as_deref(),
     )
-    .await?;
-    Ok(out)
+    .await
 }
 
 /* ------------------------------------------------------------------- stats */
@@ -4560,6 +4576,27 @@ mod wire_args {
             "{} payload(s) rejected by the request structs:\n  {}",
             failures.len(),
             failures.join("\n  ")
+        );
+    }
+
+    #[test]
+    fn translation_request_accepts_single_and_batch_payloads() {
+        let single: TranslateRequest =
+            serde_json::from_value(json!({ "text": "Hello" })).expect("legacy single-text request");
+        assert_eq!(single.text.as_deref(), Some("Hello"));
+
+        let batch: TranslateRequest =
+            serde_json::from_value(json!({ "texts": ["Hello", "World"] }))
+                .expect("batch text request");
+        assert_eq!(
+            batch
+                .texts
+                .as_deref()
+                .unwrap()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["Hello", "World"]
         );
     }
 }

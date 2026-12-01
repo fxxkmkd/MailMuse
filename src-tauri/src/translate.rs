@@ -215,6 +215,160 @@ pub async fn translate(
     )))
 }
 
+pub async fn translate_many(
+    state: &AppState,
+    texts: &[String],
+    target: Option<&str>,
+    provider: Option<&str>,
+) -> ApiResult<Value> {
+    let (provider_id, target_lang) = {
+        let guard = state.settings.read().unwrap_or_else(|e| e.into_inner());
+        let settings = guard.get();
+        (
+            provider
+                .map(str::to_string)
+                .unwrap_or_else(|| settings.translation.provider.clone()),
+            target
+                .map(str::to_string)
+                .unwrap_or_else(|| settings.translation.target_lang.clone()),
+        )
+    };
+    let metadata = translator(&provider_id)
+        .ok_or_else(|| ApiError::bad(format!("Unknown translation provider: {provider_id}")))?;
+    if provider_id != "edge-free" {
+        let mut translated = Vec::with_capacity(texts.len());
+        for text in texts {
+            if text.trim().is_empty() {
+                translated.push(text.clone());
+                continue;
+            }
+            let result = translate(state, text, Some(&target_lang), Some(&provider_id)).await?;
+            translated.push(
+                result
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+        return Ok(json!({
+            "texts": translated,
+            "provider": provider_id,
+            "providerLabel": metadata.label,
+            "target": target_lang,
+        }));
+    }
+
+    let mut translated = vec![String::new(); texts.len()];
+    let mut batch = Vec::new();
+    let mut batch_indices = Vec::new();
+    let mut batch_chars = 0usize;
+
+    for (index, text) in texts.iter().enumerate() {
+        if text.trim().is_empty() {
+            translated[index] = text.clone();
+            continue;
+        }
+        let text_chars = text.chars().count();
+        if !batch.is_empty() && batch_chars + text_chars > MAX_CHUNK {
+            translate_edge_batch(state, &batch, &batch_indices, &target_lang, &mut translated)
+                .await?;
+            batch.clear();
+            batch_indices.clear();
+            batch_chars = 0;
+        }
+
+        if text_chars > MAX_CHUNK {
+            for chunk in chunk_text(text, MAX_CHUNK) {
+                let (_, piece) = translate_chunk(state, &chunk, &target_lang, "edge-free").await?;
+                translated[index].push_str(&piece);
+            }
+            continue;
+        }
+        batch.push(text.as_str());
+        batch_indices.push(index);
+        batch_chars += text_chars;
+    }
+
+    if !batch.is_empty() {
+        translate_edge_batch(state, &batch, &batch_indices, &target_lang, &mut translated).await?;
+    }
+
+    Ok(json!({
+        "texts": translated,
+        "provider": provider_id,
+        "providerLabel": metadata.label,
+        "target": target_lang,
+    }))
+}
+
+async fn translate_edge_batch(
+    state: &AppState,
+    texts: &[&str],
+    indices: &[usize],
+    target: &str,
+    translated: &mut [String],
+) -> ApiResult<()> {
+    let to = match target {
+        "zh-CN" => "zh-Hans",
+        "zh-TW" | "zh-HK" => "zh-Hant",
+        other => other,
+    };
+    let url = format!(
+        "https://edge.microsoft.com/translate/translatetext?to={to}&isEnterpriseClient=false"
+    );
+    let response = state
+        .http()
+        .post(url)
+        .header("Origin", "https://www.microsoft.com")
+        .header("Referer", "https://www.microsoft.com/")
+        .json(texts)
+        .send()
+        .await
+        .map_err(|error| {
+            ApiError::upstream(format!("Edge online translation request failed: {error}"))
+        })?;
+    let status = response.status();
+    let raw = response.text().await.map_err(|error| {
+        ApiError::upstream(format!(
+            "Edge online translation response read failed: {error}"
+        ))
+    })?;
+    if !status.is_success() {
+        return Err(ApiError::upstream(format!(
+            "Edge online translation returned {status}"
+        )));
+    }
+    let data: Value = serde_json::from_str(&raw).map_err(|error| {
+        ApiError::upstream(format!(
+            "Edge online translation response parse failed: {error}"
+        ))
+    })?;
+    let results = data
+        .as_array()
+        .ok_or_else(|| ApiError::upstream("Edge online translation returned an invalid batch"))?;
+    if results.len() != indices.len() {
+        return Err(ApiError::upstream(format!(
+            "Edge online translation returned {} results for {} texts",
+            results.len(),
+            indices.len()
+        )));
+    }
+    for (result, index) in results.iter().zip(indices) {
+        translated[*index] = result
+            .pointer("/translations/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if translated[*index].is_empty() {
+            return Err(ApiError::upstream(
+                "Edge online translation returned an empty result",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn model_ready(state: &AppState) -> bool {
     let guard = state.settings.read().unwrap_or_else(|e| e.into_inner());
     let s = guard.get();

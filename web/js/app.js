@@ -1929,7 +1929,7 @@ function messageCard(m, expanded, { blockRemote = false } = {}) {
   const visible = split ? split.head : m.html || m.text;
   let body = m.html
     ? `<iframe class="email-frame" sandbox="allow-same-origin" title="邮件正文" data-msg-frame="${esc(m.id)}" srcdoc="${esc(emailDocument(visible, { blockRemote }))}"></iframe>`
-    : `<div class="email-text">${esc(visible)}</div>`;
+    : `<div class="email-text">${linkifyPlainText(visible)}</div>`;
   if (split) {
     pendingQuotes.set(m.id, { quoted: split.quoted, html: Boolean(m.html), blockRemote });
   }
@@ -2738,11 +2738,101 @@ async function translateText(text, target, provider) {
   return api('/translate', { method: 'POST', body: { text, target, provider } });
 }
 
+function linkifyPlainText(text) {
+  return String(text).split(/(https?:\/\/[^\s<>"']+)/gi).map((part) => {
+    if (!/^https?:\/\//i.test(part)) return esc(part);
+    const trailing = part.match(/[),.!?;:]+$/)?.[0] || '';
+    const url = trailing ? part.slice(0, -trailing.length) : part;
+    return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>${esc(trailing)}`;
+  }).join('');
+}
+
+function collectEmailTextNodes(doc) {
+  const nodes = [];
+  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+  const skippedParent = /^(SCRIPT|STYLE|NOSCRIPT|SVG|HEAD|TITLE)$/;
+  const numericOnly = /^[\d\s.,%+()-]+$/;
+  const emailOnly = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  let node;
+  while ((node = walker.nextNode())) {
+    const parent = node.parentElement;
+    const original = node.nodeValue || '';
+    const text = original.trim();
+    if (!parent || !text || skippedParent.test(parent.tagName) || parent.closest('[hidden],[aria-hidden="true"]')) continue;
+    if (numericOnly.test(text) || emailOnly.test(text)) continue;
+    const style = doc.defaultView.getComputedStyle(parent);
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    const leading = original.match(/^\s*/)?.[0] || '';
+    const trailing = original.match(/\s*$/)?.[0] || '';
+    node._origText = original;
+    nodes.push({ node, original: text, leading, trailing });
+  }
+  return nodes;
+}
+
+function setEmailTranslationMode(frame, translated) {
+  const nodes = frame._translationNodes || [];
+  for (const item of nodes) {
+    if (!item.node.isConnected) continue;
+    item.node.nodeValue = `${item.leading}${translated ? item.translated : item.original}${item.trailing}`;
+  }
+  frame._translationMode = translated ? 'translated' : 'original';
+  fitEmailFrame(frame);
+}
+
+async function translateHtmlMessage(frame, block, toggle, target, provider) {
+  if (!frame._translationNodes) {
+    const doc = frame.contentDocument;
+    if (!doc?.body) throw new Error('邮件正文尚未加载完成，请稍后重试');
+    const nodes = collectEmailTextNodes(doc);
+    if (!nodes.length) throw new Error('邮件中没有可翻译的文本');
+    block.hidden = false;
+    block.innerHTML = `<div class="label">${icon('globe')}正在批量翻译邮件…</div>`;
+    const result = await api('/translate', {
+      method: 'POST',
+      body: { texts: nodes.map((item) => item.original), target, provider },
+    });
+    if (!Array.isArray(result.texts) || result.texts.length !== nodes.length) {
+      throw new Error('翻译服务返回的文本数量与邮件内容不一致');
+    }
+    nodes.forEach((item, index) => {
+      item.translated = String(result.texts[index] ?? item.original);
+      item.node._transText = item.translated;
+    });
+    frame._translationNodes = nodes;
+    frame._translationProvider = result.providerLabel || '翻译';
+    frame._translationMode = 'original';
+  }
+
+  const showTranslation = frame._translationMode !== 'translated';
+  setEmailTranslationMode(frame, showTranslation);
+  block.hidden = false;
+  block.innerHTML = `<div class="label">${icon('globe')}${esc(frame._translationProvider)} · ${showTranslation ? '已翻译' : '原文'}</div>`;
+  if (toggle) toggle.innerHTML = `${icon('globe')}${showTranslation ? '显示原文' : '显示译文'}`;
+}
+
 async function translateMessage(messageId) {
   const block = $(`[data-translation-for="${CSS.escape(messageId)}"]`);
   const original = $(`[data-original-for="${CSS.escape(messageId)}"]`);
   const toggle = $(`[data-translation-toggle="${CSS.escape(messageId)}"]`);
   if (!block || !original) return;
+  const frame = $(`[data-msg-frame="${CSS.escape(messageId)}"]`);
+  const target = state.settings?.translation?.targetLang || 'zh-CN';
+  const provider = state.settings?.translation?.provider || 'edge-free';
+  if (frame) {
+    if (toggle?.disabled) return;
+    if (toggle) toggle.disabled = true;
+    try {
+      await translateHtmlMessage(frame, block, toggle, target, provider);
+    } catch (err) {
+      block.hidden = false;
+      block.innerHTML = `<div class="label">${icon('alert')}${esc(err.message)}</div>`;
+      if (toggle) toggle.innerHTML = `${icon('globe')}翻译`;
+    } finally {
+      if (toggle) toggle.disabled = false;
+    }
+    return;
+  }
   if (!block.hidden) {
     block.hidden = true;
     original.hidden = false;
@@ -2764,15 +2854,16 @@ async function translateMessage(messageId) {
   try {
     const data = await translateText(
       message.text,
-      state.settings?.translation?.targetLang || 'zh-CN',
-      state.settings?.translation?.provider || 'edge-free',
+      target,
+      provider,
     );
     const fallback = data.fallbackFrom
       ? ` · 首选 ${esc(translatorLabel(data.fallbackFrom))} 不可用，已自动切换`
       : '';
+    const translatedHtml = linkifyPlainText(data.text);
     block.innerHTML = `<div class="label">${icon('globe')}${esc(data.providerLabel || '翻译')}${
       data.detected ? ` · 检测到 ${esc(data.detected)}` : ''
-    }${fallback}${data.demo ? ' · 演示' : ''}</div><div class="body">${esc(data.text)}</div>`;
+    }${fallback}${data.demo ? ' · 演示' : ''}</div><div class="body">${translatedHtml}</div>`;
     block.dataset.translated = 'true';
   } catch (err) {
     block.innerHTML = `<div class="label">${icon('alert')}${esc(err.message)}</div>`;
