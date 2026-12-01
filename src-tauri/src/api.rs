@@ -2289,7 +2289,7 @@ pub async fn move_message(
             // Local commit first: the row re-files instantly so the target view
             // (归档 / 垃圾邮件 / 自定义文件夹) answers without waiting on the
             // cloud round-trip. The remote write is queued behind it.
-            relocate_local(state.inner(), &message, &body.folder)?;
+            relocate_local(state.inner(), message, &body.folder)?;
             moved.push(message.id.clone());
         }
 
