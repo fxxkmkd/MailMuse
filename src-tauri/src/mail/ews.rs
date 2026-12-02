@@ -43,6 +43,8 @@ pub struct EwsItem {
     pub from_email: String,
     pub date: String,
     pub body: String,
+    /// EWS can return either plain text or markup in item:Body.
+    pub body_is_html: bool,
     pub has_attachments: bool,
     pub is_read: bool,
     /// Raw `item:Flag/FlagStatus` — `Flagged`, `NotFlagged` or `Complete`.
@@ -270,7 +272,7 @@ pub fn get_items_body(ids: &[String]) -> String {
         r#"<m:GetItem>
       <m:ItemShape>
         <t:BaseShape>IdOnly</t:BaseShape>
-        <t:BodyType>Text</t:BodyType>
+        <t:BodyType>HTML</t:BodyType>
         <t:AdditionalProperties>
           <t:FieldURI FieldURI="item:Subject"/>
           <t:FieldURI FieldURI="item:DateTimeReceived"/>
@@ -318,7 +320,7 @@ pub async fn find_items(
     Ok(parse_find_items(&xml))
 }
 
-/// Fetch full text bodies for a batch of item ids.
+/// Fetch full bodies for a batch of item ids.
 pub async fn get_items(
     http: &reqwest::Client,
     acc: &Account,
@@ -1273,6 +1275,12 @@ fn parse_get_items(xml: &str) -> Vec<EwsItem> {
                         read_item_id(&e, item);
                     }
                 } else if current.is_some() {
+                    if name == "Body" {
+                        if let Some(item) = current.as_mut() {
+                            item.body_is_html = attr(&e, "BodyType")
+                                .is_some_and(|kind| kind.eq_ignore_ascii_case("HTML"));
+                        }
+                    }
                     field = Some(name);
                 }
             }
@@ -1297,6 +1305,11 @@ fn parse_get_items(xml: &str) -> Vec<EwsItem> {
                         "MimeContent" => mime_buf.push_str(&text),
                         _ => {}
                     }
+                }
+            }
+            Ok(Event::CData(text)) if field.as_deref() == Some("Body") => {
+                if let Some(item) = current.as_mut() {
+                    item.body.push_str(&String::from_utf8_lossy(text.as_ref()));
                 }
             }
             Ok(Event::End(e)) => {
@@ -1506,6 +1519,16 @@ pub fn to_parsed(item: &EwsItem) -> Parsed {
         }
     }
 
+    let html = item
+        .body_is_html
+        .then(|| item.body.clone())
+        .filter(|body| !body.trim().is_empty());
+    let text = match (&html, item.body.trim()) {
+        (Some(html), _) => crate::util::html_to_text(html),
+        (None, "") => "(无正文)".into(),
+        (None, body) => body.to_string(),
+    };
+
     Parsed {
         message_id: item.item_id.clone(),
         in_reply_to: None,
@@ -1523,12 +1546,8 @@ pub fn to_parsed(item: &EwsItem) -> Parsed {
             item.subject.clone()
         },
         date: item.date.clone(),
-        text: if item.body.trim().is_empty() {
-            "(无正文)".into()
-        } else {
-            item.body.clone()
-        },
-        html: None,
+        text,
+        html,
         attachments: if item.has_attachments {
             vec![Attachment {
                 filename: "附件".into(),
@@ -1779,6 +1798,25 @@ mod tests {
         // and the star silently stops syncing.
         assert!(find_items_body("inbox", 10).contains(r#"FieldURI="item:Flag""#));
         assert!(get_items_body(&["x".into()]).contains(r#"FieldURI="item:Flag""#));
+        assert!(get_items_body(&["x".into()]).contains("<t:BodyType>HTML</t:BodyType>"));
+    }
+
+    #[test]
+    fn ews_html_body_is_preserved_for_the_mail_reader() {
+        let xml = format!(
+            r#"<s:Envelope xmlns:s="{NS_SOAP}" xmlns:m="{NS_M}" xmlns:t="{NS_T}">
+<s:Body><m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage>
+<m:Items><t:Message><t:ItemId Id="item-1"/>
+<t:Body BodyType="HTML">&lt;table&gt;&lt;tr&gt;&lt;td&gt;Sale&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;</t:Body>
+</t:Message></m:Items></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse>
+</s:Body></s:Envelope>"#
+        );
+        let item = parse_get_items(&xml).remove(0);
+        assert!(item.body_is_html);
+        assert!(item.body.contains("<table>"));
+        let parsed = to_parsed(&item);
+        assert_eq!(parsed.html.as_deref(), Some(item.body.as_str()));
+        assert!(parsed.text.contains("Sale"));
     }
 
     #[test]

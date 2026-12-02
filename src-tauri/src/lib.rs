@@ -252,9 +252,19 @@ pub fn run() {
 
 /// Re-emit mail events and keep the native tray in step with the local store.
 async fn forward_event(app: &AppHandle, value: &Value) {
+    let kind = value.get("type").and_then(Value::as_str);
+    if kind == Some("sync") {
+        if let Some(account_id) = value.get("accountId").and_then(Value::as_str) {
+            let state = app.state::<std::sync::Arc<AppState>>();
+            if state.account_is_removing(account_id)
+                || state.store.accounts.get(account_id).is_none()
+            {
+                return;
+            }
+        }
+    }
     let _ = app.emit("mail:event", value.clone());
 
-    let kind = value.get("type").and_then(Value::as_str);
     if kind == Some("sync") {
         if let Some(new) = value.get("newMessages").and_then(|v| v.as_u64()) {
             if new > 0 {

@@ -59,6 +59,9 @@ pub struct AppState {
     /// account (the last writer would resurrect stale flags). Same pattern as
     /// `refresh_locks` — tokio mutexes, held across awaits.
     pub sync_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Accounts being removed. Used to discard notifications from syncs that
+    /// were already in flight when the user requested deletion.
+    removing_accounts: Mutex<HashSet<String>>,
     /// Serializes saving verified password accounts so concurrent adds reuse
     /// the same record for the same provider, address and protocol.
     pub account_setup_lock: tokio::sync::Mutex<()>,
@@ -236,6 +239,7 @@ impl AppState {
             streaming_live: Mutex::new(HashSet::new()),
             refresh_locks: Mutex::new(HashMap::new()),
             sync_locks: Mutex::new(HashMap::new()),
+            removing_accounts: Mutex::new(HashSet::new()),
             account_setup_lock: tokio::sync::Mutex::new(()),
             foreground: std::sync::atomic::AtomicBool::new(true),
             last_send_at: Mutex::new(None),
@@ -408,6 +412,27 @@ impl AppState {
         map.entry(account_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    pub fn begin_account_removal(&self, account_id: &str) {
+        self.removing_accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(account_id.to_string());
+    }
+
+    pub fn finish_account_removal(&self, account_id: &str) {
+        self.removing_accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(account_id);
+    }
+
+    pub fn account_is_removing(&self, account_id: &str) -> bool {
+        self.removing_accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(account_id)
     }
 
     /// Whether the adaptive poller should use the fast cadence right now:

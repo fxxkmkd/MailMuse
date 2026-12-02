@@ -1448,13 +1448,21 @@ pub async fn delete_account(
     state: tauri::State<'_, Arc<AppState>>,
     id: String,
 ) -> ApiResult<Value> {
+    state.begin_account_removal(&id);
+    // Serialize deletion with in-flight syncs. Otherwise a sync that captured
+    // the account before this command can finish later and put the stale
+    // account row back after remove() has tombstoned it.
+    let sync_lock = state.sync_lock(&id);
+    let _sync_guard = sync_lock.lock().await;
     // Stop the watcher first: it holds a credential and would otherwise keep
     // its subscription (and its socket) alive for up to 30 minutes after the
     // account is gone.
     crate::mail::ews_push::stop(state.inner(), &id);
     // Pending folder writes for this account have no mailbox to land in.
     state.moves.clear(&id);
-    accounts::remove(&state, &id)?;
+    let removal = accounts::remove(&state, &id);
+    state.finish_account_removal(&id);
+    removal?;
     let _ = state.events.send(json!({ "type": "inbox_changed" }));
     Ok(json!({ "ok": true }))
 }
