@@ -7,8 +7,8 @@
 # build without any local setup.
 #
 # Triggers:
-#   - push a tag `v*` (e.g. v0.2.0)   -> draft release with the installers
-#   - manual run (workflow_dispatch)  -> draft release for the current version
+#   - push a tag `v*` (e.g. v0.2.0)   -> publish release with the installers
+#   - manual run (workflow_dispatch)  -> publish release for the current version
 #
 # Layout note: the repo root is the Tauri "project root" (`web/` is the
 # frontend, `src-tauri/` holds the Rust crate and `tauri.conf.json`), which is
@@ -144,8 +144,8 @@ jobs:
         shell: bash
         run: for f in web/js/*.js; do node --check "$f"; done
 
-  # Build and attach the installers to a *draft* release. Drafts are invisible
-  # to users until you click "Publish" — nothing ships by accident.
+  # Upload installers while the release is still a draft. Repositories with
+  # immutable releases reject asset uploads after a release is published.
   publish:
     needs: test
     runs-on: windows-latest
@@ -188,7 +188,7 @@ jobs:
 
             Both need the Microsoft Edge WebView2 runtime; the installers fetch it
             automatically if it is missing. Data lives in `%APPDATA%\MailMuse`.
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           # No in-app updater is configured, so do not generate `latest.json`.
           # (May be flipped to `true` once tauri-plugin-updater is wired up.)
@@ -199,6 +199,12 @@ jobs:
           # default host target.
           args: '--target x86_64-pc-windows-msvc'
 
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "v${{ steps.tauri.outputs.appVersion }}" --draft=false
+
       - name: Summary
         if: success()
         shell: bash
@@ -206,7 +212,7 @@ jobs:
           {
             echo "### MailMuse v${{ steps.tauri.outputs.appVersion }}"
             echo ""
-            echo "Draft release: ${{ steps.tauri.outputs.releaseHtmlUrl }}"
+            echo "Release: ${{ steps.tauri.outputs.releaseHtmlUrl }}"
             echo ""
             echo '```'
             echo "${{ steps.tauri.outputs.artifactPaths }}"
