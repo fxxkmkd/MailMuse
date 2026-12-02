@@ -4660,6 +4660,10 @@ function renderAccountSettings(body) {
       </div>
     </div>
     <div class="field" data-account-protocols="ews"><label>${t('EWS 地址')}</label><input id="acc-ews" placeholder="https://mail.corp.com/EWS/Exchange.asmx"></div>
+    <div class="field" data-account-protocols="ews">
+      <label for="acc-ews-username">${t('EWS 登录用户名（可选）')}</label>
+      <input id="acc-ews-username" placeholder="${esc(t('留空使用邮箱地址'))}" autocomplete="username" spellcheck="false">
+    </div>
     <button class="btn-primary" data-acc-action="create">${icon('plus')}${t('添加账号')}</button>
 
     <h4>${t('收信与同步')}</h4>
@@ -4725,6 +4729,7 @@ function renderAccountSettings(body) {
         $('#acc-hint').textContent = '';
       }
       resetDiscovery();
+      $('#acc-ews-username').value = '';
     }
   });
   emailInput?.addEventListener('blur', () => {
@@ -6998,6 +7003,7 @@ async function handleAccountAction(action, id) {
     const body = { providerId, email, transport, password: $('#acc-password').value };
     if (transport === 'ews') {
       body.ewsUrl = $('#acc-ews').value;
+      body.username = $('#acc-ews-username').value.trim();
     }
     if (transport === 'imap' || transport === 'pop3') {
       const smtpSecure = $('#acc-smtp-secure').value;

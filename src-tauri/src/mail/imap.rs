@@ -940,20 +940,22 @@ fn visible_folders(entries: Vec<FolderEntry>) -> Vec<FolderRow> {
 pub fn test(acc: &Account, cred: &Credential) -> Result<Vec<String>, String> {
     let mut session = open(acc, cred)?;
     send_id(&mut session);
-    let mut folders: Vec<_> = visible_folders(list_entries(&mut session)?)
-        .into_iter()
-        .map(|folder| folder.name)
-        .collect();
-    if folders.is_empty() {
-        return Err("连接成功但未读取到任何文件夹".into());
-    }
+    let result = test_inbox(&mut session);
+    let _ = session.logout();
+    result
+}
+
+fn test_inbox(session: &mut Session) -> Result<Vec<String>, String> {
+    session
+        .examine("INBOX")
+        .map_err(|e| format!("已登录，但无法打开收件箱 INBOX: {e}"))?;
+    let mut folders = vec!["INBOX".to_string()];
     if session
         .capabilities()
         .is_ok_and(|caps| caps.has_str("IDLE"))
     {
         folders.push("IDLE: 支持实时推送".to_string());
     }
-    let _ = session.logout();
     Ok(folders)
 }
 
@@ -1237,8 +1239,48 @@ fn expunge_one(session: &mut Session, uid: u32) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn connection_test_uses_inbox_even_when_list_is_unavailable() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            socket.write_all(b"* OK IMAP4rev1 ready\r\n").unwrap();
+            let mut socket = BufReader::new(socket);
+            for (expected, response) in [
+                ("LOGIN ", ""),
+                ("EXAMINE INBOX", "* 0 EXISTS\r\n* 0 RECENT\r\n"),
+                ("CAPABILITY", "* CAPABILITY IMAP4rev1\r\n"),
+                ("LOGOUT", "* BYE closing\r\n"),
+            ] {
+                let mut command = String::new();
+                socket.read_line(&mut command).unwrap();
+                let (tag, command) = command.split_once(' ').unwrap();
+                assert!(command.replace('"', "").starts_with(expected), "{command}");
+                write!(socket.get_mut(), "{response}{tag} OK done\r\n").unwrap();
+            }
+        });
+        let socket = std::net::TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut client = imap::Client::new(Box::new(socket) as imap::Connection);
+        client.read_greeting().unwrap();
+        let mut session = client
+            .login("person", "password")
+            .map_err(|(err, _)| err)
+            .unwrap();
+        assert_eq!(test_inbox(&mut session).unwrap(), vec!["INBOX"]);
+        session.logout().unwrap();
+        server.join().unwrap();
+    }
 
     #[test]
     fn a_greeting_on_an_odd_port_means_starttls() {

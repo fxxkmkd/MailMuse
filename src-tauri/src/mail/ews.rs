@@ -119,7 +119,70 @@ async fn post(
 ) -> Result<reqwest::Response, String> {
     let url = endpoint(acc)?;
     let req = authed(http.post(&url), acc, cred).body(envelope(body));
-    req.send().await.map_err(|e| format!("EWS 请求失败: {e}"))
+    req.send()
+        .await
+        .map_err(|e| format!("EWS 请求失败: {}", e.without_url()))
+}
+
+fn authentication_challenges(res: &reqwest::Response) -> Vec<&'static str> {
+    const SCHEMES: [&str; 4] = ["Basic", "Bearer", "NTLM", "Negotiate"];
+    let mut offered = Vec::new();
+    for value in res.headers().get_all(reqwest::header::WWW_AUTHENTICATE) {
+        let Ok(value) = value.to_str() else { continue };
+        // A challenge starts with a scheme; parameters such as realm=... and
+        // tokens are never included in the error shown to the user.
+        for entry in value.split(',') {
+            let Some(word) = entry.split_ascii_whitespace().next() else {
+                continue;
+            };
+            if let Some(scheme) = SCHEMES
+                .iter()
+                .copied()
+                .find(|s| s.eq_ignore_ascii_case(word))
+            {
+                if !offered.contains(&scheme) {
+                    offered.push(scheme);
+                }
+            }
+        }
+    }
+    offered
+}
+
+fn auth_scheme(cred: &Credential) -> &'static str {
+    match cred {
+        Credential::Password(_) => "Basic",
+        Credential::OAuth(_) => "Bearer",
+    }
+}
+
+fn redirected_to_another_origin(acc: &Account, res: &reqwest::Response) -> bool {
+    reqwest::Url::parse(acc.ews.url.trim()).is_ok_and(|url| url.origin() != res.url().origin())
+}
+
+fn auth_error(acc: &Account, cred: &Credential, res: &reqwest::Response) -> String {
+    if redirected_to_another_origin(acc, res) {
+        return format!(
+            "HTTP 401：EWS 跳转到了 {}。请向邮箱服务商确认最终的 EWS 地址并手动填写。",
+            res.url().origin().ascii_serialization()
+        );
+    }
+    let offered = authentication_challenges(res);
+    let scheme = auth_scheme(cred);
+    if !offered.is_empty() && !offered.contains(&scheme) {
+        return format!(
+            "HTTP 401：服务器要求 {} 认证，当前账号使用 {scheme}。",
+            offered.join(" / ")
+        );
+    }
+    match cred {
+        Credential::Password(_) => {
+            "HTTP 401：EWS 服务器拒绝登录。请核对 EWS 地址、登录用户名和 EWS 专用密码，并确认服务端允许 Basic 认证。".into()
+        }
+        Credential::OAuth(_) => {
+            "HTTP 401：EWS 服务器拒绝令牌。请重新授权并确认账号具备 EWS 权限。".into()
+        }
+    }
 }
 
 async fn call(
@@ -129,8 +192,22 @@ async fn call(
     body: &str,
 ) -> Result<String, String> {
     let res = post(http, acc, cred, body).await?;
+    read_soap_response(acc, cred, res).await
+}
+
+async fn read_soap_response(
+    acc: &Account,
+    cred: &Credential,
+    res: reqwest::Response,
+) -> Result<String, String> {
     let status = res.status();
-    let text = res.text().await.unwrap_or_default();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(auth_error(acc, cred, &res));
+    }
+    let text = res
+        .text()
+        .await
+        .map_err(|e| format!("读取 EWS 响应失败: {}", e.without_url()))?;
     if !status.is_success() {
         let detail = fault_message(&text).unwrap_or_else(|| text.chars().take(300).collect());
         return Err(format!("EWS 返回 {status}: {}", with_code(&text, detail)));
@@ -218,7 +295,26 @@ pub async fn find_items(
     role: &str,
     limit: u32,
 ) -> Result<Vec<EwsItem>, String> {
-    let xml = call(http, acc, cred, &find_items_body(role, limit)).await?;
+    let body = find_items_body(role, limit);
+    let mut response = post(http, acc, cred, &body).await?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED
+        && !redirected_to_another_origin(acc, &response)
+    {
+        let offered = authentication_challenges(&response);
+        // A compatible server can reject one read intermittently. Retry the
+        // read once, without replaying writes or trying another credential.
+        if offered.is_empty() || offered.contains(&auth_scheme(cred)) {
+            drop(response);
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            response = post(http, acc, cred, &body).await?;
+        }
+    }
+    let xml = read_soap_response(acc, cred, response).await?;
+    if first_tag_text(&xml, "ResponseCode").as_deref() != Some("NoError") {
+        return Err(
+            "服务器没有返回有效的 EWS 邮件列表，请检查 EWS 地址是否指向 Exchange.asmx。".into(),
+        );
+    }
     Ok(parse_find_items(&xml))
 }
 
@@ -257,9 +353,7 @@ pub async fn get_item_ref(
 }
 
 pub async fn test(http: &reqwest::Client, acc: &Account, cred: &Credential) -> Result<(), String> {
-    let items = find_items(http, acc, cred, "inbox", 1).await?;
-    let _ = items;
-    Ok(())
+    find_items(http, acc, cred, "inbox", 1).await.map(|_| ())
 }
 
 /* --------------------------------------------------------------------- send */
@@ -796,6 +890,9 @@ pub async fn subscribe(
 ) -> Result<Subscription, String> {
     let res = post(http, acc, cred, &subscribe_body()).await?;
     let status = res.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(auth_error(acc, cred, &res));
+    }
     let cookies = res
         .headers()
         .get_all("set-cookie")
@@ -841,9 +938,14 @@ pub async fn get_streaming_events(
     if !cookies.is_empty() {
         req = req.header("Cookie", cookies.join("; "));
     }
-    req.send()
+    let response = req
+        .send()
         .await
-        .map_err(|e| format!("EWS 推送连接失败: {e}"))
+        .map_err(|e| format!("EWS 推送连接失败: {}", e.without_url()))?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(auth_error(acc, cred, &response));
+    }
+    Ok(response)
 }
 
 /// Best-effort: a subscription left behind also expires server-side, but
@@ -1457,6 +1559,100 @@ pub fn flags_for(item: &EwsItem) -> Flags {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    async fn probe_responses(
+        responses: &[(&'static str, &'static str, String)],
+    ) -> Result<(), String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let account: Account = serde_json::from_value(serde_json::json!({
+            "id": "ews-test",
+            "providerId": "custom",
+            "email": "person@example.com",
+            "username": "person",
+            "ews": { "url": format!("http://{address}/EWS/Exchange.asmx") }
+        }))
+        .unwrap();
+        let responses = responses.to_vec();
+        let server = tokio::spawn(async move {
+            for (status, challenge, body) in responses {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut length = 0;
+                let mut auth = String::new();
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("POST /EWS/Exchange.asmx "));
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                        if name.eq_ignore_ascii_case("authorization") {
+                            auth = value.trim().to_owned();
+                        }
+                    }
+                }
+                assert_eq!(auth, "Basic cGVyc29uOnBhc3N3b3Jk");
+                let mut request = vec![0; length];
+                socket.read_exact(&mut request).await.unwrap();
+                assert!(String::from_utf8(request).unwrap().contains("<m:FindItem"));
+                let response = format!("HTTP/1.1 {status}\r\n{challenge}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let result = test(&http, &account, &Credential::Password("password".into())).await;
+        tokio::time::timeout(std::time::Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn a_compatible_401_is_retried_once() {
+        probe_responses(&[
+            (
+                "401 Unauthorized",
+                "WWW-Authenticate: Basic realm=\"local\"\r\n",
+                String::new(),
+            ),
+            ("200 OK", "", find_response("NotFlagged")),
+        ])
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn integrated_auth_only_is_reported_without_retrying() {
+        let error = probe_responses(&[(
+            "401 Unauthorized",
+            "WWW-Authenticate: Negotiate, NTLM\r\n",
+            String::new(),
+        )])
+        .await
+        .unwrap_err();
+        assert!(error.contains("Negotiate / NTLM"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_web_login_page_is_not_a_successful_ews_connection() {
+        let error = probe_responses(&[("200 OK", "", "<html>Sign in</html>".into())])
+            .await
+            .unwrap_err();
+        assert!(error.contains("Exchange.asmx"), "{error}");
+    }
 
     fn find_response(flag: &str) -> String {
         format!(
