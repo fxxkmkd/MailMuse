@@ -930,6 +930,10 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
   min-width: 0;
 }
 .thread-count { font-size: 11.5px; color: var(--muted); flex: none; }
+.row-account {
+  color: var(--muted); font-size: 11.5px; max-width: 40%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .thread-row .subject {
   grid-area: 2 / 2 / 3 / -1;
   font-size: 13px; color: var(--text-2);

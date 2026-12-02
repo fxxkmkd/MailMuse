@@ -594,8 +594,17 @@ pub struct Thread {
 impl Thread {
     /// List-view projection: no bodies, just what a row needs.
     pub fn summary(&self) -> Value {
+        self.summary_with_unread(|_| true)
+    }
+
+    pub fn summary_with_unread(&self, eligible: impl Fn(&Message) -> bool) -> Value {
         let last = self.messages.last();
-        let unread_count = self.messages.iter().filter(|m| !m.flags.seen).count();
+        let unread_ids: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| !m.flags.seen && eligible(m))
+            .map(|m| &m.id)
+            .collect();
         json!({
             "id": self.id,
             "accountId": self.account_id,
@@ -617,18 +626,13 @@ impl Thread {
             // the older replies in the inbox, so the conversation reappeared in
             // the list it was just removed from.
             "messageIds": self.messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
-            "unread": self.unread,
-            "unreadCount": unread_count,
+            "unread": !unread_ids.is_empty(),
+            "unreadCount": unread_ids.len(),
             // Exact ids of the unread children: opening the thread (or 全选 →
             // 标为已读) submits all of them in one call. Sending only the last
             // message left the earlier ones unread, so the thread stayed
             // unread and the sidebar badge never cleared.
-            "unreadMessageIds": self
-                .messages
-                .iter()
-                .filter(|m| !m.flags.seen)
-                .map(|m| m.id.clone())
-                .collect::<Vec<_>>(),
+            "unreadMessageIds": unread_ids,
             "starred": self.starred,
             "hasAttachments": self.has_attachments,
             "labels": self.labels,

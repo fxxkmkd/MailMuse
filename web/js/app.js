@@ -487,11 +487,18 @@ function triggerDownload(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
-function toast(message, type = 'ok', ms = 3600) {
+function toast(message, type = 'ok', ms = 3600, onClick) {
   const stack = $('#toasts');
-  const node = document.createElement('div');
+  const node = document.createElement(onClick ? 'button' : 'div');
   node.className = `toast ${type === 'error' ? 'error' : ''}`;
   node.innerHTML = `${icon(type === 'error' ? 'alert' : 'check')}<span>${esc(message)}</span>`;
+  if (onClick) {
+    node.type = 'button';
+    node.addEventListener('click', () => {
+      onClick();
+      node.remove();
+    });
+  }
   stack.appendChild(node);
   setTimeout(() => {
     node.style.transition = 'opacity .2s, transform .2s';
@@ -522,6 +529,7 @@ const state = {
   unreadOnly: false,
   /** Unread badge per account id, maintained from sync events + light polls. */
   unreadByAccount: {},
+  inboxUnreadByAccount: {},
   /** Folder names synced from each server (lazily fetched on first expand). */
   serverFolders: {},
   /** Which account subtrees are expanded (persisted to localStorage). */
@@ -740,20 +748,7 @@ function startEvents() {
           return;
         }
 
-        if (payload?.type !== 'sync' || !payload.newMessages) return;
-        const who = payload.accountEmail || payload.accountId || '';
-        toast(`${who ? `${who} · ` : ''}收到 ${payload.newMessages} 封新邮件`, 'ok', 4200);
-
-        // Only reload the list when the event actually belongs to what the
-        // user is looking at: the unified view, that account's view, or an
-        // event that does not name an account at all (older publishers).
-        // `loadThreads` itself discards a stale answer, so this pair can never
-        // leave the account view showing a pre-sync snapshot.
-        const belongsHere =
-          state.accountId === null || !payload.accountId || state.accountId === payload.accountId;
-        if (belongsHere) loadThreads({ silent: true });
-        refreshUnreadCountsSoon(150);
-        setLiveBadge(true);
+        handleSyncEvent(payload);
       })
       .then((unlisten) => {
         eventUnlisten = unlisten;
@@ -781,16 +776,14 @@ function startEvents() {
   if (!window.EventSource) return;
   try {
     eventSource = new EventSource('/api/events');
-    eventSource.addEventListener('mail', async (event) => {
+    eventSource.addEventListener('mail', (event) => {
       let payload = null;
       try {
         payload = JSON.parse(event.data);
       } catch {
         return;
       }
-      if (payload?.type !== 'sync' || !payload.newMessages) return;
-      toast(`收到 ${payload.newMessages} 封新邮件`, 'ok', 4200);
-      await loadThreads({ silent: true });
+      handleSyncEvent(payload);
     });
     eventSource.onopen = () => setLiveBadge(true);
     eventSource.onerror = () => setLiveBadge(false);
@@ -798,6 +791,33 @@ function startEvents() {
     eventSource = null;
     setLiveBadge(false);
   }
+}
+
+function handleSyncEvent(payload) {
+  if (payload?.type !== 'sync') return;
+  setLiveBadge(true);
+  if (!payload.messagesChanged && !payload.newMessages) return;
+
+  const { accountId, accountEmail, newMessages, newReadMessages } = payload;
+  if (newMessages > 0) {
+    const account = state.accounts.find((acc) => acc.id === accountId);
+    const who = accountEmail || account?.email || accountId;
+    const read = newReadMessages ? `（${newReadMessages} 封同步时已读）` : '';
+    toast(
+      `${who ? `${who} · ` : ''}收到 ${newMessages} 封新邮件${read}${account ? ' · 查看收件箱' : ''}`,
+      'ok',
+      6000,
+      account ? () => {
+        if (state.accounts.some((acc) => acc.id === accountId)) selectAccount(accountId, 'inbox');
+      } : undefined,
+    );
+  }
+
+  if (state.accountId === null || !accountId || state.accountId === accountId) {
+    clearTimeout(eventListTimer);
+    eventListTimer = setTimeout(() => loadThreads({ silent: true }), 100);
+  }
+  refreshUnreadCountsSoon(100);
 }
 
 function setLiveBadge(on) {
@@ -1200,11 +1220,12 @@ function renderViews() {
         (view === 'flagged' && state.folder === 'starred'));
     btn.classList.toggle('active', active);
   });
-  const allCount = Object.values(state.unreadByAccount).reduce((sum, n) => sum + n, 0);
+  const allCount = Object.values(state.inboxUnreadByAccount).reduce((sum, n) => sum + n, 0);
+  const unreadCount = Object.values(state.unreadByAccount).reduce((sum, n) => sum + n, 0);
   const counter = $('#folders [data-count="all"]');
   if (counter) counter.textContent = allCount || '';
   const unreadCounter = $('#folders [data-count="unread"]');
-  if (unreadCounter) unreadCounter.textContent = allCount || '';
+  if (unreadCounter) unreadCounter.textContent = unreadCount || '';
   // The focus switch belongs to the inbox list; the virtual favorites and the
   // other folders have their own meaning and must not show it.
   const focusBar = $('#focus-bar');
@@ -1267,6 +1288,7 @@ let unreadRefreshSeq = 0;
 /** Coalesce bursts of flag changes (a thread's children, a bulk selection,
  *  the event that echoes them back) into one census. */
 function refreshUnreadCountsSoon(delay = 60) {
+  ++unreadRefreshSeq;
   clearTimeout(unreadRefreshTimer);
   unreadRefreshTimer = setTimeout(() => {
     unreadRefreshTimer = 0;
@@ -1288,7 +1310,7 @@ async function refreshUnreadCounts() {
   const results = await Promise.allSettled(
     state.accounts.map(async (acc) => {
       const data = await api('/mail/threads', { query: { accountId: acc.id, folder: '', limit: 1 } });
-      return [acc.id, data.unread ?? 0];
+      return [acc.id, data.unread ?? 0, data.inboxUnread ?? data.unread ?? 0];
     }),
   );
   if (seq !== unreadRefreshSeq) return; // a newer census is already on the wire
@@ -1296,14 +1318,22 @@ async function refreshUnreadCounts() {
   // number for an account whose census failed (offline), and drop removed ones
   // so their badge cannot be summed into 所有收件箱 forever.
   const next = {};
-  for (const acc of state.accounts) next[acc.id] = state.unreadByAccount[acc.id] || 0;
+  const nextInbox = {};
+  for (const acc of state.accounts) {
+    next[acc.id] = state.unreadByAccount[acc.id] || 0;
+    nextInbox[acc.id] = state.inboxUnreadByAccount[acc.id] || 0;
+  }
   for (const result of results) {
     if (result.status === 'fulfilled') {
-      const [id, count] = result.value;
-      if (id in next) next[id] = count;
+      const [id, count, inboxCount] = result.value;
+      if (id in next) {
+        next[id] = count;
+        nextInbox[id] = inboxCount;
+      }
     }
   }
   state.unreadByAccount = next;
+  state.inboxUnreadByAccount = nextInbox;
   renderAccountTree();
   renderViews();
 }
@@ -1480,6 +1510,8 @@ function renderList() {
   }
 
   empty.hidden = true;
+  const accountsById = new Map(state.accounts.map((acc) => [acc.id, acc]));
+  const showAccount = state.accountId === null && state.accounts.length > 1;
   list.innerHTML = state.threads
     .map((t) => {
       const first = t.participants?.[0] || {};
@@ -1488,6 +1520,7 @@ function renderList() {
       const unread = t.unread;
       const selected = state.selected.has(t.id);
       const prio = t.priority ?? 1;
+      const account = showAccount ? accountsById.get(t.accountId) : null;
       return `<div class="thread-row ${unread ? 'unread' : ''} ${selected ? 'selected' : ''} ${state.activeId === t.id ? 'active' : ''} ${prio === 2 ? 'prio-high' : prio === 0 ? 'prio-low' : ''}" data-thread="${esc(t.id)}">
         <span class="row-avatar" style="${avatarStyle(first.email || first.name)}" aria-hidden="true">${esc(initials(first.name, first.email))}</span>
         <div class="row-check">
@@ -1497,6 +1530,7 @@ function renderList() {
           <div class="row-line1">
             ${prio === 2 ? '<span class="prio-badge" title="重点：来自联系人或命中重要规则">!</span>' : ''}
             <span class="sender">${esc(sender)}${esc(others)}</span>
+            ${account ? `<span class="row-account" title="${esc(account.email)}">${esc(account.displayName || account.email)}</span>` : ''}
             ${t.messageCount > 1 ? `<span class="thread-count">${t.messageCount}</span>` : ''}
           </div>
           <span class="subject" title="${esc(t.subject)}">${esc(t.subject)}</span>
@@ -6313,6 +6347,7 @@ function onGlobalKey(event) {
 function forgetAccount(id) {
   state.accounts = state.accounts.filter((a) => a.id !== id);
   delete state.unreadByAccount[id];
+  delete state.inboxUnreadByAccount[id];
   delete state.serverFolders[id];
   state.expandedAccounts = state.expandedAccounts.filter((x) => x !== id);
   saveExpanded();

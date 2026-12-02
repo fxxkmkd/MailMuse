@@ -1642,6 +1642,9 @@ fn collect_threads(state: &AppState, account_id: Option<&str>) -> Vec<Thread> {
 }
 
 fn in_folder(thread: &Thread, folder: &str) -> bool {
+    if folder.eq_ignore_ascii_case("inbox") {
+        return thread.messages.iter().any(message_in_inbox);
+    }
     let wanted = folder.to_ascii_lowercase();
     thread.messages.iter().any(|m| {
         m.folder_role.eq_ignore_ascii_case(&wanted)
@@ -1652,6 +1655,18 @@ fn in_folder(thread: &Thread, folder: &str) -> bool {
             || crate::mail::providers::decode_modified_utf7(&m.mailbox).eq_ignore_ascii_case(folder)
             || m.labels.iter().any(|l| l.eq_ignore_ascii_case(folder))
     })
+}
+
+fn message_in_inbox(message: &Message) -> bool {
+    message.folder_role.eq_ignore_ascii_case("inbox")
+        || (message.folder_role.is_empty() && message.mailbox.eq_ignore_ascii_case("inbox"))
+}
+
+fn counts_as_inbox_unread(thread: &Thread) -> bool {
+    thread
+        .messages
+        .iter()
+        .any(|m| !m.flags.seen && message_in_inbox(m))
 }
 
 /// Is mail in this folder role something the user counts as incoming mail?
@@ -1669,24 +1684,13 @@ fn role_counts_as_mail(role: &str) -> bool {
 /// Does this thread's unread state belong in the「未读」view and the sidebar
 /// badge?
 ///
-/// Message-level, exactly like `in_folder`: a thread counts when *any* of its
-/// children sits in a counted folder. A conversation that still has an inbox
-/// message stays in the inbox list even after a later reply was filed
-/// elsewhere, so the badge must keep counting it too. Threads living entirely
-/// in junk / trash / drafts / sent are what we drop.
-///
-/// Every counter (per-account badge, 所有收件箱, 未读) and the unread virtual
-/// view go through this one predicate so they cannot drift apart.
+/// The same message must be unread and belong to a counted folder.
+/// The 未读 view and per-account badges share this predicate.
 fn counts_as_unread(thread: &Thread) -> bool {
-    thread.messages.iter().any(|m| {
-        let role = if m.folder_role.is_empty() {
-            // Rows written before `folder_role` existed are inbox mail.
-            "inbox"
-        } else {
-            m.folder_role.as_str()
-        };
-        role_counts_as_mail(role)
-    })
+    thread
+        .messages
+        .iter()
+        .any(|m| !m.flags.seen && role_counts_as_mail(&m.folder_role))
 }
 
 /// Does this thread belong in the「重要」view?
@@ -1732,7 +1736,7 @@ fn apply_list_filters(
         list.retain(|t| in_folder(t, folder));
     }
     if let Some(true) = unread {
-        list.retain(|t| t.unread && counts_as_unread(t));
+        list.retain(counts_as_unread);
     }
     if let Some(true) = starred {
         // `starred` is the wire name for the「重要」view, which is a union of
@@ -1857,21 +1861,36 @@ pub async fn list_threads(
         .iter()
         .skip(offset)
         .take(limit)
-        .map(|t| t.summary())
+        .map(|t| {
+            if params.unread == Some(true) {
+                t.summary_with_unread(|m| role_counts_as_mail(&m.folder_role))
+            } else if params.starred != Some(true)
+                && params
+                    .folder
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("inbox"))
+            {
+                t.summary_with_unread(message_in_inbox)
+            } else {
+                t.summary()
+            }
+        })
         .collect();
 
     // Same predicate as the 未读 view above. The per-account census asks with
     // an empty folder on purpose, so `snapshot` is the whole account and the
     // badge counts every visible unread thread the 未读 list would show.
-    let unread_total = snapshot
+    let unread_total = snapshot.iter().filter(|t| counts_as_unread(t)).count();
+    let inbox_unread = snapshot
         .iter()
-        .filter(|t| t.unread && counts_as_unread(t))
+        .filter(|t| counts_as_inbox_unread(t))
         .count();
 
     Ok(json!({
         "threads": page,
         "total": total,
         "unread": unread_total,
+        "inboxUnread": inbox_unread,
         "mode": mode,
         "answer": answer,
         "elapsedMs": started.elapsed().as_millis(),
@@ -4806,11 +4825,28 @@ mod list_filter_tests {
 
         // The badge total is computed with the same predicate over the same
         // unfiltered snapshot.
-        let total = list
-            .iter()
-            .filter(|t| t.unread && counts_as_unread(t))
-            .count();
+        let total = list.iter().filter(|t| counts_as_unread(t)).count();
         assert_eq!(total, view.len());
+    }
+
+    #[test]
+    fn unread_badges_follow_each_messages_read_state_and_folder() {
+        let read_inbox = msg("INBOX", "inbox", true, false);
+        let unread_junk = msg("Junk", "spam", false, false);
+        let mixed = thread(vec![read_inbox.clone(), unread_junk]);
+        assert!(!counts_as_unread(&mixed));
+        assert!(!counts_as_inbox_unread(&mixed));
+        assert_eq!(mixed.summary_with_unread(message_in_inbox)["unread"], false);
+
+        // The mailbox name can still be INBOX while a local archive is pending.
+        let unread_archive = msg("INBOX", "archive", false, false);
+        let mixed = thread(vec![read_inbox, unread_archive.clone()]);
+        assert!(counts_as_unread(&mixed));
+        assert!(!counts_as_inbox_unread(&mixed));
+        assert!(!in_folder(&thread(vec![unread_archive]), "inbox"));
+        assert!(counts_as_inbox_unread(&thread(vec![msg(
+            "INBOX", "", false, false
+        )])));
     }
 
     /// Two accounts with very different mailbox sizes must stay independent and

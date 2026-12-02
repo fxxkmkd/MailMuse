@@ -96,7 +96,16 @@ pub struct SyncReport {
     pub transport: String,
     pub fetched: usize,
     pub total: u32,
-    pub new_messages: usize,
+    #[serde(flatten)]
+    changes: PersistReport,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistReport {
+    new_messages: usize,
+    new_read_messages: usize,
+    messages_changed: bool,
 }
 
 pub async fn sync_account(
@@ -149,7 +158,7 @@ async fn sync_account_locked(
     let account_id_for_persist = account.id.clone();
     let mailbox_for_persist = mailbox.clone();
     let role_for_persist = role.clone();
-    let new_messages = tokio::task::spawn_blocking(move || {
+    let changes = tokio::task::spawn_blocking(move || {
         persist(
             &state_for_persist,
             &account_id_for_persist,
@@ -181,12 +190,11 @@ async fn sync_account_locked(
         transport,
         fetched: total as usize,
         total,
-        new_messages,
+        changes,
     })
 }
 
-/// One cheap poll for the background loop: append only UIDs newer than the
-/// newest one we already hold.
+/// Download new UIDs and reconcile recent read flags on quiet polls.
 ///
 /// The adaptive poll used to call [`sync_account`] with a fixed "recent N"
 /// window, which made every tick re-download the same handful of bodies and,
@@ -229,8 +237,8 @@ pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResu
     let cred = accounts::credential(&state, &account).await?;
     let acc = account.clone();
     let credential = cred.clone();
-    let (rows, highest, uid_validity) = tokio::task::spawn_blocking(move || {
-        imap::fetch_new_since(&acc, &credential, "INBOX", after)
+    let delta = tokio::task::spawn_blocking(move || {
+        imap::fetch_new_since(&acc, &credential, "INBOX", after, Some(30))
     })
     .await
     .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
@@ -239,19 +247,29 @@ pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResu
     // UIDs from before a UIDVALIDITY bump name completely different messages.
     // Asking for `UID <huge>:*` then returns nothing forever, so the mailbox is
     // dropped and re-seeded rather than left silently stale.
-    if mailbox_was_renewed(&state, account_id, "INBOX", uid_validity) {
+    if mailbox_was_renewed(&state, account_id, "INBOX", delta.uid_validity) {
         return sync_account_locked(state, account_id, None).await;
     }
 
-    let remote = rows
+    let remote = delta
+        .messages
         .into_iter()
         .map(|m| RemoteRow::body(m.uid, m.flags, m.parsed))
+        .chain(
+            delta
+                .recent_flags
+                .into_iter()
+                .map(|m| RemoteRow::flags_only(m.uid, m.flags)),
+        )
         .collect::<Vec<_>>();
     let report = ingest_remote(state.clone(), account_id, "INBOX", remote).await?;
-    if uid_validity != 0 {
-        state
-            .store
-            .put_mailbox_cursor(account_id, "INBOX", uid_validity, highest.max(after));
+    if delta.uid_validity != 0 {
+        state.store.put_mailbox_cursor(
+            account_id,
+            "INBOX",
+            delta.uid_validity,
+            delta.highest_uid.max(after),
+        );
     }
     spawn_junk(state.clone(), account.clone(), cred.clone(), 120);
     Ok(report)
@@ -352,7 +370,7 @@ pub async fn refresh_window(
     let state_for_persist = state.clone();
     let account_id_for_persist = account.id.clone();
     let mailbox_for_persist = mailbox.clone();
-    let new_messages = tokio::task::spawn_blocking(move || {
+    let changes = tokio::task::spawn_blocking(move || {
         persist(
             &state_for_persist,
             &account_id_for_persist,
@@ -379,7 +397,7 @@ pub async fn refresh_window(
         transport: "imap".into(),
         fetched: total as usize,
         total,
-        new_messages,
+        changes,
     })
 }
 
@@ -562,7 +580,7 @@ async fn finish_window(
     let known = known_uids_in(state, &account.id, &window.mailbox);
     let need = uids_needing_bodies(&window, &known);
 
-    let mut bodies: HashMap<u32, mime::Parsed> = if need.is_empty() {
+    let mut bodies: HashMap<u32, imap::RemoteMessage> = if need.is_empty() {
         HashMap::new()
     } else {
         let acc = account.clone();
@@ -574,7 +592,7 @@ async fn finish_window(
         .await
         .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
         .map_err(ApiError::upstream)?;
-        fetched.into_iter().map(|m| (m.uid, m.parsed)).collect()
+        fetched.into_iter().map(|m| (m.uid, m)).collect()
     };
 
     // `remove` rather than `get`: a parsed body owns its raw bytes and decoded
@@ -583,7 +601,8 @@ async fn finish_window(
         .rows
         .iter()
         .map(|row| match bodies.remove(&row.uid) {
-            Some(parsed) => RemoteRow::body(row.uid, row.flags, parsed),
+            // The body fetch is a later server snapshot than the window.
+            Some(message) => RemoteRow::body(row.uid, message.flags, message.parsed),
             None => RemoteRow::flags_only(row.uid, row.flags),
         })
         .collect::<Vec<_>>();
@@ -655,7 +674,8 @@ async fn pull_junk(
             })
             .await;
             match persisted {
-                Ok(count) if count > 0 => {
+                Ok(report) if report.new_messages > 0 => {
+                    let count = report.new_messages;
                     crate::trace::log(&format!("sync | {} 垃圾邮件新增 {count} 封", account.email));
                 }
                 Ok(_) => {}
@@ -780,13 +800,13 @@ pub(crate) async fn ingest_remote(
     let account = accounts::get(&state, account_id)?;
     let role = providers::role_for_folder(mailbox);
     let fetched = remote.len();
-    let mut new_messages = 0usize;
+    let mut changes = PersistReport::default();
     if !remote.is_empty() {
         let state_for_persist = state.clone();
         let account_id_for_persist = account_id.to_string();
         let mailbox_for_persist = mailbox.to_string();
         let role_for_persist = role.to_string();
-        new_messages = tokio::task::spawn_blocking(move || {
+        changes = tokio::task::spawn_blocking(move || {
             persist(
                 &state_for_persist,
                 &account_id_for_persist,
@@ -811,7 +831,7 @@ pub(crate) async fn ingest_remote(
         transport: "imap".into(),
         fetched,
         total: fetched as u32,
-        new_messages,
+        changes,
     })
 }
 
@@ -893,7 +913,7 @@ async fn sync_folder_locked(
     let account_id = account.id.clone();
     let mailbox_for_persist = mailbox.clone();
     let role_for_persist = persisted_role.clone();
-    let new_messages = tokio::task::spawn_blocking(move || {
+    let changes = tokio::task::spawn_blocking(move || {
         persist(
             &state_for_persist,
             &account_id,
@@ -917,7 +937,7 @@ async fn sync_folder_locked(
         transport: "imap".into(),
         fetched,
         total,
-        new_messages,
+        changes,
     })
 }
 
@@ -1116,9 +1136,26 @@ fn persist(
     mailbox: &str,
     role: &str,
     remote: Vec<RemoteRow>,
-) -> usize {
-    let store: &Store = &state.store;
-    let mut new_count = 0usize;
+) -> PersistReport {
+    persist_rows(
+        &state.store,
+        &state.data_dir,
+        account_id,
+        mailbox,
+        role,
+        remote,
+    )
+}
+
+fn persist_rows(
+    store: &Store,
+    data_dir: &std::path::Path,
+    account_id: &str,
+    mailbox: &str,
+    role: &str,
+    remote: Vec<RemoteRow>,
+) -> PersistReport {
+    let mut report = PersistReport::default();
     let mut batch: Vec<Message> = Vec::with_capacity(remote.len());
     // Which snapshot may override a local flag depends on the transport: IMAP
     // and EWS can write flags back, POP3/MAPI cannot. See [`FlagAuthority`].
@@ -1136,7 +1173,7 @@ fn persist(
     // Gmail hands the same mail out through INBOX, one folder per label and
     // All Mail; keying identity on folder + UID stores it once per folder.
     let mut mid_index: HashMap<String, String> = HashMap::new();
-    if !remote.is_empty() {
+    if remote.iter().any(|row| row.parsed.is_some()) {
         store.messages.for_each(|m| {
             if m.account_id != account_id {
                 return;
@@ -1169,43 +1206,56 @@ fn persist(
             };
             let (merged_flags, flags_updated_at, flagged_updated_at) =
                 merge_flags(flags, Some(&old), now, authority);
-            let mut row = old;
-            row.flags = merged_flags;
-            row.flags_updated_at = flags_updated_at;
-            row.flagged_updated_at = flagged_updated_at;
             // The message may have been filed into this folder by another
             // client; the role has to follow or the sidebar counts it wrongly.
             // A folder the user just changed here wins until the server agrees
             // (see `folder_after_sync`) — otherwise archiving a message and
             // hitting a sync seconds later put it straight back in the inbox.
-            let (folder_role, local_move_at) = folder_after_sync(Some(&row), role, now);
-            row.folder_role = folder_role;
-            row.local_move_at = local_move_at;
+            let (folder_role, local_move_at) = folder_after_sync(Some(&old), role, now);
             // …and if that folder is junk, an auto-scored row follows it down.
             // A manual verdict is the user's, not the server's, so it stays.
-            if junk_folder && row.priority_source == "auto" {
-                row.priority = crate::classifier::LOW;
-            }
+            let priority = if junk_folder && old.priority_source == "auto" {
+                crate::classifier::LOW
+            } else {
+                old.priority
+            };
             // Self-heal rows written before `remote_id` existed (or by a build
             // that did not store it): without it, a star on an Exchange account
             // can only be applied locally.
-            if let Some(reference) = remote.as_ref() {
-                if row.remote_id.is_empty() || !reference.change_key.is_empty() {
-                    row.remote_id = reference.id.clone();
-                    row.change_key = reference.change_key.clone();
-                }
+            let reference = remote.filter(|reference| {
+                (old.remote_id.is_empty() || !reference.change_key.is_empty())
+                    && (old.remote_id != reference.id || old.change_key != reference.change_key)
+            });
+            let visible_change = merged_flags != old.flags
+                || folder_role != old.folder_role
+                || priority != old.priority;
+            if !visible_change
+                && flags_updated_at == old.flags_updated_at
+                && flagged_updated_at == old.flagged_updated_at
+                && local_move_at == old.local_move_at
+                && reference.is_none()
+            {
+                continue;
+            }
+            report.messages_changed |= visible_change;
+            let mut row = old;
+            row.flags = merged_flags;
+            row.flags_updated_at = flags_updated_at;
+            row.flagged_updated_at = flagged_updated_at;
+            row.folder_role = folder_role;
+            row.local_move_at = local_move_at;
+            row.priority = priority;
+            if let Some(reference) = reference {
+                row.remote_id = reference.id;
+                row.change_key = reference.change_key;
             }
             batch.push(row);
             continue;
         };
 
-        if existing.is_none() {
-            new_count += 1;
-        }
-
         // Keep the original bytes when there is something to download later.
         if let Some(raw) = &parsed.raw {
-            let _ = crate::blob::save(&state.data_dir, &id, raw);
+            let _ = crate::blob::save(data_dir, &id, raw);
         }
 
         let (mut merged_flags, flags_updated_at, flagged_updated_at) =
@@ -1254,9 +1304,11 @@ fn persist(
         // second row. The copy that stays is the more useful one, and the
         // flags the user already set on the other copy follow it over.
         let mid = crate::extract::normalize_message_id(&parsed.message_id);
+        let mut is_new = existing.is_none();
         if !mid.is_empty() {
             match mid_index.get(&mid).cloned() {
                 Some(dup_id) if dup_id != id => {
+                    is_new = false;
                     let dup = store.messages.get(&dup_id);
                     let fresh = duplicate_score(
                         role,
@@ -1288,7 +1340,7 @@ fn persist(
                         }
                     }
                     let _ = store.messages.delete(&dup_id);
-                    crate::blob::remove(&state.data_dir, &dup_id);
+                    crate::blob::remove(data_dir, &dup_id);
                     mid_index.insert(mid, id.clone());
                 }
                 Some(_) => {}
@@ -1304,6 +1356,11 @@ fn persist(
         // Same guard as the flags-only branch: a message the user just filed
         // somewhere else keeps that folder until the server catches up.
         let (folder_role, local_move_at) = folder_after_sync(existing.as_ref(), role, now);
+        report.messages_changed = true;
+        if is_new {
+            report.new_messages += 1;
+            report.new_read_messages += usize::from(merged_flags.seen);
+        }
         batch.push(Message {
             id,
             account_id: account_id.to_string(),
@@ -1344,9 +1401,9 @@ fn persist(
 
     if let Err(err) = store.messages.put_many(batch) {
         eprintln!("[sync] 写入本地存储失败: {err}");
-        return 0;
+        return PersistReport::default();
     }
-    new_count
+    report
 }
 
 /// Publish successful syncs, including flag-only updates, for the tray count.
@@ -1363,7 +1420,9 @@ pub(crate) fn emit_sync(state: &Arc<AppState>, report: &SyncReport) {
         "accountId": report.account_id,
         "accountEmail": email,
         "mailbox": report.mailbox,
-        "newMessages": report.new_messages,
+        "newMessages": report.changes.new_messages,
+        "newReadMessages": report.changes.new_read_messages,
+        "messagesChanged": report.changes.messages_changed,
         "total": report.total,
         "at": now_iso(),
     }));
@@ -1437,6 +1496,51 @@ mod tests {
             list_unsubscribe: String::new(),
             list_unsubscribe_post: false,
         }
+    }
+
+    #[test]
+    fn arrival_and_remote_read_changes_are_reported_separately() {
+        let dir = std::env::temp_dir().join(format!("mailmuse-sync-{}", rand::random::<u64>()));
+        let store = Store::open(&dir);
+        for (id, transport) in [("imap-account", "imap"), ("ews-account", "ews")] {
+            let account = serde_json::from_value(serde_json::json!({
+                "id": id, "email": format!("{id}@example.test"), "providerId": "", "transport": transport,
+            }))
+            .unwrap();
+            store.accounts.put(account).unwrap();
+        }
+        let flags = |seen| Flags {
+            seen,
+            ..Default::default()
+        };
+        let body = || mime::parse(b"Subject: Test\r\nMessage-ID: <test@example.test>\r\n\r\nBody");
+        for (account, seen) in [("imap-account", true), ("ews-account", false)] {
+            let report = persist_rows(
+                &store,
+                &dir,
+                account,
+                "INBOX",
+                "inbox",
+                vec![RemoteRow::body(1, flags(seen), body())],
+            );
+            assert_eq!(report.new_messages, 1);
+            assert_eq!(report.new_read_messages, usize::from(seen));
+            assert!(report.messages_changed);
+            let report = persist_rows(
+                &store,
+                &dir,
+                account,
+                "INBOX",
+                "inbox",
+                vec![RemoteRow::flags_only(1, flags(true))],
+            );
+            assert_eq!(report.new_messages, 0);
+            assert_eq!(report.new_read_messages, 0);
+            assert_eq!(report.messages_changed, !seen);
+            let saved = store.messages.get(&format!("{account}::INBOX::1")).unwrap();
+            assert!(saved.flags.seen);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Snapshot authority for the transport each test is about.

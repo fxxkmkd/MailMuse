@@ -427,6 +427,25 @@ pub struct WindowRow {
     pub flags: Flags,
 }
 
+fn fetch_window_flags(
+    session: &mut Session,
+    total: u32,
+    limit: u32,
+) -> Result<Vec<WindowRow>, String> {
+    let fetches = session
+        .fetch(recency_range(total, limit), "(UID FLAGS)")
+        .map_err(|e| format!("读取邮件列表失败: {e}"))?;
+    Ok(fetches
+        .iter()
+        .filter_map(|fetch| {
+            Some(WindowRow {
+                uid: fetch.uid?,
+                flags: flags_of(fetch),
+            })
+        })
+        .collect())
+}
+
 /// The newest visible page of a mailbox, described without downloading a
 /// single message body.
 #[derive(Debug, Clone)]
@@ -481,18 +500,7 @@ pub fn fetch_window(
                 rows: Vec::new(),
             });
         }
-        let fetches = session
-            .fetch(recency_range(total, limit), "(UID FLAGS)")
-            .map_err(|e| format!("读取邮件列表失败: {e}"))?;
-        let rows = fetches
-            .iter()
-            .filter_map(|fetch| {
-                Some(WindowRow {
-                    uid: fetch.uid?,
-                    flags: flags_of(fetch),
-                })
-            })
-            .collect();
+        let rows = fetch_window_flags(session, total, limit)?;
         Ok(Window {
             mailbox: wire,
             uid_validity,
@@ -676,7 +684,14 @@ fn fetch_from(
     Ok((parse_fetches(fetches.iter()), total))
 }
 
-/// Fetch only the messages with a UID greater than `after_uid`.
+pub struct IncrementalFetch {
+    pub messages: Vec<RemoteMessage>,
+    pub recent_flags: Vec<WindowRow>,
+    pub highest_uid: u32,
+    pub uid_validity: u32,
+}
+
+/// Fetch bodies only for messages with a UID greater than `after_uid`.
 ///
 /// This is the header-first fast path for the IDLE watcher: when the server
 /// says the mailbox moved, most wake-ups are one or two new messages, and
@@ -686,19 +701,26 @@ fn fetch_from(
 ///
 /// Use a numeric upper bound so a range above the last assigned UID is empty.
 ///
-/// Returns `(rows, highest_uid, uid_validity)`.
+/// A quiet poll can request a bounded flag refresh on the same connection.
 pub fn fetch_new_since(
     acc: &Account,
     cred: &Credential,
     mailbox: &str,
     after_uid: u32,
-) -> Result<(Vec<RemoteMessage>, u32, u32), String> {
+    quiet_flag_limit: Option<u32>,
+) -> Result<IncrementalFetch, String> {
     if after_uid == 0 {
         // No baseline yet: the caller must do a full (recent) sync first. The
         // window matches the configured first page so a missing cursor cannot
         // silently shrink the local mailbox.
-        let (rows, total) = fetch_recent(acc, cred, mailbox, 120)?;
-        return Ok((rows, total, 0));
+        let (messages, _) = fetch_recent(acc, cred, mailbox, 120)?;
+        let highest_uid = messages.iter().map(|m| m.uid).max().unwrap_or_default();
+        return Ok(IncrementalFetch {
+            messages,
+            recent_flags: Vec::new(),
+            highest_uid,
+            uid_validity: 0,
+        });
     }
     with_session(acc, cred, |session| {
         let info = session
@@ -706,22 +728,28 @@ pub fn fetch_new_since(
             .map_err(|e| format!("打开文件夹 {mailbox} 失败: {e}"))?;
         let total = info.exists;
         let uid_validity = info.uid_validity.unwrap_or(0);
-        let Some(first) = first_new_uid(after_uid, info.uid_next) else {
-            return Ok((Vec::new(), after_uid, uid_validity));
-        };
-        if total == 0 {
-            return Ok((Vec::new(), after_uid, uid_validity));
+        let mut messages = Vec::new();
+        if let Some(first) = first_new_uid(after_uid, info.uid_next).filter(|_| total > 0) {
+            let fetches = session
+                .uid_fetch(
+                    format!("{first}:{}", u32::MAX),
+                    "(UID FLAGS INTERNALDATE BODY.PEEK[])",
+                )
+                .map_err(|e| format!("拉取新邮件失败: {e}"))?;
+            messages = parse_fetches(fetches.iter());
         }
-
-        let fetches = session
-            .uid_fetch(
-                format!("{first}:{}", u32::MAX),
-                "(UID FLAGS INTERNALDATE BODY.PEEK[])",
-            )
-            .map_err(|e| format!("拉取新邮件失败: {e}"))?;
-        let out = parse_fetches(fetches.iter());
-        let highest = out.iter().map(|m| m.uid).max().unwrap_or(after_uid);
-        Ok((out, highest, uid_validity))
+        let recent_flags = match quiet_flag_limit {
+            Some(limit) if messages.is_empty() && total > 0 => {
+                fetch_window_flags(session, total, limit)?
+            }
+            _ => Vec::new(),
+        };
+        Ok(IncrementalFetch {
+            highest_uid: messages.iter().map(|m| m.uid).max().unwrap_or(after_uid),
+            messages,
+            recent_flags,
+            uid_validity,
+        })
     })
 }
 

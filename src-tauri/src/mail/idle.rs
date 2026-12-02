@@ -6,9 +6,8 @@
 //! forget silent mappings (the Thunderbird stack does the same):
 //!
 //! 1. **OS keepalive** — `transport::dial` sets SO_KEEPALIVE 30 s/10 s/3.
-//! 2. **Protocol keepalive** — IDLE is re-issued every 240 s instead of the
-//!    RFC-recommended 29 min: far below the idle timeouts seen on domestic
-//!    networks, still negligible traffic.
+//! 2. **Protocol keepalive** — IDLE reconnects every 240 s and checks recent
+//!    flags, including changes made while the watcher was between sessions.
 //! 3. **Reconnect backoff** — after a drop, reconnection steps 1 s → 2 s →
 //!    5 s → 15 s and stays at 15 s, so the watcher is listening again within
 //!    a quarter minute of the network coming back.
@@ -65,12 +64,12 @@ fn wait_for_change(acc: &Account, cred: &imap::Credential) -> Result<(), String>
         .select("INBOX")
         .map_err(|e| format!("IDLE 打开收件箱失败: {e}"))?;
 
-    // `keepalive` re-issues IDLE in place when the 240-second timer fires, so
-    // this only returns when the mailbox actually moved (or the link died).
+    // Return on timeout too: a server may omit a flag notification, or send
+    // it while the previous IDLE session was disconnected.
     // The handle borrows the session mutably, hence the scoped block.
     let outcome = {
         let mut handle = session.idle();
-        handle.timeout(KEEPALIVE).keepalive(true);
+        handle.timeout(KEEPALIVE).keepalive(false);
         handle.wait_while(::imap::extensions::idle::stop_on_any)
     };
 
@@ -227,31 +226,37 @@ async fn watch(state: Arc<AppState>, account_id: String) {
                 let cred = cred.clone();
                 let since = last_uid;
                 let fetched = tokio::task::spawn_blocking(move || {
-                    imap::fetch_new_since(&acc, &cred, "INBOX", since)
+                    imap::fetch_new_since(&acc, &cred, "INBOX", since, None)
                 })
                 .await;
                 match fetched {
-                    Ok(Ok((remote, highest, uid_validity))) => {
+                    Ok(Ok(delta)) => {
                         // A renewed UIDVALIDITY invalidates the cursor: drop the
                         // local copy and let the next round re-seed it instead
                         // of waiting for mail that will never match.
-                        if sync::mailbox_was_renewed(&state, &account_id, "INBOX", uid_validity) {
+                        if sync::mailbox_was_renewed(
+                            &state,
+                            &account_id,
+                            "INBOX",
+                            delta.uid_validity,
+                        ) {
                             last_uid = 0;
                             continue;
                         }
-                        if highest > last_uid {
-                            last_uid = highest;
+                        if delta.highest_uid > last_uid {
+                            last_uid = delta.highest_uid;
                         }
-                        if uid_validity != 0 {
+                        if delta.uid_validity != 0 {
                             state.store.put_mailbox_cursor(
                                 &account_id,
                                 "INBOX",
-                                uid_validity,
+                                delta.uid_validity,
                                 last_uid,
                             );
                         }
-                        if !remote.is_empty() {
-                            let converted = remote
+                        if !delta.messages.is_empty() {
+                            let converted = delta
+                                .messages
                                 .into_iter()
                                 .map(|m| sync::RemoteRow::body(m.uid, m.flags, m.parsed))
                                 .collect();

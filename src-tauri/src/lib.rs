@@ -270,7 +270,14 @@ async fn forward_event(app: &AppHandle, value: &Value) {
                     .and_then(|v| v.as_str())
                     .unwrap_or("收件箱");
                 let title = format!("{account} · {mailbox}");
-                let body = format!("收到 {new} 封新邮件");
+                let read = value
+                    .get("newReadMessages")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default();
+                let mut body = format!("收到 {new} 封新邮件");
+                if read > 0 {
+                    body.push_str(&format!("（{read} 封同步时已读）"));
+                }
                 let _ = app.notification().builder().title(title).body(body).show();
             }
         }
