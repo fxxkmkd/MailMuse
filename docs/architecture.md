@@ -120,7 +120,7 @@ mailmuse/
 
 ## 已知限制
 
-- **MAPI/HTTP 未实现**。它是 Outlook Anywhere 用的二进制 RPC（`MS-OXCMAPIHTTP`），没有经过审计的 Rust 实现。已有的 MAPI 支持是 **Simple MAPI**（`mapi32.dll`），靠本机 Outlook 配置文件工作，只覆盖收件箱。
+- **Simple MAPI**（`mapi32.dll`）靠本机 Outlook 配置文件工作，只覆盖收件箱。
 - **MAPI 的身份是「当前登录的 Windows 用户」**，程序里无法切换配置文件；只支持与程序同位数的 Outlook。
 - **POP3 没有已读状态**，本地标记不会回写服务器。
 - **EWS 用 Basic 认证**；OAuth 访问 EWS 需要额外的 `EWS.AccessAsUser.All` 作用域，未包含在默认流程里。

@@ -134,7 +134,7 @@ node --test web/tests/to-command.test.mjs     # 前端 ↔ 后端 command 契约
 
 ## 已知限制
 
-- **MAPI/HTTP 未实现**（Outlook Anywhere 的二进制 RPC，没有经过审计的 Rust 实现）；Simple MAPI 只覆盖收件箱，且只支持与程序同位数的 Outlook。
+- Simple MAPI 只覆盖收件箱，且只支持与程序同位数的 Outlook。
 - **实时推送只覆盖 IMAP 与 EWS**：IMAP 用 `IDLE`，Exchange 用 `StreamingSubscription`（30 分钟长连接 + 续订）。POP3 天生没有推送。
 - **POP3 没有已读状态**，本地标记不回写服务器。
 - **附件上限 20 MB / 封**；原始报文按 48 MB 上限落盘。

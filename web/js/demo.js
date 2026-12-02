@@ -783,7 +783,7 @@ export const DEMO = {
             microsoft: { configured: true, builtin: true, source: 'builtin', envVar: 'MICROSOFT_CLIENT_ID' },
           },
         },
-        capabilities: { imap: true, pop3: true, smtp: true, ews: true, mapi: false, oauthGoogle: true, oauthMicrosoft: true, ai: true, translation: true, voice: true, mapiNote: 'MAPI/HTTP 未实现：二进制 RPC 协议；Exchange 走 EWS。' },
+        capabilities: { imap: true, pop3: true, smtp: true, ews: true, mapi: false, oauthGoogle: true, oauthMicrosoft: true, ai: true, translation: true, voice: true, mapiNote: '本机 Outlook 收发功能仅在 Windows 桌面应用中可用。' },
         redirectUri: 'Google: http://localhost:<随机空闲端口>/callback ｜ Microsoft: http://localhost:<随机空闲端口>',
         demo: true,
       }),

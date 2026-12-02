@@ -4,9 +4,7 @@
 //! bodies, flip `IsRead`/`FlagStatus` back to the server, send through
 //! `CreateItem`, and hold a `StreamingSubscription` so new mail does not have
 //! to wait for the poller. Auth is Basic (on-prem Exchange) or Bearer (O365
-//! with the EWS scope). MAPI/HTTP is **not** implemented — it is a binary RPC
-//! protocol and no audited Rust implementation exists; EWS is the supported
-//! Exchange path.
+//! with the EWS scope).
 //!
 //! Two EWS behaviours shape the code below:
 //!

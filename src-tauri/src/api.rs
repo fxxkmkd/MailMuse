@@ -86,26 +86,26 @@ pub async fn bootstrap(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Valu
 
 /// Mirror the web theme onto the OS window decoration.
 ///
-/// Windows paints the title bar itself, so a light palette would otherwise sit
-/// under a black bar. The value is always explicit (`light` / `dark`): passing
-/// `None` would mean "follow the OS", which is not the palette the user picked.
-/// The frontend prefers the webview's own window API and falls back to this
-/// command when that capability is unavailable.
-///
 /// The argument is a bare `String` rather than a request struct: Tauri looks
 /// each parameter up by name in the argument object, so the payload stays the
 /// flat `{"theme":"dark"}` that `web/js/api.js` sends.
 #[tauri::command]
 pub async fn set_window_theme(window: tauri::Window, theme: String) -> ApiResult<Value> {
-    let dark = theme.trim().eq_ignore_ascii_case("dark");
+    let target = match theme.as_str() {
+        "system" => None,
+        "dark" => Some(tauri::Theme::Dark),
+        "light" => Some(tauri::Theme::Light),
+        _ => return Err(ApiError::bad("无效的窗口主题")),
+    };
     window
-        .set_theme(Some(if dark {
-            tauri::Theme::Dark
-        } else {
-            tauri::Theme::Light
-        }))
+        .set_theme(target)
         .map_err(|e| ApiError::internal(format!("设置窗口主题失败: {e}")))?;
-    Ok(json!({ "ok": true, "theme": if dark { "dark" } else { "light" } }))
+    let resolved = window
+        .theme()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(
+        json!({ "ok": true, "theme": if resolved == tauri::Theme::Dark { "dark" } else { "light" } }),
+    )
 }
 
 /* ------------------------------------------------------------------ oauth */

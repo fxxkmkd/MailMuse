@@ -10,9 +10,6 @@
 //!     code page (GBK on a Chinese Windows, CP-1252 elsewhere).
 //!
 //! Sending uses `MAPISendMailW`, which is Unicode end to end.
-//!
-//! MAPI/HTTP (`MS-OXCMAPIHTTP`) is a different thing: the binary RPC payload
-//! Outlook Anywhere tunnels over 443. That is not what this module speaks.
 
 use std::path::{Path, PathBuf};
 
@@ -21,8 +18,7 @@ use crate::model::{Account, Address, Attachment};
 
 pub const CAPABILITY_NOTE: &str =
     "MAPI（本机）：通过已登录的 Outlook 配置文件收发 Exchange 邮件，不需要再申请 OAuth 应用。\
-     只覆盖默认配置文件的收件箱，不支持文件夹与标记；MAPI/HTTP（Outlook Anywhere 的二进制 RPC）仍未实现，\
-     需要完整文件夹访问时请用 EWS。";
+     只覆盖默认配置文件的收件箱。需要完整文件夹访问时请用 EWS。";
 
 #[cfg(windows)]
 mod imp {

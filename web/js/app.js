@@ -7,6 +7,8 @@
  */
 
 import { api, boot, runtime } from './api.js';
+import { bindStaticLabels, currentLanguage, languages, setLanguage, t } from './i18n.js';
+import { reservedShortcut, shortcutBindings, shortcutConflict, shortcutKey, shortcuts } from './shortcuts.js';
 
 const TAU = window.__TAURI__;
 const isTauri = Boolean(runtime.tauri);
@@ -54,19 +56,20 @@ function fmtDate(iso) {
   if (Number.isNaN(d.getTime())) return '';
   const now = new Date();
   const sameDay = d.toDateString() === now.toDateString();
-  if (sameDay) return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+  const locale = currentLanguage();
+  if (sameDay) return d.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
   const yesterday = new Date(now);
   yesterday.setDate(now.getDate() - 1);
-  if (d.toDateString() === yesterday.toDateString()) return '昨天';
-  if (d.getFullYear() === now.getFullYear()) return d.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
-  return d.toLocaleDateString('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric' });
+  if (d.toDateString() === yesterday.toDateString()) return t('昨天');
+  if (d.getFullYear() === now.getFullYear()) return d.toLocaleDateString(locale, { month: 'numeric', day: 'numeric' });
+  return d.toLocaleDateString(locale, { year: 'numeric', month: 'numeric', day: 'numeric' });
 }
 
 function fmtFull(iso) {
   if (!iso) return '';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return d.toLocaleString(currentLanguage(), { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
 const fmtSize = (bytes = 0) => {
@@ -630,6 +633,9 @@ function toggleExpanded(accountId) {
 /* --------------------------------------------------------------------- boot */
 
 async function init() {
+  updateStaticLabels = bindStaticLabels(document.body);
+  applyLanguage(localStorage.getItem('mailmuse.language'));
+  updateShortcutHints();
   applyStoredTheme();
 
   let bootstrapData;
@@ -847,7 +853,11 @@ const THEMES = [
 const THEME_BY_ID = new Map(THEMES.map((t) => [t.id, t]));
 const DEFAULT_THEME = 'system';
 
-const systemPrefersDark = () => window.matchMedia('(prefers-color-scheme: dark)').matches;
+const systemColorScheme = window.matchMedia('(prefers-color-scheme: dark)');
+let nativeSystemDark;
+let nativeThemeQueue = Promise.resolve();
+let nativeThemeMode;
+const systemPrefersDark = () => nativeSystemDark ?? systemColorScheme.matches;
 
 /** Concrete theme id: `system` resolves through the OS, anything unknown falls
  *  back to `system` rather than leaving `data-theme` pointing at no token set. */
@@ -876,7 +886,7 @@ function applyStoredTheme() {
  * in `data-theme-choice`, `localStorage` and, when `save` is set, the settings
  * file.
  */
-function applyTheme(id = DEFAULT_THEME, { persist = true, save = false } = {}) {
+function applyTheme(id = DEFAULT_THEME, { persist = true, save = false, syncNative = true } = {}) {
   const choice = THEME_BY_ID.has(id) ? id : DEFAULT_THEME;
   const resolved = resolvedTheme(choice);
   const dark = isDarkTheme(choice);
@@ -888,11 +898,11 @@ function applyTheme(id = DEFAULT_THEME, { persist = true, save = false } = {}) {
   const btn = $('#btn-theme');
   if (btn) {
     btn.innerHTML = icon(dark ? 'sun' : 'moon');
-    btn.title = `主题：${THEME_BY_ID.get(choice)?.label || choice}`;
+    btn.title = `${t('主题')} · ${t(THEME_BY_ID.get(choice)?.label || choice)}`;
   }
   syncThemeChecks(choice);
   renderThemePop();
-  syncNativeTheme(dark ? 'dark' : 'light');
+  if (syncNative) syncNativeTheme(choice === 'system' ? 'system' : dark ? 'dark' : 'light');
 
   if (save && state.settings?.appearance) {
     state.settings.appearance.theme = choice;
@@ -915,14 +925,22 @@ function renderThemePop() {
   if (!pop) return;
   const choice = currentThemeChoice();
   pop.innerHTML = `
-    <div class="theme-pop-head"><strong>主题</strong><span>安静底色 · 选择会记住</span></div>
+    <div class="theme-pop-head"><strong>${t('主题')}</strong><span>${t('主题会自动保存')}</span></div>
     ${THEMES.map(
       (t) => `<button class="theme-option ${t.id === choice ? 'active' : ''}" data-theme-set="${t.id}"
-        role="menuitemradio" aria-checked="${t.id === choice}" title="${esc(t.label)}">
+        role="menuitemradio" aria-checked="${t.id === choice}" title="${esc(themeLabel(t))}">
         <span class="theme-swatch" style="--sw-bg:linear-gradient(135deg,${t.bg} 55%,${t.rail});--sw-accent:${t.accent}"></span>
-        <span class="label"><b>${esc(t.label)}</b><i>${esc(t.note)}</i></span>
+        <span class="label"><b>${esc(themeLabel(t))}</b><i>${esc(themeNote(t))}</i></span>
       </button>`,
     ).join('')}`;
+}
+
+function themeLabel(theme) {
+  return t(theme.label);
+}
+
+function themeNote(theme) {
+  return currentLanguage() === 'zh-CN' ? theme.note : t(theme.mode === 'dark' ? '深色' : theme.mode === 'light' ? '浅色' : '跟随系统');
 }
 
 function toggleThemePop(force) {
@@ -945,34 +963,40 @@ function toggleThemePop(force) {
  * `Window::set_theme` directly. In a plain browser both are absent and the
  * failure is swallowed on purpose — theming must never break the page.
  */
-async function syncNativeTheme(mode) {
-  const target = mode === 'dark' ? 'dark' : 'light';
-  try {
-    const win = window.__TAURI__?.window;
-    const current = win?.getCurrentWindow?.() || win?.getCurrent?.();
-    if (current?.setTheme) {
-      await current.setTheme(target);
-      return;
+function syncNativeTheme(mode) {
+  if (!TAU?.core?.invoke || mode === nativeThemeMode) return;
+  nativeThemeMode = mode;
+  if (mode !== 'system') nativeSystemDark = undefined;
+  nativeThemeQueue = nativeThemeQueue.then(async () => {
+    if (mode !== nativeThemeMode) return;
+    const result = await TAU.core.invoke('set_window_theme', { theme: mode });
+    if (mode === 'system' && currentThemeChoice() === 'system') {
+      nativeSystemDark = result.theme === 'dark';
+      applyTheme('system', { persist: false, syncNative: false });
     }
-  } catch {
-    // Older shell, or the capability was not granted: try the command below.
-  }
-  try {
-    if (window.__TAURI__?.core?.invoke) {
-      await window.__TAURI__.core.invoke('set_window_theme', { theme: target });
-    }
-  } catch {
-    // Browser preview (no native window) — nothing to decorate.
-  }
+  }).catch(() => {
+    if (mode === nativeThemeMode) nativeThemeMode = undefined;
+  });
 }
 
 function applyFontScale(scale) {
   document.documentElement.style.setProperty('--font-scale', scale);
 }
 
-window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-  // Only "follow the system" reacts; an explicit palette stays put.
-  if (currentThemeChoice() === 'system') applyTheme('system', { persist: false });
+systemColorScheme.addEventListener('change', () => {
+  if (currentThemeChoice() === 'system' && nativeSystemDark === undefined) {
+    applyTheme('system', { persist: false, syncNative: false });
+  }
+});
+TAU?.window?.getCurrentWindow?.()?.onThemeChanged?.(({ payload }) => {
+  if (currentThemeChoice() !== 'system') return;
+  nativeSystemDark = payload === 'dark';
+  applyTheme('system', { persist: false, syncNative: false });
+})?.catch(() => {});
+window.addEventListener('focus', () => {
+  if (currentThemeChoice() !== 'system') return;
+  nativeThemeMode = undefined;
+  syncNativeTheme('system');
 });
 
 /* ------------------------------------------------------------ pane layout */
@@ -1145,7 +1169,7 @@ function renderAccountTree() {
   const wrap = $('#account-tree');
   if (!wrap) return;
   if (!state.accounts.length) {
-    wrap.innerHTML = `<div class="acc-empty">还没有账号</div>`;
+    wrap.innerHTML = `<div class="acc-empty">${t('还没有账号')}</div>`;
     return;
   }
   wrap.innerHTML = state.accounts
@@ -1159,7 +1183,7 @@ function renderAccountTree() {
             ${TREE_FOLDERS.map(
               (f) => `<button class="acc-folder ${active && state.folder === f.role && !state.unreadOnly ? 'active' : ''}"
                   data-acc-folder="${esc(acc.id)}" data-folder="${f.role}">
-                  <svg><use href="#${f.icon}"/></svg><span>${f.label}</span>
+                  <svg><use href="#${f.icon}"/></svg><span>${t(f.label)}</span>
                 </button>`,
             ).join('')}
             ${(state.serverFolders[acc.id] || [])
@@ -1346,7 +1370,7 @@ function renderEngineStatus() {
   const configured = active?.keyConfigured || s?.activeProvider === 'ollama';
   el.className = `engine-status ${configured ? 'on' : 'off'}`;
   el.innerHTML = `<span class="dot"></span><span class="engine-text">${
-    configured ? esc(`${s.activeProvider === 'ollama' ? 'Ollama' : s.activeProvider} · ${active.model}`) : '未配置模型 · 去设置'
+    configured ? esc(`${s.activeProvider === 'ollama' ? 'Ollama' : s.activeProvider} · ${active.model}`) : t('未配置模型 · 去设置')
   }</span>`;
 }
 
@@ -1556,7 +1580,8 @@ function renderList() {
     })
     .join('');
 
-  $('#list-meta').textContent = `${state.total} 个会话${state.listMode === 'semantic' ? ' · 模型检索' : ''}`;
+  $('#list-meta').textContent = t('{n} 个会话', { n: state.total }) +
+    (state.listMode === 'semantic' ? ` · ${t('模型检索')}` : '');
   syncSelectionUi();
 }
 
@@ -1588,7 +1613,7 @@ function renderBulkBar(count) {
   if (!bar) return;
   bar.hidden = count === 0;
   const label = bar.querySelector('.bulk-count');
-  if (label) label.textContent = `已选 ${count} 个会话`;
+  if (label) label.textContent = t('已选 {n} 个会话', { n: count });
   // 彻底删除 is offered only where the mail is already in 回收站.
   const purge = bar.querySelector('[data-bulk="purge"]');
   if (purge) purge.hidden = state.folder !== 'trash';
@@ -3250,7 +3275,7 @@ function composeTitleFor(mode) {
   if (mode === 'forward') return '转发';
   if (mode === 'reply-all') return '回复全部';
   if (mode === 'reply') return '回复';
-  return '新邮件';
+  return t('新邮件');
 }
 
 function placeCaretAtStart() {
@@ -4421,10 +4446,13 @@ function openSettings(tab = 'accounts') {
 }
 
 function closeSettings() {
+  editingShortcut = '';
   $('#settings-modal').hidden = true;
 }
 
 function renderSettings(tab) {
+  if (tab !== 'shortcuts') editingShortcut = '';
+  state.settingsTab = tab;
   $$('.settings-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   const body = $('#settings-body');
   if (tab === 'accounts') return renderAccountSettings(body);
@@ -4433,6 +4461,8 @@ function renderSettings(tab) {
   if (tab === 'voice') return renderVoiceSettings(body);
   if (tab === 'compose') return renderComposeSettings(body);
   if (tab === 'appearance') return renderAppearanceSettings(body);
+  if (tab === 'language') return renderLanguageSettings(body);
+  if (tab === 'shortcuts') return renderShortcutSettings(body);
   return renderAbout(body);
 }
 
@@ -4463,10 +4493,10 @@ function renderAccountSettings(body) {
   // omitted the field entirely — which is why the input always came back empty).
   const net = state.settings?.network || { mode: 'system', protocol: 'http', host: '', port: 0, username: '', password: '' };
   body.innerHTML = `
-    <h3>账号与协议</h3>
+    <h3>${t('账号与协议')}</h3>
     <p class="sub">密码与令牌只保存在本机的 data/settings.json（权限 0600），不经过任何中转服务器。</p>
 
-    <h4>已连接</h4>
+    <h4>${t('已连接')}</h4>
     ${state.accounts
       .map(
         (a) => `<div class="account-card">
@@ -4486,7 +4516,7 @@ function renderAccountSettings(body) {
       )
       .join('') || '<div class="notice">还没有账号。下面可以用 OAuth 或 IMAP 授权码登录。</div>'}
 
-    <h4>OAuth 一键登录</h4>
+    <h4>${t('OAuth 一键登录')}</h4>
     <p class="sub" style="margin-top:0">已内置可用的公开客户端通道（Thunderbird 的桌面端 Client ID），<strong>装好就能直接点下面的按钮登录</strong>，不需要先创建 Google Cloud 项目或 Azure 应用。想把邮件授权记在自己的应用名下时，再填下方的 Client ID 覆盖内置通道；凭据只存在本机 data/settings.json。</p>
     <div class="grid-2">
       <div class="field">
@@ -4536,7 +4566,7 @@ function renderAccountSettings(body) {
         链接里的 state 必须对应刚才那次登录（3 分钟内有效）；过期了请重新点一次登录。</div>
       </div>
     </details>
-    <h4>网络代理</h4>
+    <h4>${t('网络代理')}</h4>
     <p class="sub" style="margin-top:0">应用发出的全部连接（OAuth 换令牌、IMAP/POP3/SMTP 收发、AI、翻译）共用这里的代理。<strong>浏览器能打开授权页但应用一直失败</strong>，多半是代理没有跟上。保存立即生效，无需重启。</p>
     <div class="row-flex" style="gap:8px;margin:4px 0 8px">
       <select id="network-mode" style="max-width:180px">
@@ -4571,33 +4601,33 @@ function renderAccountSettings(body) {
           <div class="help">当前是浏览器演示模式，没有本地后端，OAuth 登录不可用；请通过桌面应用（Tauri）使用，届时回调为 <code>http://localhost:&lt;随机空闲端口&gt;/callback</code>（授权时自动监听）。</div>`}
     </div>
 
-    <h4>IMAP / POP3 / EWS 登录</h4>
+    <h4>${t('IMAP / POP3 / EWS 登录')}</h4>
     <div class="grid-2">
       <div class="field">
-        <label>服务商</label>
+        <label>${t('服务商')}</label>
         <select id="acc-provider">${state.providers
           .map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`)
           .join('')}</select>
       </div>
       <div class="field">
-        <label>邮箱地址</label>
+        <label>${t('邮箱地址')}</label>
         <div class="input-with-btn">
           <input id="acc-email" placeholder="you@your-domain.com" autocomplete="username" spellcheck="false">
-          <button class="mini-btn solid" data-acc-action="discover" title="按 autoconfig / SRV / Exchange / 常见主机名自动探测">自动检测</button>
+          <button class="mini-btn solid" data-acc-action="discover" title="autoconfig / SRV / Exchange">${t('自动检测')}</button>
         </div>
         <div class="help">填入任意自有域名邮箱，离开输入框就会自动探测服务器与端口。</div>
       </div>
     </div>
     <div class="discover-box" id="acc-discover" hidden></div>
     <div class="field">
-      <label>密码 / 授权码</label>
+      <label>${t('密码 / 授权码')}</label>
       <input id="acc-password" type="password" placeholder="163 / QQ 请用客户端授权码" autocomplete="current-password">
       <div class="help" id="acc-hint"></div>
     </div>
     <div class="grid-3">
-      <div class="field"><label>IMAP 服务器</label><input id="acc-imap-host" placeholder="imap.example.com"></div>
-      <div class="field"><label>端口</label><input id="acc-imap-port" placeholder="993" value="993"></div>
-      <div class="field"><label>收信协议</label>
+      <div class="field"><label>IMAP · ${t('服务器')}</label><input id="acc-imap-host" placeholder="imap.example.com"></div>
+      <div class="field"><label>${t('端口')}</label><input id="acc-imap-port" placeholder="993" value="993"></div>
+      <div class="field"><label>${t('收信协议')}</label>
         <select id="acc-transport">
           <option value="imap">IMAP</option>
           <option value="pop3">POP3</option>
@@ -4607,9 +4637,9 @@ function renderAccountSettings(body) {
       </div>
     </div>
     <div class="grid-3">
-      <div class="field"><label>POP3 服务器</label><input id="acc-pop3-host" placeholder="pop.example.com"></div>
-      <div class="field"><label>端口</label><input id="acc-pop3-port" placeholder="995" value="995"></div>
-      <div class="field"><label>POP3 加密</label>
+      <div class="field"><label>POP3 · ${t('服务器')}</label><input id="acc-pop3-host" placeholder="pop.example.com"></div>
+      <div class="field"><label>${t('端口')}</label><input id="acc-pop3-port" placeholder="995" value="995"></div>
+      <div class="field"><label>POP3 · ${t('加密')}</label>
         <select id="acc-pop3-secure">
           <option value="tls">SSL / TLS（995）</option>
           <option value="starttls">STARTTLS（110）</option>
@@ -4618,9 +4648,9 @@ function renderAccountSettings(body) {
       </div>
     </div>
     <div class="grid-3">
-      <div class="field"><label>SMTP 服务器</label><input id="acc-smtp-host" placeholder="smtp.example.com"></div>
-      <div class="field"><label>端口</label><input id="acc-smtp-port" placeholder="465" value="465"></div>
-      <div class="field"><label>SMTP 加密</label>
+      <div class="field"><label>SMTP · ${t('服务器')}</label><input id="acc-smtp-host" placeholder="smtp.example.com"></div>
+      <div class="field"><label>${t('端口')}</label><input id="acc-smtp-port" placeholder="465" value="465"></div>
+      <div class="field"><label>SMTP · ${t('加密')}</label>
         <select id="acc-smtp-secure">
           <option value="tls">SSL / TLS（465）</option>
           <option value="starttls">STARTTLS（587）</option>
@@ -4628,10 +4658,10 @@ function renderAccountSettings(body) {
         </select>
       </div>
     </div>
-    <div class="field"><label>EWS 地址</label><input id="acc-ews" placeholder="https://mail.corp.com/EWS/Exchange.asmx"></div>
-    <button class="btn-primary" data-acc-action="create">${icon('plus')}添加账号</button>
+    <div class="field"><label>${t('EWS 地址')}</label><input id="acc-ews" placeholder="https://mail.corp.com/EWS/Exchange.asmx"></div>
+    <button class="btn-primary" data-acc-action="create">${icon('plus')}${t('添加账号')}</button>
 
-    <h4>收信与同步</h4>
+    <h4>${t('收信与同步')}</h4>
     <label class="switch"><input type="checkbox" id="sync-idle" ${state.settings?.sync?.idle !== false ? 'checked' : ''}><span class="track"></span>
       <span><span class="label">实时收信（IMAP IDLE / EWS 流式推送）</span><span class="desc">IMAP 常驻一条 IDLE、Exchange 常驻一条 StreamingSubscription，新邮件到达立即刷新；服务器不支持时自动退回轮询</span></span></label>
     <label class="switch"><input type="checkbox" id="sync-mark-read" ${state.settings?.sync?.markReadOnOpen !== false ? 'checked' : ''}><span class="track"></span>
@@ -4641,7 +4671,7 @@ function renderAccountSettings(body) {
       <div class="field" style="display:flex;align-items:flex-end"><button class="btn-secondary" data-acc-action="save-sync">保存同步设置</button></div>
     </div>
 
-    <h4>协议支持情况</h4>
+    <h4>${t('协议支持情况')}</h4>
     <div class="protocol-grid">
       <span class="protocol">IMAP4rev1 + IDLE</span>
       <span class="protocol">SMTP (TLS / STARTTLS / 明文)</span>
@@ -4649,45 +4679,56 @@ function renderAccountSettings(body) {
       <span class="protocol">OAuth2 + PKCE</span>
       <span class="protocol">EWS (SOAP + 流式推送)</span>
       <span class="protocol ${mapiChip.cls}">${mapiChip.text}</span>
-      <span class="protocol off">MAPI/HTTP</span>
     </div>
     <div class="notice ${mapiChip.warn ? 'warn' : ''}" style="margin-top:12px">${icon('alert')}
       <span>${esc(state.capabilities?.mapiNote || '')}</span>
     </div>`;
 
   const providerSelect = $('#acc-provider');
+  let manualServers = false;
   const applyPreset = () => {
     const p = state.providers.find((x) => x.id === providerSelect.value);
     if (!p) return;
-    $('#acc-imap-host').value = p.imap?.host || '';
-    $('#acc-imap-port').value = p.imap?.port || '';
-    $('#acc-smtp-host').value = p.smtp?.host || '';
-    $('#acc-smtp-port').value = p.smtp?.port || '';
-    $('#acc-smtp-secure').value = p.smtp?.plain ? 'plain' : p.smtp?.secure === false ? 'starttls' : 'tls';
-    $('#acc-pop3-host').value = p.pop3?.host || '';
-    $('#acc-pop3-port').value = p.pop3?.port || 995;
-    $('#acc-pop3-secure').value = p.pop3?.secure === false ? 'starttls' : 'tls';
+    fillAccountServers(p);
     $('#acc-hint').textContent = p.hint || '';
     if (p.capabilities?.includes('ews') && !p.capabilities?.includes('imap')) $('#acc-transport').value = 'ews';
     else $('#acc-transport').value = 'imap';
   };
   providerSelect?.addEventListener('change', () => {
-    // A manual provider choice invalidates whatever auto-discovery produced.
-    state.discovery = null;
-    state.discoveryEmail = '';
-    $('#acc-discover').hidden = true;
+    resetDiscovery();
+    manualServers = providerSelect.value !== 'custom';
     applyPreset();
   });
+  resetDiscovery();
   applyPreset();
 
-  // Auto-discovery on blur, but never overwrite hosts the user already has
-  // (either typed by hand or filled in by a built-in preset).
+  for (const field of ['imap-host', 'imap-port', 'pop3-host', 'pop3-port', 'pop3-secure', 'smtp-host', 'smtp-port', 'smtp-secure', 'ews']) {
+    $(`#acc-${field}`).addEventListener('input', () => {
+      manualServers = true;
+      if (state.discovering) resetDiscovery();
+    });
+  }
+  $('#acc-transport').addEventListener('change', (event) => {
+    if (state.discovery) selectDiscoveredProtocol(event.target.value);
+  });
+
   const emailInput = $('#acc-email');
+  emailInput.addEventListener('input', () => {
+    const email = emailInput.value.trim();
+    if ((state.discovering && state.discovering !== email) ||
+        (state.discoveryEmail && state.discoveryEmail !== email)) {
+      if (state.discoveryEmail && !manualServers) {
+        fillAccountServers({});
+        $('#acc-hint').textContent = '';
+      }
+      resetDiscovery();
+    }
+  });
   emailInput?.addEventListener('blur', () => {
     const email = emailInput.value.trim();
-    const domain = email.split('@')[1] || '';
-    if (!domain.includes('.') || state.discoveryEmail === email) return;
-    if ($('#acc-imap-host').value.trim() || $('#acc-pop3-host').value.trim() || $('#acc-ews').value.trim()) return;
+    const domain = email.split('@').at(-1)?.toLowerCase();
+    if (manualServers || !domain?.includes('.') || state.discoveryEmail === email) return;
+    if (providerSelect.value === 'gmail' && ['gmail.com', 'googlemail.com'].includes(domain)) return;
     runDiscover({ auto: true });
   });
 }
@@ -4714,8 +4755,18 @@ function levelRow(level) {
   </div>`;
 }
 
+function resetDiscovery() {
+  state.discoverSeq += 1;
+  state.discovering = '';
+  state.discovery = null;
+  state.discoveryEmail = '';
+  state.discoveryPick = '';
+  $('#acc-discover').hidden = true;
+}
+
 async function runDiscover({ auto = false } = {}) {
-  const email = $('#acc-email')?.value.trim() || '';
+  const emailInput = $('#acc-email');
+  const email = emailInput?.value.trim() || '';
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
     if (!auto) toast('先填一个完整的邮箱地址，例如 you@your-domain.com', 'error');
     return;
@@ -4726,30 +4777,46 @@ async function runDiscover({ auto = false } = {}) {
   // request is dropped; a run for a *different* address supersedes the first and
   // only the latest result is allowed to paint.
   if (state.discovering === email) return;
-  const seq = (state.discoverSeq || 0) + 1;
-  state.discoverSeq = seq;
+  const seq = ++state.discoverSeq;
   state.discovering = email;
+  if (auto && $('#acc-provider').value === 'gmail') {
+    $('#acc-provider').value = 'custom';
+    fillAccountServers({});
+    $('#acc-hint').textContent = '';
+  }
 
   const box = $('#acc-discover');
+  const isCurrent = () => state.discoverSeq === seq && $('#acc-email') === emailInput &&
+    emailInput.value.trim() === email && !$('#settings-modal')?.hidden;
   box.hidden = false;
   box.innerHTML = `<div class="discover-loading"><span class="spinner"></span>正在探测 autoconfig → DNS SRV → Exchange → 常见主机名…（通常 1–3 秒）</div>`;
   try {
     const result = await api(`/discover?email=${encodeURIComponent(email)}`);
-    if (state.discoverSeq !== seq) return;
+    if (!isCurrent()) return;
+    const protocols = result.protocols || [];
+    const pick = protocols.includes('imap') ? 'imap' : protocols[0];
     state.discovery = result;
     state.discoveryEmail = email;
-    state.discoveryPick = (result.protocols || [])[0] || '';
+    state.discoveryPick = pick || '';
+    if (pick || result.smtp) {
+      $('#acc-provider').value = 'custom';
+      fillAccountServers(result);
+      if (pick) $('#acc-transport').value = pick;
+      $('#acc-hint').textContent = pick
+        ? '已填入探测到的服务器。请选择收信协议并填写密码 / 授权码。'
+        : '已填入 SMTP 服务器，请手动设置收信服务器。';
+    }
     renderDiscovery(result);
-    if ((result.protocols || []).length) {
-      toast(`已识别 ${result.protocols.map(protocolLabel).join(' / ')}，填好密码即可添加`, 'ok', 4200);
+    if (protocols.length) {
+      toast(`已识别 ${protocols.map(protocolLabel).join(' / ')}，请确认收信协议`, 'ok', 4200);
     } else {
       toast('没有自动识别到服务器，请手动填写', 'error', 6000);
     }
   } catch (err) {
-    if (state.discoverSeq !== seq) return;
+    if (!isCurrent()) return;
     box.innerHTML = `<div class="discover-head error">${icon('alert')} ${esc(err.message)}</div>`;
   } finally {
-    if (state.discovering === email) state.discovering = '';
+    if (state.discoverSeq === seq) state.discovering = '';
   }
 }
 
@@ -4762,13 +4829,12 @@ function renderDiscovery(result) {
   if (!protocols.length) {
     box.innerHTML = `
       <div class="discover-head error">${icon('alert')} 没有自动识别到收信服务器</div>
-      <div class="discover-summary">${esc(result.note || '请手动填写服务器地址，或确认域名已发布 autoconfig / SRV 记录。')}</div>
+      <div class="discover-summary">${result.smtp ? discoverySummary(result) : esc(result.note || '请手动填写服务器地址，或确认域名已发布 autoconfig / SRV 记录。')}</div>
       <details class="discover-details"><summary>探测过程</summary>${levels}</details>`;
     return;
   }
 
-  const pick = protocols.includes(state.discoveryPick) ? state.discoveryPick : protocols[0];
-  state.discoveryPick = pick;
+  const pick = state.discoveryPick;
   box.innerHTML = `
     <div class="discover-head">${icon('bolt')} 已自动识别
       <span class="discover-meta">来源 ${esc(sourceLabel(result.source))} · ${Number(result.elapsedMs) || 0} ms</span>
@@ -4778,8 +4844,6 @@ function renderDiscovery(result) {
     </div>
     <div class="discover-summary">${discoverySummary(result, pick)}</div>
     <details class="discover-details"><summary>探测过程（4 级）</summary>${levels}</details>`;
-
-  applyDiscovery(pick);
 }
 
 function discoverySummary(result, pick) {
@@ -4799,36 +4863,27 @@ function socketLabel(server) {
   return server.secure ? 'SSL / TLS' : 'STARTTLS';
 }
 
-function applyDiscovery(pick) {
-  const data = state.discovery;
-  if (!data) return;
-  const provider = $('#acc-provider');
-  // Switch to "custom" so the numbers we are about to fill in are authoritative;
-  // assigning `.value` programmatically does not fire `change`, so the preset
-  // handler will not overwrite them.
-  if (provider) provider.value = 'custom';
+function fillAccountServers(config) {
+  for (const key of ['imap', 'pop3', 'smtp']) {
+    const server = config[key];
+    $(`#acc-${key}-host`).value = server?.host || '';
+    $(`#acc-${key}-port`).value = server?.host ? server.port || '' : '';
+    if (key !== 'imap') {
+      $(`#acc-${key}-secure`).value = server?.plain ? 'plain' : server?.secure === false ? 'starttls' : 'tls';
+    }
+  }
+  $('#acc-ews').value = config.ews?.url || '';
+}
 
-  if (pick === 'imap' && data.imap) {
-    $('#acc-transport').value = 'imap';
-    $('#acc-imap-host').value = data.imap.host;
-    $('#acc-imap-port').value = data.imap.port;
-  }
-  if (pick === 'pop3' && data.pop3) {
-    $('#acc-transport').value = 'pop3';
-    $('#acc-pop3-host').value = data.pop3.host;
-    $('#acc-pop3-port').value = data.pop3.port;
-    $('#acc-pop3-secure').value = data.pop3.plain ? 'plain' : data.pop3.secure ? 'tls' : 'starttls';
-  }
-  if (pick === 'ews' && data.ews) {
-    $('#acc-transport').value = 'ews';
-    $('#acc-ews').value = data.ews.url;
-  }
-  if (data.smtp) {
-    $('#acc-smtp-host').value = data.smtp.host;
-    $('#acc-smtp-port').value = data.smtp.port;
-    $('#acc-smtp-secure').value = data.smtp.plain ? 'plain' : data.smtp.secure ? 'tls' : 'starttls';
-  }
-  $('#acc-hint').textContent = '服务器地址来自自动探测，只需要填密码 / 授权码即可添加。';
+function selectDiscoveredProtocol(pick) {
+  if (!state.discovery) return;
+  const box = $('#acc-discover');
+  const summary = box.querySelector('.discover-summary');
+  if (!state.discovery.protocols?.length || !summary) return;
+  state.discoveryPick = pick;
+  $('#acc-transport').value = pick;
+  box.querySelectorAll('[data-proto]').forEach((btn) => btn.classList.toggle('active', btn.dataset.proto === pick));
+  summary.innerHTML = discoverySummary(state.discovery, pick);
 }
 
 function renderModelSettings(body) {
@@ -4836,10 +4891,10 @@ function renderModelSettings(body) {
   const active = ai.providers[ai.activeProvider] || {};
   const meta = state.aiProviders.find((p) => p.id === ai.activeProvider) || {};
   body.innerHTML = `
-    <h3>AI 模型（BYOK）</h3>
+    <h3>${t('AI 模型（BYOK）')}</h3>
     <p class="sub">邮件只发送到你选择的服务商。填入自己的 Key，或接本地 Ollama，避免正文经过任何第三方中转。</p>
 
-    <h4>选择提供方</h4>
+    <h4>${t('选择提供方')}</h4>
     <div id="model-list">
       ${state.aiProviders
         .map(
@@ -4900,10 +4955,10 @@ function renderModelSettings(body) {
 function renderTranslationSettings(body) {
   const tr = state.settings.translation;
   body.innerHTML = `
-    <h3>翻译</h3>
+    <h3>${t('翻译')}</h3>
     <p class="sub">默认目标语言 ${esc(tr.targetLang)}。翻译只发送当前这封邮件，不发送整个线程。</p>
     <div class="grid-2">
-      <div class="field"><label>目标语言</label>
+      <div class="field"><label>${t('目标语言')}</label>
         <select id="tr-target">${[
           ['zh-CN', '简体中文'],
           ['zh-TW', '繁體中文'],
@@ -4970,13 +5025,13 @@ function renderVoiceSettings(body) {
     ['hi-IN', 'हिन्दी'],
   ];
   body.innerHTML = `
-    <h3>语音</h3>
+    <h3>${t('语音')}</h3>
     <p class="sub">朗读与听写都使用系统自带的语音引擎（Web Speech API），不经过任何服务器。</p>
     <div class="grid-2">
-      <div class="field"><label>朗读语言</label>
+      <div class="field"><label>${t('朗读语言')}</label>
         <select id="voice-lang">${langs.map(([v2, l]) => `<option value="${v2}" ${v.language === v2 ? 'selected' : ''}>${l}</option>`).join('')}</select>
       </div>
-      <div class="field"><label>听写语言</label>
+      <div class="field"><label>${t('听写语言')}</label>
         <select id="voice-dict">${langs.map(([v2, l]) => `<option value="${v2}" ${v.dictationLanguage === v2 ? 'selected' : ''}>${l}</option>`).join('')}</select>
       </div>
     </div>
@@ -4999,10 +5054,10 @@ function renderVoiceSettings(body) {
 function renderComposeSettings(body) {
   const cfg = state.settings?.compose || {};
   body.innerHTML = `
-    <h3>写信</h3>
+    <h3>${t('写信')}</h3>
     <p class="sub">这里的签名会以纯文本存进本机 settings.json，插入正文时逐行转成 HTML——粘进来的标签不会变成脚本。</p>
 
-    <h4>默认签名</h4>
+    <h4>${t('默认签名')}</h4>
     <div class="field">
       <label>签名档（纯文本，支持多行）</label>
       <textarea id="compose-signature" rows="5" placeholder="例：\n张三 / 产品部\nMailMuse · https://example.com">${esc(cfg.signature || '')}</textarea>
@@ -5030,7 +5085,7 @@ function renderComposeSettings(body) {
         </div>`
       : '<div class="notice">添加邮箱账号后可在此单独配置签名与别名。</div>'}
 
-    <h4>编辑器</h4>
+    <h4>${t('编辑器')}</h4>
     <label class="switch"><input type="checkbox" id="compose-format-bar" ${cfg.formatBar !== false ? 'checked' : ''}><span class="track"></span>
       <span><span class="label">默认展开富文本格式工具栏</span><span class="desc">也可以用写信窗口底部的 Aa 按钮随时开关，开关状态会记住</span></span></label>
     <div class="notice" style="margin-top:14px">${icon('spark')}
@@ -5042,26 +5097,26 @@ function renderAppearanceSettings(body) {
   const a = state.settings.appearance;
   const choice = a.theme || DEFAULT_THEME;
   body.innerHTML = `
-    <h3>外观</h3>
+    <h3>${t('外观')}</h3>
     <p class="sub">三栏布局：左侧文件夹、中间列表、右侧阅读窗格（宽屏下默认开启，列表工具栏右侧的按钮可随时切回单栏）。主面板保持干净的中性底色，只有侧边栏带一点主题色调。</p>
-    <h4>主题</h4>
+    <h4>${t('主题')}</h4>
     <div class="theme-grid" id="theme-grid">
       ${THEMES.map(
         (t) => `<button class="theme-option ${t.id === choice ? 'active' : ''}" data-theme-set="${t.id}" aria-checked="${t.id === choice}">
           <span class="theme-swatch" style="--sw-bg:linear-gradient(135deg,${t.bg} 55%,${t.rail});--sw-accent:${t.accent}"></span>
-          <span class="label"><b>${esc(t.label)}</b><i>${esc(t.note)}</i></span>
+          <span class="label"><b>${esc(themeLabel(t))}</b><i>${esc(themeNote(t))}</i></span>
         </button>`,
       ).join('')}
     </div>
     <h4>密度</h4>
     <div class="grid-2">
-      <div class="field"><label>列表密度</label>
+      <div class="field"><label>${t('列表密度')}</label>
         <select id="set-density">
           <option value="comfortable" ${a.density === 'comfortable' ? 'selected' : ''}>舒适</option>
           <option value="compact" ${a.density === 'compact' ? 'selected' : ''}>紧凑</option>
         </select>
       </div>
-      <div class="field"><label>阅读窗格</label>
+      <div class="field"><label>${t('阅读窗格')}</label>
         <select id="set-pane">
           <option value="right" ${a.readingPane !== 'off' ? 'selected' : ''}>三栏：列表与正文并排</option>
           <option value="off" ${a.readingPane === 'off' ? 'selected' : ''}>单栏：点击后进入正文</option>
@@ -5071,7 +5126,7 @@ function renderAppearanceSettings(body) {
     <div class="field"><label>字号缩放 ${a.fontScale || 1}×</label>
       <input id="set-scale" type="range" min="0.85" max="1.3" step="0.05" value="${a.fontScale || 1}">
     </div>
-    <h4>隐私</h4>
+    <h4>${t('隐私')}</h4>
     <div class="field"><label>邮件中的远程图片</label>
       <select id="set-remote-images">
         <option value="block" ${remoteImagesMode() === 'block' ? 'selected' : ''}>默认阻止（推荐）— 防追踪像素，需要时点击加载</option>
@@ -5079,24 +5134,111 @@ function renderAppearanceSettings(body) {
       </select>
       <p class="sub" style="margin:6px 0 0">阻止时，外链图片不会在打开邮件的瞬间向发件人服务器泄露 IP 和已读状态；阅读区顶部会出现「显示图片」横幅，已信任的发件人不受影响。发件人白名单保存在本机。</p>
     </div>
-    <button class="btn-primary" data-appearance-action="save">${icon('check')}保存</button>`;
+    <button class="btn-primary" data-appearance-action="save">${icon('check')}${t('保存')}</button>`;
+}
+
+let updateStaticLabels;
+let editingShortcut = '';
+let shortcutOverrides = {};
+try {
+  const saved = JSON.parse(localStorage.getItem('mailmuse.shortcuts') || '{}');
+  shortcutOverrides = Object.fromEntries(shortcuts
+    .filter(({ id }) => typeof saved?.[id] === 'string')
+    .map(({ id }) => [id, saved[id]]));
+} catch { /* Use the default bindings if storage is unavailable. */ }
+
+function applyLanguage(value) {
+  const language = setLanguage(value);
+  document.documentElement.lang = language;
+  updateStaticLabels?.();
+}
+
+function renderLanguageSettings(body) {
+  body.innerHTML = `
+    <h3>${t('语言')} / Language</h3>
+    <div class="field"><label for="ui-language">${t('界面语言')}</label>
+      <select id="ui-language">
+        ${Object.entries(languages).map(([id, label]) =>
+          `<option value="${id}" lang="${id}" ${id === currentLanguage() ? 'selected' : ''}>${label}</option>`
+        ).join('')}
+      </select>
+    </div>`;
+}
+
+function renderShortcutSettings(body) {
+  body.innerHTML = `
+    <h3>${t('快捷键')}</h3>
+    ${shortcuts.map((shortcut) => {
+      const { id, label } = shortcut;
+      const binding = shortcutBindings(shortcutOverrides, shortcut).filter(Boolean).join(' / ');
+      return `<div class="field">
+        <label>${t(label)}</label>
+        <div class="row-flex" style="gap:8px">
+          <button type="button" class="btn-secondary" data-shortcut-edit="${id}" aria-label="${t(label)}" aria-pressed="${editingShortcut === id}">
+            <kbd>${esc(editingShortcut === id ? t('按下新快捷键') : binding || t('已禁用'))}</kbd>
+          </button>
+          <button type="button" class="btn-secondary" data-shortcut-disable="${id}" ${binding ? '' : 'disabled'}>${t('禁用')}</button>
+        </div>
+      </div>`;
+    }).join('')}
+    <button type="button" class="btn-secondary" data-shortcut-reset>${t('恢复默认')}</button>`;
+}
+
+function updateShortcutHints() {
+  for (const [id, selector] of Object.entries({ compose: '#btn-compose', search: '#search', archive: '#btn-archive', trash: '#btn-trash', reply: '#btn-reply' })) {
+    const shortcut = shortcuts.find((item) => item.id === id);
+    const [key] = shortcutBindings(shortcutOverrides, shortcut);
+    $(selector).title = `${t(shortcut.label)}${key ? ` (${key})` : ''}`;
+    if (id === 'search') {
+      const hint = $('.search-kbd');
+      hint.textContent = key || '';
+      hint.hidden = !key;
+    }
+  }
+}
+
+function saveShortcutSettings(overrides) {
+  localStorage.setItem('mailmuse.shortcuts', JSON.stringify(overrides));
+  shortcutOverrides = overrides;
+  editingShortcut = '';
+  updateShortcutHints();
+  renderShortcutSettings($('#settings-body'));
+}
+
+function captureShortcut(event) {
+  const id = event.target.dataset.shortcutEdit;
+  if (!id || editingShortcut !== id || event.key === 'Tab') return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.isComposing || event.repeat) return;
+  if (event.key === 'Escape') {
+    editingShortcut = '';
+    renderShortcutSettings($('#settings-body'));
+  } else {
+    if (['Shift', 'Control', 'Alt', 'Meta'].includes(event.key)) return;
+    const key = shortcutKey(event);
+    if (!key || reservedShortcut(key)) return toast(t('此快捷键不可用'), 'error');
+    const conflict = shortcutConflict(shortcutOverrides, id, key);
+    if (conflict) return toast(`${t('快捷键已被占用')} · ${t(conflict.label)}`, 'error');
+    saveShortcutSettings({ ...shortcutOverrides, [id]: key });
+  }
+  $(`[data-shortcut-edit="${id}"]`)?.focus();
 }
 
 function renderAbout(body) {
   body.innerHTML = `
-    <h3>关于 MailMuse</h3>
+    <h3>${t('关于 MailMuse')}</h3>
     <p class="sub">本地优先的开源邮件客户端。Rust 后端 + 无构建步骤的前端，没有中转服务器，没有账号体系。</p>
     <div class="notice">${icon('bolt')}
       <span>版本 ${esc(state.version || '0.1.0')} · ${state.demo ? '演示模式（前端内置数据）' : '已连接本地 Rust 服务'}</span>
     </div>
-    <h4>协议与能力</h4>
+    <h4>${t('协议与能力')}</h4>
     <div class="protocol-grid">
       <span class="protocol">IMAP4rev1</span>
       <span class="protocol">SMTP</span>
       <span class="protocol">POP3</span>
       <span class="protocol">OAuth2 + PKCE</span>
       <span class="protocol">EWS</span>
-      <span class="protocol off">MAPI/HTTP</span>
       <span class="protocol">OpenAI</span>
       <span class="protocol">Claude</span>
       <span class="protocol">Gemini</span>
@@ -5111,15 +5253,7 @@ function renderAbout(body) {
       <li>邮件正文只在本地与你自己配置的模型之间流动，服务端不落盘第三方日志。</li>
       <li>AI 只读当前打开的线程；检索只发送主题与摘要等头部信息。</li>
       <li>线程归并基于 Message-ID / References，不依赖 Gmail 或 Exchange 的私有字段。</li>
-      <li>MAPI/HTTP 是二进制 RPC 协议，本项目不做，Exchange 走 EWS。</li>
     </ul>
-    <h4>快捷键</h4>
-    <div class="grid-2" style="font-size:13px;line-height:2">
-      <div><kbd>c</kbd> 写邮件 · <kbd>/</kbd> 搜索</div>
-      <div><kbd>j</kbd>/<kbd>k</kbd> 上下切换 · <kbd>Enter</kbd> 打开</div>
-      <div><kbd>r</kbd> 回复 · <kbd>e</kbd> 归档</div>
-      <div><kbd>#</kbd> 删除 · <kbd>Esc</kbd> 关闭</div>
-    </div>
     <p class="sub" style="margin-top:20px">MIT License · 代码结构：src/mail（协议）、src/ai（模型）、src/api.rs（路由）、web/（界面）</p>`;
 }
 
@@ -6101,6 +6235,7 @@ function bindEvents() {
   $('#settings-body').addEventListener('change', onSettingsChange);
   // 手动粘贴回调链接：回车即提交。输入框是动态渲染的，所以用事件委托。
   $('#settings-body').addEventListener('keydown', (event) => {
+    captureShortcut(event);
     if (event.key === 'Enter' && event.target.id === 'oauth-manual-url') {
       event.preventDefault();
       completeManualOauth();
@@ -6284,8 +6419,9 @@ function detectLang(text = '') {
 }
 
 function onGlobalKey(event) {
+  if (event.defaultPrevented || event.isComposing) return;
   const tag = (event.target.tagName || '').toLowerCase();
-  const typing = tag === 'input' || tag === 'textarea' || event.target.isContentEditable;
+  const typing = ['input', 'textarea', 'select'].includes(tag) || event.target.isContentEditable;
 
   if (event.key === 'Escape') {
     if (!$('#settings-modal').hidden) return closeSettings();
@@ -6302,37 +6438,43 @@ function onGlobalKey(event) {
     }
     if ($('#ai-panel') && !$('#ai-panel').hidden && !typing) return closeAiPanel();
   }
-  if (typing) return;
+  if (typing || !$('#settings-modal').hidden || !$('#compose').hidden ||
+      !$('#contacts-modal').hidden || !$('#hub-modal').hidden || !$('#lightbox').hidden) return;
+  if (event.target.closest('button, a, summary') && ['Enter', ' '].includes(event.key)) return;
+  const key = shortcutKey(event);
+  const action = shortcuts.find((shortcut) => key && shortcutBindings(shortcutOverrides, shortcut).includes(key))?.id;
+  if (event.repeat && !['next', 'previous'].includes(action)) return;
 
-  if (event.key === '/') {
+  if (action === 'search') {
     event.preventDefault();
     $('#search').focus();
     return;
   }
-  if (event.key === 'c') {
+  if (action === 'compose') {
     event.preventDefault();
     openCompose({ mode: 'new' });
     return;
   }
   if (!state.threads.length) return;
   const index = state.threads.findIndex((t) => t.id === state.activeId);
-  if (event.key === 'j' || event.key === 'ArrowDown') {
+  if (action) event.preventDefault();
+  if (action === 'next') {
     event.preventDefault();
     const next = state.threads[Math.min(state.threads.length - 1, index + 1)];
     if (next) openThread(next.id);
   }
-  if (event.key === 'k' || event.key === 'ArrowUp') {
+  if (action === 'previous') {
     event.preventDefault();
     const prev = state.threads[Math.max(0, index - 1)];
     if (prev) openThread(prev.id);
   }
-  if (event.key === 'Enter' && index >= 0) openThread(state.threads[index].id);
-  if (event.key === 'r' && state.thread) openCompose({ mode: 'reply', thread: state.thread });
-  if (event.key === 'e' && state.activeId) moveThread(state.activeId, 'archive');
-  if (event.key === '#' && state.activeId) moveThread(state.activeId, 'trash');
+  if (action === 'open' && index >= 0) openThread(state.threads[index].id);
+  if (action === 'reply' && state.thread) openCompose({ mode: 'reply', thread: state.thread });
+  if (action === 'archive' && state.activeId) moveThread(state.activeId, 'archive');
+  if (action === 'trash' && state.activeId) moveThread(state.activeId, 'trash');
   // Shift+Delete = 彻底删除, the convention every mail client uses. It only
   // fires for mail already in 已删除, so it can never skip the trash.
-  if (event.key === 'Delete' && event.shiftKey && state.activeId) {
+  if (key === 'Shift+Delete' && state.activeId) {
     event.preventDefault();
     purgeThreads([state.activeId]);
   }
@@ -6610,6 +6752,22 @@ async function saveAccountIdentity(accountId) {
 }
 
 function onSettingsClick(event) {
+  const edit = event.target.closest('[data-shortcut-edit]');
+  if (edit) {
+    editingShortcut = edit.dataset.shortcutEdit;
+    renderShortcutSettings($('#settings-body'));
+    $(`[data-shortcut-edit="${editingShortcut}"]`).focus();
+    return;
+  }
+  const disable = event.target.closest('[data-shortcut-disable]');
+  if (disable) {
+    saveShortcutSettings({ ...shortcutOverrides, [disable.dataset.shortcutDisable]: '' });
+    return;
+  }
+  if (event.target.closest('[data-shortcut-reset]')) {
+    saveShortcutSettings({});
+    return;
+  }
   const oauthBtn = event.target.closest('[data-oauth]');
   if (oauthBtn) {
     startOauth(oauthBtn.dataset.oauth);
@@ -6617,9 +6775,7 @@ function onSettingsClick(event) {
   }
   const protoTab = event.target.closest('[data-proto]');
   if (protoTab) {
-    state.discoveryPick = protoTab.dataset.proto;
-    $$('[data-proto]').forEach((btn) => btn.classList.toggle('active', btn === protoTab));
-    applyDiscovery(protoTab.dataset.proto);
+    selectDiscoveredProtocol(protoTab.dataset.proto);
     return;
   }
   const signSave = event.target.closest('[data-sign-save]');
@@ -6690,6 +6846,18 @@ async function handleComposeAction(action) {
 
 function onSettingsChange(event) {
   const id = event.target.id;
+  if (id === 'ui-language') {
+    applyLanguage(event.target.value);
+    localStorage.setItem('mailmuse.language', currentLanguage());
+    updateShortcutHints();
+    applyTheme(currentThemeChoice(), { persist: false, syncNative: false });
+    renderAccountTree();
+    renderEngineStatus();
+    renderList();
+    renderLanguageSettings($('#settings-body'));
+    $('#ui-language')?.focus();
+    return;
+  }
   if (id === 'set-scale') {
     applyFontScale(Number(event.target.value));
     const label = event.target.previousElementSibling;
