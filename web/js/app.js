@@ -5931,7 +5931,9 @@ function bindEvents() {
   $('#btn-settings').addEventListener('click', () => openSettings('accounts'));
   $('#btn-account').addEventListener('click', () => openSettings('accounts'));
   $('#btn-add-account').addEventListener('click', () => openSettings('accounts'));
-  $('#btn-compose').addEventListener('click', () => openCompose({ mode: 'new' }));
+  for (const selector of ['#btn-compose', '#btn-compose-floating']) {
+    $(selector).addEventListener('click', () => openCompose({ mode: 'new' }));
+  }
   $('#btn-demo').addEventListener('click', () => {
     location.search = '?demo=1';
   });

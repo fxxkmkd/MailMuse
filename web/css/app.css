@@ -602,6 +602,16 @@ a { color: var(--accent); }
 .compose-btn:active { transform: scale(.985); }
 .compose-btn svg { width: 17px; height: 17px; }
 
+.compose-fab {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 40;
+  margin: 0;
+  box-shadow: var(--shadow-md);
+}
+#compose:not([hidden]) + .compose-fab { display: none; }
+
 .rail-collapsed .compose-btn { padding: 0; width: 44px; height: 44px; justify-content: center; }
 .rail-collapsed .compose-btn span,
 .rail-collapsed .folder span,
@@ -866,6 +876,7 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
 .bulk-count { font-size: 12.5px; font-weight: 600; color: var(--text-2); margin-right: 4px; }
 
 .thread-list { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 4px 0 8px; }
+.mail:not(.three-pane) .thread-list { padding-bottom: 72px; }
 
 /* One list row = one floating card: no rules between rows, an 8px inset on
    either side, and a 10px rounded highlight only while hovered / selected. */
@@ -1308,7 +1319,7 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
 }
 .ai-tab:hover { background: var(--surface-2); }
 .ai-tab.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-.ai-panel-body { flex: 1; overflow-y: auto; padding: 16px; }
+.ai-panel-body { flex: 1; overflow-y: auto; padding: 16px 16px 72px; }
 
 .ai-loading { display: grid; gap: 8px; padding: 4px 0; }
 .ai-loading .line { height: 11px; border-radius: 6px; background: var(--surface-2); animation: pulse 1.3s ease-in-out infinite; }
@@ -2000,6 +2011,7 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
   .rail .folder { justify-content: center; padding: 0; }
   #btn-layout { display: none; }
   .mail, .mail.three-pane { grid-template-columns: minmax(0, 1fr); }
+  .mail .thread-list { padding-bottom: 72px; }
   .mail.three-pane .pane-resizer { display: none; }
   .mail.reading .list-pane, .mail.three-pane.reading .list-pane { display: none; }
   .mail.three-pane:not(.reading) .reader { display: none; }
