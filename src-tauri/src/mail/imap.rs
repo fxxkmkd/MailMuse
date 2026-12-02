@@ -356,13 +356,13 @@ fn imap_exchange(
 }
 
 pub(crate) fn open(acc: &Account, cred: &Credential) -> Result<Session, String> {
+    let user = auth_username(
+        &acc.email,
+        &acc.username,
+        matches!(cred, Credential::OAuth(_)),
+    )
+    .to_string();
     let client = connect(acc)?;
-
-    let user = if acc.username.is_empty() {
-        acc.email.clone()
-    } else {
-        acc.username.clone()
-    };
 
     let session = match cred {
         Credential::Password(password) => client
@@ -390,10 +390,10 @@ fn format_xoauth2_message(detail: &str) -> String {
     let lower = detail.to_ascii_lowercase();
     if lower.contains("user is authenticated but not connected") {
         return format!(
-            "XOAUTH2 认证失败（{detail}）：微软已验证令牌，但拒绝建立 IMAP 会话。\
-             请检查：① 登录 outlook.live.com 网页版「设置 → 邮件 → 转发和 IMAP」，确认已开启「允许设备和应用使用 IMAP」（若已开启，建议先关闭保存、等待几分钟后重新开启）；\
-             ② 检查微软账号安全中心的「最近活动」是否有登录拦截；\
-             ③ 关闭其他同时连接该邮箱的客户端以减少并发连接。"
+            "XOAUTH2 认证失败（{detail}）：微软接受了令牌，但没有建立邮箱会话。\
+             MailMuse 已使用账号邮箱作为 OAuth 登录标识。请确认该邮箱已启用 IMAP，且邮箱服务策略允许 IMAP。\
+             Outlook.com 可在网页版「设置 → 邮件 → 转发和 IMAP」检查 IMAP 开关；\
+             Microsoft 365 工作或学校邮箱需由管理员确认 IMAP 未被组织策略禁用。策略刚有变更时，请稍后重试。"
         );
     }
     if lower.contains("authenticationfailed") && lower.contains("invalid credentials") {
@@ -405,6 +405,14 @@ fn format_xoauth2_message(detail: &str) -> String {
         );
     }
     format!("XOAUTH2 认证失败: {detail}")
+}
+
+fn auth_username<'a>(email: &'a str, username: &'a str, oauth: bool) -> &'a str {
+    if oauth || username.is_empty() {
+        email
+    } else {
+        username
+    }
 }
 
 pub(crate) fn send_id(session: &mut Session) {
@@ -1314,10 +1322,27 @@ mod tests {
     #[test]
     fn outlook_not_connected_error_includes_actionable_hint() {
         let msg = format_xoauth2_message("No Response: User is authenticated but not connected.");
-        assert!(msg.contains("允许设备和应用使用 IMAP"));
-        assert!(msg.contains("outlook.live.com"));
+        assert!(msg.contains("IMAP 开关"));
+        assert!(msg.contains("管理员"));
+        assert!(!msg.contains("关闭其他同时连接"));
         let generic = format_xoauth2_message("Invalid credentials");
         assert_eq!(generic, "XOAUTH2 认证失败: Invalid credentials");
+    }
+
+    #[test]
+    fn oauth_uses_mailbox_email_as_imap_identity() {
+        assert_eq!(
+            auth_username("mailbox@example.com", "custom-user", true),
+            "mailbox@example.com"
+        );
+        assert_eq!(
+            auth_username("mailbox@example.com", "custom-user", false),
+            "custom-user"
+        );
+        assert_eq!(
+            auth_username("mailbox@example.com", "", false),
+            "mailbox@example.com"
+        );
     }
 
     fn entry(wire: &str, name: &str, role: &str) -> FolderEntry {

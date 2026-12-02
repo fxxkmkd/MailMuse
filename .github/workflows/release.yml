@@ -188,7 +188,7 @@ jobs:
 
             Both need the Microsoft Edge WebView2 runtime; the installers fetch it
             automatically if it is missing. Data lives in `%APPDATA%\MailMuse`.
-          releaseDraft: true
+          releaseDraft: false
           prerelease: false
           # No in-app updater is configured, so do not generate `latest.json`.
           # (May be flipped to `true` once tauri-plugin-updater is wired up.)

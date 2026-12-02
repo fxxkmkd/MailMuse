@@ -1138,7 +1138,31 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
 }
 .message-head .who { min-width: 0; flex: 1; }
 .message-head .who .name { font-weight: 600; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.message-head .who .name:has(.sender-address-toggle[aria-expanded="true"]) { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
 .message-head .who .meta { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sender-address-toggle {
+  padding: 0; border: 0; background: transparent; color: inherit; font: inherit;
+  cursor: pointer; text-align: left;
+}
+.sender-address-toggle:hover { color: var(--accent); }
+.sender-address { margin-left: 6px; color: var(--muted); font-size: 12px; font-weight: 400; }
+.message-details-toggle {
+  display: inline-grid; place-items: center; width: 20px; height: 20px;
+  margin-left: 4px; padding: 2px; border: 0; border-radius: 50%;
+  background: transparent; color: var(--muted); cursor: pointer; vertical-align: middle;
+}
+.message-details-toggle:hover, .message-details-toggle[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+.message-details-toggle svg { width: 14px; height: 14px; transition: transform .15s; }
+.message-details-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
+.message-details[hidden], .sender-address[hidden] { display: none; }
+.message-details {
+  display: grid; gap: 7px; padding: 12px 16px 14px 60px;
+  border-top: 1px solid var(--border); background: var(--surface);
+  color: var(--text-2); font-size: 12px; overflow-wrap: anywhere;
+}
+.message-details-row { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 10px; }
+.message-details-row > span { color: var(--muted); }
+.message-details-row > div { min-width: 0; }
 .message-head .date { font-size: 12px; color: var(--muted); white-space: nowrap; margin-left: auto; font-variant-numeric: tabular-nums; }
 .message-head .avatar { margin-left: 0; }
 /* One-line preview shown only while the card is folded; the full body takes

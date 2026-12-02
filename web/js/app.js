@@ -2027,7 +2027,31 @@ async function unsubscribeCurrent() {
 
 function messageCard(m, expanded, { blockRemote = false } = {}) {
   const fromMe = m.from?.email === currentAccount()?.email;
-  const toLine = (m.to || []).map((a) => a.name || a.email).join('、');
+  const recipients = [...(m.to || []), ...(m.cc || [])];
+  const accountEmail = currentAccount()?.email?.toLowerCase();
+  const sentToMe = !fromMe && recipients.some((address) => address.email?.toLowerCase() === accountEmail);
+  const recipientNames = (m.to || []).map((address) => address.name || address.email).filter(Boolean);
+  const recipientSummary = fromMe
+    ? recipientNames.join('、') || '收件人'
+    : sentToMe
+      ? '我'
+      : recipientNames.join('、') || '我';
+  const senderName = m.from?.name || m.from?.email || '未知发件人';
+  const addressList = (addresses) => (addresses || []).filter(Boolean).map((address) => {
+    const name = address.name?.trim();
+    const email = address.email?.trim();
+    if (!name) return esc(email || '未知地址');
+    return `${esc(name)}${email ? ` &lt;${esc(email)}&gt;` : ''}`;
+  }).join(', ') || '—';
+  const detailRows = [
+    ['发件人', addressList([m.from])],
+    m.reply_to?.email ? ['回复地址', addressList([m.reply_to])] : '',
+    ['收件人', addressList(m.to)],
+    m.cc?.length ? ['抄送', addressList(m.cc)] : '',
+    fromMe && m.bcc?.length ? ['密送', addressList(m.bcc)] : '',
+    ['日期', esc(fmtFull(m.date))],
+    ['主题', esc(m.subject || '（无主题）')],
+  ].filter(Boolean).map(([label, value]) => `<div class="message-details-row"><span>${label}</span><div>${value}</div></div>`).join('');
   const snippet = String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 160);
   // Address-book badge: a known sender shows their group (click to re-file), a
   // stranger offers a one-click "save" — the two actions the reader needs.
@@ -2051,14 +2075,15 @@ function messageCard(m, expanded, { blockRemote = false } = {}) {
     <header class="message-head">
       <span class="avatar" style="${avatarStyle(m.from?.email || '')}">${esc(initials(m.from?.name, m.from?.email))}</span>
       <div class="who">
-        <div class="name">${esc(m.from?.name || m.from?.email)}${fromMe ? '（我）' : ''}</div>
-        <div class="meta">发给 ${esc(toLine || '我')}</div>
+        <div class="name"><button class="sender-address-toggle" type="button" aria-expanded="false" title="显示发件人邮箱">${esc(senderName)}${fromMe ? '（我）' : ''}</button><span class="sender-address" hidden>${m.from?.email ? `&lt;${esc(m.from.email)}&gt;` : ''}</span></div>
+        <div class="meta"><span>发给 ${esc(recipientSummary)}</span><button class="message-details-toggle" type="button" aria-expanded="false" aria-label="显示邮件详细信息" title="显示详细信息">${icon('chevron')}</button></div>
       </div>
       ${contactChip}
       ${expanded || !snippet ? '' : `<span class="snippet">${esc(snippet)}</span>`}
       ${m.attachments?.length ? `<span class="attach-badge">${icon('attach')}</span>` : ''}
       <span class="date" title="${esc(fmtFull(m.date))}">${esc(fmtDate(m.date))}</span>
     </header>
+    <section class="message-details" hidden aria-label="邮件详细信息">${detailRows}</section>
     <div class="message-body">
       <div class="message-translation-control">
         <button class="mini-btn" data-msg-act="translate" data-id="${esc(m.id)}" data-translation-toggle="${esc(m.id)}">${icon('globe')}翻译</button>
@@ -6111,6 +6136,25 @@ function bindEvents() {
     const card = event.target.closest('.message-card');
     const head = event.target.closest('.message-head');
     if (head && card) {
+      const senderToggle = event.target.closest('.sender-address-toggle');
+      if (senderToggle) {
+        event.stopPropagation();
+        const address = $('.sender-address', senderToggle.parentElement);
+        const showAddress = address.hidden;
+        address.hidden = !showAddress;
+        senderToggle.setAttribute('aria-expanded', String(showAddress));
+        return;
+      }
+      const detailsToggle = event.target.closest('.message-details-toggle');
+      if (detailsToggle) {
+        event.stopPropagation();
+        const details = $('.message-details', card);
+        const showDetails = details.hidden;
+        details.hidden = !showDetails;
+        detailsToggle.setAttribute('aria-expanded', String(showDetails));
+        detailsToggle.setAttribute('aria-label', showDetails ? '隐藏邮件详细信息' : '显示邮件详细信息');
+        return;
+      }
       if (!event.target.closest('[data-msg-act]')) {
         const open = !card.classList.contains('expanded');
         card.classList.toggle('expanded', open);
