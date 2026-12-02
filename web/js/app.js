@@ -2016,7 +2016,7 @@ async function unsubscribeCurrent() {
     return;
   }
   // A mailto unsubscribe is just a message: pre-fill it and let the user send.
-  openCompose({ mode: 'new' });
+  if (!openCompose({ mode: 'new' })) return;
   chipsSet('to', [unsub.mailto]);
   chipsRender('to');
   $('#compose-subject').value = 'unsubscribe';
@@ -3301,15 +3301,20 @@ function placeCaretAtStart() {
 function syncComposeChrome() {
   const layer = $('#compose');
   const side = layer.dataset.mode === 'side';
+  const minimized = Boolean(state.compose?.minimized);
+  layer.classList.toggle('is-minimized', minimized);
+  $('#compose-card').setAttribute('aria-modal', String(!side && !minimized));
   const use = $('#compose-expand-icon use');
   if (use) use.setAttribute('href', side ? '#i-expand' : '#i-collapse');
   const btn = $('#btn-compose-expand');
-  if (btn) btn.title = side ? '切换到全屏弹窗' : '还原为侧边小窗';
+  if (btn) btn.title = side ? '放大写信窗口' : '还原为悬浮窗口';
+  const minimize = $('#btn-compose-min');
+  minimize.title = minimized ? '展开写信窗口' : '最小化';
+  minimize.setAttribute('aria-expanded', String(!minimized));
+  minimize.querySelector('use').setAttribute('href', minimized ? '#i-expand' : '#i-minus');
   const toggle = $('#btn-format-toggle');
   const bar = $('#compose-format');
   if (toggle && bar) toggle.setAttribute('aria-pressed', bar.hidden ? 'false' : 'true');
-  const card = $('#compose-card');
-  if (card) card.classList.toggle('minimized', Boolean(state.compose?.minimized));
 }
 
 /* ------------------------------------------------- multi-recipient inputs */
@@ -3549,15 +3554,19 @@ function bindChipField(field) {
   input.addEventListener('input', () => acUpdate(field));
 }
 
-function openCompose({ mode = 'new', thread = null } = {}) {
+function openCompose({ mode = 'new', thread = null, restoring = false } = {}) {
   const layer = $('#compose');
-  const card = $('#compose-card');
   const editor = composeEditor();
 
+  if (!layer.hidden && !restoring) {
+    state.compose.minimized = false;
+    syncComposeChrome();
+    editor.focus({ preventScroll: true });
+    if (mode !== 'new') toast('请先处理当前正在编辑的邮件');
+    return false;
+  }
   layer.hidden = false;
-  card.classList.remove('minimized');
-  // Remember the layout the user last chose; default is the centred modal.
-  layer.dataset.mode = state.compose?.layout === 'side' ? 'side' : 'modal';
+  layer.dataset.mode = 'side';
   closeComposePops();
   $('#compose-format').hidden = !formatBarPreferred();
   $('#compose-ai-hint').hidden = true;
@@ -3571,7 +3580,6 @@ function openCompose({ mode = 'new', thread = null } = {}) {
     mode,
     thread,
     files: [],
-    layout: layer.dataset.mode,
     minimized: false,
     quoteHtml,
     signatureHtml: sig.trim() ? signatureHtml(sig) : '',
@@ -3629,6 +3637,7 @@ function openCompose({ mode = 'new', thread = null } = {}) {
   renderComposeFiles();
   syncComposeChrome();
   setTimeout(placeCaretAtStart, 60);
+  return true;
 }
 
 /** Closing keeps the text around: an accidental close should not lose a draft. */
@@ -3742,7 +3751,7 @@ function composeSnapshot() {
 }
 
 function restoreCompose(snap) {
-  openCompose({ mode: snap.mode, thread: snap.thread });
+  openCompose({ mode: snap.mode, thread: snap.thread, restoring: true });
   chipsSet('to', snap.to);
   chipsSet('cc', snap.cc);
   chipsSet('bcc', snap.bcc);
@@ -4257,15 +4266,13 @@ function bindComposeEvents() {
   $('#btn-compose-close').addEventListener('click', closeCompose);
   $('#btn-compose-min').addEventListener('click', () => {
     state.compose.minimized = !state.compose?.minimized;
-    card.classList.toggle('minimized', Boolean(state.compose.minimized));
+    syncComposeChrome();
     if (state.compose.minimized) closeComposePops();
   });
   $('#btn-compose-expand').addEventListener('click', () => {
     const side = layer.dataset.mode === 'side';
     layer.dataset.mode = side ? 'modal' : 'side';
-    state.compose.layout = layer.dataset.mode;
     state.compose.minimized = false;
-    card.classList.remove('minimized');
     syncComposeChrome();
   });
 
@@ -4456,6 +4463,7 @@ function renderSettings(tab) {
   $$('.settings-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   const body = $('#settings-body');
   if (tab === 'accounts') return renderAccountSettings(body);
+  if (tab === 'notifications') return renderNotificationSettings(body);
   if (tab === 'models') return renderModelSettings(body);
   if (tab === 'translation') return renderTranslationSettings(body);
   if (tab === 'voice') return renderVoiceSettings(body);
@@ -4464,6 +4472,16 @@ function renderSettings(tab) {
   if (tab === 'language') return renderLanguageSettings(body);
   if (tab === 'shortcuts') return renderShortcutSettings(body);
   return renderAbout(body);
+}
+
+function renderNotificationSettings(body) {
+  body.innerHTML = `
+    <h3>${t('通知')}</h3>
+    <label class="switch">
+      <input type="checkbox" id="notification-new-mail-sound" ${state.settings?.sync?.newMailSound !== false ? 'checked' : ''}>
+      <span class="track"></span>
+      <span><span class="label">${t('新邮件提示音')}</span><span class="desc">${t('关闭声音后，仍会显示桌面通知。')}</span></span>
+    </label>`;
 }
 
 function renderAccountSettings(body) {
@@ -6667,7 +6685,7 @@ async function onAiPanelClick(event) {
   if (action === 'use-draft') {
     const draft = state.ai.draft;
     if (!draft) return;
-    openCompose({ mode: 'reply', thread: state.thread });
+    if (!openCompose({ mode: 'reply', thread: state.thread })) return;
     const editor = composeEditor();
     const paragraphs = String(draft.body || '')
       .replace(/\r\n/g, '\n')
@@ -6875,6 +6893,14 @@ async function handleComposeAction(action) {
 
 function onSettingsChange(event) {
   const id = event.target.id;
+  if (id === 'notification-new-mail-sound') {
+    const input = event.target;
+    input.disabled = true;
+    saveSettings({ sync: { ...state.settings.sync, newMailSound: input.checked } })
+      .catch(() => { input.checked = state.settings?.sync?.newMailSound !== false; })
+      .finally(() => { input.disabled = false; });
+    return;
+  }
   if (id === 'ui-language') {
     applyLanguage(event.target.value);
     localStorage.setItem('mailmuse.language', currentLanguage());

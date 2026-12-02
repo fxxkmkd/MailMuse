@@ -627,7 +627,7 @@ const settings = {
     keys: { google: { configured: false, hint: null }, microsoft: { configured: false, hint: null }, microsoftRegion: '', deepl: { configured: false, hint: null }, libretranslateUrl: 'http://localhost:5000' },
   },
   voice: { language: 'zh-CN', rate: 1, pitch: 1, autoSpeak: false, dictationLanguage: 'zh-CN' },
-  sync: { initialLimit: 120, markReadOnOpen: true, fetchHtml: true },
+  sync: { initialLimit: 120, markReadOnOpen: true, fetchHtml: true, newMailSound: true },
   compose: { signature: '', formatBar: true },
   // Same shape as the Rust `public_view` network block (mode/protocol/host/
   // port/username/password). Demo mode never dials a proxy but the settings

@@ -278,7 +278,25 @@ async fn forward_event(app: &AppHandle, value: &Value) {
                 if read > 0 {
                     body.push_str(&format!("（{read} 封同步时已读）"));
                 }
-                let _ = app.notification().builder().title(title).body(body).show();
+                let notification = app.notification().builder().title(title).body(body);
+                // The Windows backend emits a silent toast unless a sound is supplied.
+                #[cfg(target_os = "windows")]
+                let notification = {
+                    let state = app.state::<std::sync::Arc<AppState>>();
+                    let enabled = state
+                        .settings
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get()
+                        .sync
+                        .new_mail_sound;
+                    if enabled {
+                        notification.sound("Mail")
+                    } else {
+                        notification
+                    }
+                };
+                let _ = notification.show();
             }
         }
     }

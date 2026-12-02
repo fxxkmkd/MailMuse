@@ -252,18 +252,18 @@
   </main>
 </div>
 
-<!-- compose: centred modal by default, dockable to the side, minimisable -->
-<div class="compose-layer" id="compose" data-mode="modal" hidden>
-  <div class="compose-card" id="compose-card">
+<div class="compose-layer" id="compose" data-mode="side" hidden>
+  <div class="compose-card" id="compose-card" role="dialog" aria-labelledby="compose-title">
     <header class="compose-head">
       <span class="compose-title" id="compose-title">新邮件</span>
       <div class="compose-head-actions">
-        <button class="icon-btn sm" id="btn-compose-min" title="最小化"><svg><use href="#i-minus"/></svg></button>
-        <button class="icon-btn sm" id="btn-compose-expand" title="切换全屏 / 侧边窗口"><svg id="compose-expand-icon"><use href="#i-collapse"/></svg></button>
+        <button class="icon-btn sm" id="btn-compose-min" title="最小化" aria-expanded="true"><svg><use href="#i-minus"/></svg></button>
+        <button class="icon-btn sm" id="btn-compose-expand" title="放大写信窗口"><svg id="compose-expand-icon"><use href="#i-expand"/></svg></button>
         <button class="icon-btn sm" id="btn-compose-close" title="关闭"><svg><use href="#i-close"/></svg></button>
       </div>
     </header>
 
+    <div class="compose-content">
     <div class="compose-fields">
       <div class="compose-field">
         <label for="compose-to">收件人</label>
@@ -336,6 +336,7 @@
 
     <div class="compose-files" id="compose-files" hidden></div>
     <div class="compose-ai-hint" id="compose-ai-hint" hidden></div>
+    </div>
 
     <footer class="compose-foot">
       <div class="send-split">
@@ -423,6 +424,7 @@
     <aside class="settings-nav">
       <h2>设置</h2>
       <button class="settings-tab active" data-tab="accounts">账号与协议</button>
+      <button class="settings-tab" data-tab="notifications">通知</button>
       <button class="settings-tab" data-tab="models">AI 模型（BYOK）</button>
       <button class="settings-tab" data-tab="translation">翻译</button>
       <button class="settings-tab" data-tab="voice">语音</button>

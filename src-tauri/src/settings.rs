@@ -200,6 +200,7 @@ pub struct SyncSettings {
     pub initial_limit: u32,
     pub mark_read_on_open: bool,
     pub fetch_html: bool,
+    pub new_mail_sound: bool,
     /// Hold an IDLE connection so new mail shows up without polling.
     pub idle: bool,
 }
@@ -212,6 +213,7 @@ impl Default for SyncSettings {
             initial_limit: 300,
             mark_read_on_open: true,
             fetch_html: true,
+            new_mail_sound: true,
             idle: true,
         }
     }
@@ -669,5 +671,21 @@ mod tests {
         let back = serde_json::to_value(&settings).expect("serialise");
         assert_eq!(back["network"]["password"], "s3cret");
         assert_eq!(back["network"]["mode"], "custom");
+    }
+
+    #[test]
+    fn new_mail_sound_defaults_on_and_preserves_an_explicit_off_setting() {
+        let previous: Settings =
+            serde_json::from_value(json!({ "sync": { "idle": false } })).unwrap();
+        assert!(previous.sync.new_mail_sound);
+
+        let current: Settings =
+            serde_json::from_value(json!({ "sync": { "newMailSound": false } })).unwrap();
+        assert!(!current.sync.new_mail_sound);
+        let store = SettingsStore {
+            path: std::path::PathBuf::from("unused.json"),
+            current,
+        };
+        assert_eq!(store.public_view()["sync"]["newMailSound"], false);
     }
 }
