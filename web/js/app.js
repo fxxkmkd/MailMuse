@@ -677,7 +677,7 @@ async function init() {
   const aiParam = new URLSearchParams(location.search).get('ai');
   // Wide screens land on the first thread anyway; a deep link forces the reading
   // pane open even on narrow screens, where the list would otherwise stay alone.
-  if (state.threads.length && (window.innerWidth > 1080 || aiParam)) {
+  if (!state.activeId && state.threads.length && (window.innerWidth > 1080 || aiParam)) {
     await openThread(state.threads[0].id, { silent: true });
   }
   if (aiParam) openAiPanel(['tasks', 'draft'].includes(aiParam) ? aiParam : 'summary');
@@ -744,17 +744,6 @@ function startEvents() {
         const who = payload.accountEmail || payload.accountId || '';
         toast(`${who ? `${who} · ` : ''}收到 ${payload.newMessages} 封新邮件`, 'ok', 4200);
 
-        // Badge for exactly the account that received mail; a full census
-        // follows so the number converges on the truth (reads on other
-        // devices, moves…).
-        if (payload.accountId) {
-          state.unreadByAccount[payload.accountId] =
-            (state.unreadByAccount[payload.accountId] || 0) + payload.newMessages;
-        }
-        renderAccountTree();
-        renderViews();
-        refreshUnreadCounts();
-
         // Only reload the list when the event actually belongs to what the
         // user is looking at: the unified view, that account's view, or an
         // event that does not name an account at all (older publishers).
@@ -763,6 +752,7 @@ function startEvents() {
         const belongsHere =
           state.accountId === null || !payload.accountId || state.accountId === payload.accountId;
         if (belongsHere) loadThreads({ silent: true });
+        refreshUnreadCountsSoon(150);
         setLiveBadge(true);
       })
       .then((unlisten) => {
@@ -968,6 +958,55 @@ window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () 
 /* ------------------------------------------------------------ pane layout */
 
 const PANE_KEY = 'mailmuse.pane';
+const LIST_WIDTH_KEY = 'mailmuse.listWidth';
+
+function bindPaneResizer() {
+  const mail = $('#mail');
+  const handle = $('#pane-resizer');
+  const list = $('#list-pane');
+  const saved = Number(localStorage.getItem(LIST_WIDTH_KEY));
+  if (saved > 0) mail.style.setProperty('--preferred-list-w', `${saved}px`);
+
+  function updateValues() {
+    if (!handle.offsetWidth) return;
+    handle.setAttribute('aria-valuemin', '240');
+    handle.setAttribute('aria-valuemax', String(Math.max(240, mail.clientWidth - 368)));
+    handle.setAttribute('aria-valuenow', String(list.offsetWidth));
+    fitEmailFrames($('#reader'));
+  }
+
+  function setWidth(width) {
+    const next = Math.round(Math.max(240, Math.min(width, mail.clientWidth - 368)));
+    mail.style.setProperty('--preferred-list-w', `${next}px`);
+    localStorage.setItem(LIST_WIDTH_KEY, String(next));
+    updateValues();
+  }
+
+  let offset = 0;
+  handle.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    offset = event.clientX - handle.getBoundingClientRect().left;
+    handle.setPointerCapture(event.pointerId);
+    handle.focus();
+  });
+  handle.addEventListener('pointermove', (event) => {
+    if (handle.hasPointerCapture(event.pointerId)) {
+      setWidth(event.clientX - mail.getBoundingClientRect().left - offset);
+    }
+  });
+  handle.addEventListener('keydown', (event) => {
+    const width = {
+      ArrowLeft: list.offsetWidth - 24,
+      ArrowRight: list.offsetWidth + 24,
+      Home: 240,
+      End: mail.clientWidth - 368,
+    }[event.key];
+    if (width === undefined) return;
+    event.preventDefault();
+    setWidth(width);
+  });
+  new ResizeObserver(updateValues).observe(list);
+}
 
 /**
  * Three-pane (list and reading pane side by side) is the default on wide
@@ -1460,10 +1499,8 @@ function renderList() {
             <span class="sender">${esc(sender)}${esc(others)}</span>
             ${t.messageCount > 1 ? `<span class="thread-count">${t.messageCount}</span>` : ''}
           </div>
-          <div class="row-line2">
-            <span class="subject">${esc(t.subject)}</span>
-            <span class="preview">${esc(t.snippet)}</span>
-          </div>
+          <span class="subject" title="${esc(t.subject)}">${esc(t.subject)}</span>
+          ${t.snippet ? `<span class="preview">${esc(t.snippet)}</span>` : ''}
         </div>
         <div class="row-side">
           ${t.otp ? `<button class="row-otp" data-copy-otp="${esc(t.otp)}" title="复制验证码 ${esc(t.otp)}">复制：${esc(t.otp)}</button>` : ''}
@@ -1631,8 +1668,11 @@ async function runBulkAction(action, anchor = null) {
   if (failed) toast(`${failed} 个会话操作失败`, 'error', 6000);
 }
 
+let threadRequest = 0;
+
 async function openThread(id, { silent = false } = {}) {
   if (!id) return;
+  const request = ++threadRequest;
   state.activeId = id;
   $('#mail').classList.add('reading');
   $('#reader').hidden = false;
@@ -1643,6 +1683,7 @@ async function openThread(id, { silent = false } = {}) {
 
   try {
     const thread = await api('/mail/thread', { query: { accountId: state.accountId || undefined, id } });
+    if (request !== threadRequest || state.activeId !== id) return;
     state.thread = thread;
     state.translation = null;
     state.ai = { summary: null, tasks: null, draft: null, loading: false, threadId: id, tab: state.aiTab };
@@ -1657,11 +1698,13 @@ async function openThread(id, { silent = false } = {}) {
       await markSeen(unreadIds, true, { quiet: true });
       renderList();
     }
+    if (request !== threadRequest || state.activeId !== id) return;
     if (state.settings?.ai?.features?.autoSummary && isAiConfigured() && !state.demo) {
       const panel = $('#ai-panel');
       if (!panel.hidden) loadSummary({ quiet: true });
     }
   } catch (err) {
+    if (request !== threadRequest || state.activeId !== id) return;
     toast(err.message, 'error');
   }
 }
@@ -1686,6 +1729,12 @@ function renderThread() {
   const purgeBtn = $('#btn-purge');
   if (purgeBtn) purgeBtn.hidden = !inTrash;
   const count = t.messages.length;
+  const messages = $('#thread-messages');
+  const sameThread = messages.dataset.threadId === t.id;
+  const historyOpen = sameThread && $('#thread-history')?.open;
+  messages.dataset.threadId = t.id;
+  $('#reader-more').open = false;
+  $('#btn-translate').innerHTML = `${icon('globe')}翻译`;
   const labels = [
     ...(t.labels || []).map((l) => `<span class="tag">${esc(l)}</span>`),
     ...(state.demo ? ['<span class="tag demo">演示数据</span>'] : []),
@@ -1719,12 +1768,18 @@ function renderThread() {
     toolsHost.innerHTML = tools.join('');
   }
 
-  $('#thread-messages').innerHTML = t.messages
-    .map((m, index) => {
-      const expanded = index === t.messages.length - 1 || t.messages.length === 1;
-      return messageCard(m, expanded, { blockRemote: shouldBlockRemoteImages(m.from?.email) });
-    })
-    .join('');
+  pendingQuotes.clear();
+  const renderCard = (m, expanded) =>
+    messageCard(m, expanded, { blockRemote: shouldBlockRemoteImages(m.from?.email) });
+  const historyCount = count - 1;
+  const history = historyCount > 0
+    ? `<details class="thread-history" id="thread-history"${historyOpen ? ' open' : ''}>
+        <summary>${icon('chevron')}<span class="history-closed">展开前 ${historyCount} 封邮件</span><span class="history-open">收起前 ${historyCount} 封邮件</span></summary>
+        <div class="thread-history-cards">${t.messages.slice(0, -1).map((m) => renderCard(m, false)).join('')}</div>
+      </details>`
+    : '';
+  messages.innerHTML = history + (lastMsg ? renderCard(lastMsg, true) : '');
+  if (!sameThread) $('#reader-scroll').scrollTop = 0;
 
   // Privacy banner: shown when the message bodies actually contained remote
   // images that were blocked. Clicking「显示图片」restores them all;「始终信任
@@ -1946,11 +2001,13 @@ function messageCard(m, expanded, { blockRemote = false } = {}) {
       <span class="date" title="${esc(fmtFull(m.date))}">${esc(fmtDate(m.date))}</span>
     </header>
     <div class="message-body">
+      <div class="message-translation-control">
+        <button class="mini-btn" data-msg-act="translate" data-id="${esc(m.id)}" data-translation-toggle="${esc(m.id)}">${icon('globe')}翻译</button>
+      </div>
       <div class="message-original" data-original-for="${esc(m.id)}">${body}${split ? quoteToggleHtml(m.id) : ''}</div>
       <div class="translated-block" data-translation-for="${esc(m.id)}" hidden></div>
       ${m.attachments?.length ? `<div class="attachments">${m.attachments.map((a, i) => attachmentChip(a, m.id, i)).join('')}</div>` : ''}
       <div class="msg-ai-row">
-        <button class="mini-btn" data-msg-act="translate" data-id="${esc(m.id)}" data-translation-toggle="${esc(m.id)}">${icon('globe')}翻译</button>
         <button class="mini-btn" data-msg-act="speak" data-id="${esc(m.id)}">${icon('speaker')}朗读</button>
         <button class="mini-btn" data-msg-act="reply" data-id="${esc(m.id)}">${icon('reply')}回复</button>
       </div>
@@ -2780,7 +2837,7 @@ function setEmailTranslationMode(frame, translated) {
   fitEmailFrame(frame);
 }
 
-async function translateHtmlMessage(frame, block, toggle, target, provider) {
+async function translateHtmlMessage(frame, block, target, provider) {
   if (!frame._translationNodes) {
     const doc = frame.contentDocument;
     if (!doc?.body) throw new Error('邮件正文尚未加载完成，请稍后重试');
@@ -2808,48 +2865,48 @@ async function translateHtmlMessage(frame, block, toggle, target, provider) {
   setEmailTranslationMode(frame, showTranslation);
   block.hidden = false;
   block.innerHTML = `<div class="label">${icon('globe')}${esc(frame._translationProvider)} · ${showTranslation ? '已翻译' : '原文'}</div>`;
-  if (toggle) toggle.innerHTML = `${icon('globe')}${showTranslation ? '显示原文' : '显示译文'}`;
+  return showTranslation ? '显示原文' : '显示译文';
 }
 
 async function translateMessage(messageId) {
   const block = $(`[data-translation-for="${CSS.escape(messageId)}"]`);
   const original = $(`[data-original-for="${CSS.escape(messageId)}"]`);
   const toggle = $(`[data-translation-toggle="${CSS.escape(messageId)}"]`);
-  if (!block || !original) return;
+  if (!block || !original || !toggle || toggle.disabled) return;
+  const toolbar = state.thread?.messages.at(-1)?.id === messageId ? $('#btn-translate') : null;
+  const setLabel = (label) => {
+    const html = `${icon('globe')}${label}`;
+    toggle.innerHTML = html;
+    if (toolbar && toggle.isConnected) toolbar.innerHTML = html;
+  };
   const frame = $(`[data-msg-frame="${CSS.escape(messageId)}"]`);
   const target = state.settings?.translation?.targetLang || 'zh-CN';
   const provider = state.settings?.translation?.provider || 'edge-free';
   if (frame) {
-    if (toggle?.disabled) return;
-    if (toggle) toggle.disabled = true;
+    toggle.disabled = true;
+    if (!frame._translationNodes) setLabel('翻译中…');
     try {
-      await translateHtmlMessage(frame, block, toggle, target, provider);
+      setLabel(await translateHtmlMessage(frame, block, target, provider));
     } catch (err) {
       block.hidden = false;
       block.innerHTML = `<div class="label">${icon('alert')}${esc(err.message)}</div>`;
-      if (toggle) toggle.innerHTML = `${icon('globe')}翻译`;
+      setLabel('翻译');
     } finally {
-      if (toggle) toggle.disabled = false;
+      toggle.disabled = false;
     }
     return;
   }
-  if (!block.hidden) {
-    block.hidden = true;
-    original.hidden = false;
-    if (toggle) toggle.innerHTML = `${icon('globe')}翻译`;
-    return;
-  }
   if (block.dataset.translated === 'true') {
-    original.hidden = true;
-    block.hidden = false;
-    if (toggle) toggle.innerHTML = `${icon('globe')}显示原文`;
+    block.hidden = !block.hidden;
+    original.hidden = !block.hidden;
+    setLabel(block.hidden ? '显示译文' : '显示原文');
     return;
   }
   const message = state.thread?.messages.find((m) => m.id === messageId);
   if (!message) return;
   block.hidden = false;
-  original.hidden = true;
-  if (toggle) toggle.innerHTML = `${icon('globe')}显示原文`;
+  toggle.disabled = true;
+  setLabel('翻译中…');
   block.innerHTML = `<div class="label">${icon('globe')}正在翻译…</div>`;
   try {
     const data = await translateText(
@@ -2865,10 +2922,13 @@ async function translateMessage(messageId) {
       data.detected ? ` · 检测到 ${esc(data.detected)}` : ''
     }${fallback}${data.demo ? ' · 演示' : ''}</div><div class="body">${translatedHtml}</div>`;
     block.dataset.translated = 'true';
+    original.hidden = true;
+    setLabel('显示原文');
   } catch (err) {
     block.innerHTML = `<div class="label">${icon('alert')}${esc(err.message)}</div>`;
-    original.hidden = false;
-    if (toggle) toggle.innerHTML = `${icon('globe')}翻译`;
+    setLabel('翻译');
+  } finally {
+    toggle.disabled = false;
   }
 }
 
@@ -5631,6 +5691,7 @@ function bindEvents() {
     localStorage.setItem('mailmuse.rail', app.classList.contains('rail-collapsed') ? 'collapsed' : 'expanded');
   });
   $('#btn-layout').addEventListener('click', togglePaneLayout);
+  bindPaneResizer();
 
   // The topbar button opens the palette; the palette itself is delegated below
   // so a re-render never leaves a dead listener behind.
@@ -5905,7 +5966,27 @@ function bindEvents() {
 
   $('#btn-translate').addEventListener('click', () => {
     const last = state.thread?.messages.at(-1);
-    if (last) translateMessage(last.id);
+    if (last) {
+      const toggle = $(`[data-translation-toggle="${CSS.escape(last.id)}"]`);
+      const card = toggle?.closest('.message-card');
+      card?.classList.add('expanded');
+      if (card) requestAnimationFrame(() => fitEmailFrames(card));
+      translateMessage(last.id);
+    }
+  });
+  const readerMore = $('#reader-more');
+  readerMore.addEventListener('click', (event) => {
+    if (event.target.closest('button')) readerMore.open = false;
+  });
+  document.addEventListener('click', (event) => {
+    if (!readerMore.contains(event.target)) readerMore.open = false;
+  });
+  readerMore.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && readerMore.open) {
+      event.stopPropagation();
+      readerMore.open = false;
+      readerMore.querySelector('summary').focus();
+    }
   });
 
   $('#btn-speak').addEventListener('click', () => {

@@ -1018,6 +1018,13 @@ export const DEMO = {
       }),
 
       translate: ({ body }) => {
+        if (Array.isArray(body?.texts)) {
+          return {
+            texts: body.texts.map((text) => `〔演示译文〕${text}`),
+            providerLabel: 'Microsoft Edge 翻译（演示）',
+            demo: true,
+          };
+        }
         const id = body?.threadId || 'demo-launch';
         const text = TRANSLATION[id] || '演示模式：启动 Rust 后端并配置翻译服务后，这里会显示真实译文。';
         return { text, provider: 'edge-free', providerLabel: 'Microsoft Edge 翻译（演示）', target: body?.target || 'zh-CN', detected: 'en', skipped: false, demo: true };

@@ -1451,6 +1451,7 @@ pub async fn delete_account(
     // Pending folder writes for this account have no mailbox to land in.
     state.moves.clear(&id);
     accounts::remove(&state, &id)?;
+    let _ = state.events.send(json!({ "type": "inbox_changed" }));
     Ok(json!({ "ok": true }))
 }
 
@@ -1536,7 +1537,7 @@ pub async fn sync_account_cmd(
     let report = sync::sync_account(state.inner().clone(), &id, None).await?;
     // Manual syncs share the notification/badge path: mail that arrived since
     // the last poll pops the same toast and updates the tray tooltip.
-    sync::emit_new(state.inner(), &report);
+    sync::emit_sync(state.inner(), &report);
 
     // Backfill the system folders the background pipeline never touches, so a
     // manual 同步 also fills 垃圾邮件 / 已发送 / … for a profile that has never

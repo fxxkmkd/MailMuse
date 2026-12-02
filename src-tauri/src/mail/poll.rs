@@ -109,7 +109,7 @@ async fn run(state: Arc<AppState>, account_id: String) {
             return;
         }
         match sync::sync_incremental(state.clone(), &account_id).await {
-            Ok(report) => sync::emit_new(&state, &report),
+            Ok(report) => sync::emit_sync(&state, &report),
             Err(err) => {
                 // Polling failures are routine (offline laptop, sleeping
                 // server); log quietly and let the next round retry.
@@ -149,7 +149,7 @@ pub async fn sync_all(state: Arc<AppState>) {
             // re-fetched the same 30 bodies every time the window was focused
             // and never grew the local mailbox past them.
             match sync::sync_incremental(state.clone(), &id).await {
-                Ok(report) => sync::emit_new(&state, &report),
+                Ok(report) => sync::emit_sync(&state, &report),
                 Err(err) => crate::trace::log(&format!("poll | sync_all {id}: {}", err.message)),
             }
         }));

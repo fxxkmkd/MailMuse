@@ -131,6 +131,8 @@ pub fn run() {
             let data_dir = crate::paths::resolve_data_dir();
             let state = Arc::new(AppState::new(data_dir)?);
             app.manage(state.clone());
+            build_tray(app.handle())?;
+            let mut rx = state.events.subscribe();
 
             // NOTE: MAPI 探测刻意不在启动时执行——没有 Outlook 配置文件的机器上，
             // `MAPILogon` 会弹出「没有关联的电子邮件程序」系统警告框。改为仅在
@@ -148,24 +150,22 @@ pub fn run() {
             // were scheduled before the last restart.
             crate::mail::scheduler::spawn(state.clone());
 
-            // Bridge the internal broadcast bus (IDLE/sync publishers) onto
-            // Tauri events so the webview can listen for `mail:event`, and
-            // fire a native desktop notification when new mail lands.
+            // Forward internal events to the webview and the system tray.
             let app_handle = app.handle().clone();
-            let mut rx = state.events.subscribe();
             tauri::async_runtime::spawn(async move {
+                update_tray_tooltip(&app_handle).await;
                 loop {
                     match rx.recv().await {
                         Ok(value) => {
-                            forward_event(&app_handle, &value);
+                            forward_event(&app_handle, &value).await;
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            update_tray_tooltip(&app_handle).await;
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             });
-
-            build_tray(app.handle())?;
 
             Ok(())
         })
@@ -250,13 +250,12 @@ pub fn run() {
         .expect("error while running MailMuse");
 }
 
-/// Re-emit an internal event to the webview and, when it carries new mail,
-/// raise a native desktop notification and refresh the tray tooltip.
-fn forward_event(app: &AppHandle, value: &Value) {
+/// Re-emit mail events and keep the native tray in step with the local store.
+async fn forward_event(app: &AppHandle, value: &Value) {
     let _ = app.emit("mail:event", value.clone());
 
-    // A sync that produced new messages → desktop notification + tray badge.
-    if value.get("type").and_then(|v| v.as_str()) == Some("sync") {
+    let kind = value.get("type").and_then(Value::as_str);
+    if kind == Some("sync") {
         if let Some(new) = value.get("newMessages").and_then(|v| v.as_u64()) {
             if new > 0 {
                 use tauri_plugin_notification::NotificationExt;
@@ -275,37 +274,43 @@ fn forward_event(app: &AppHandle, value: &Value) {
                 let _ = app.notification().builder().title(title).body(body).show();
             }
         }
-        update_tray_tooltip(app);
+    }
+    if affects_tray_unread(kind, value) {
+        update_tray_tooltip(app).await;
     }
 }
 
+fn affects_tray_unread(kind: Option<&str>, event: &Value) -> bool {
+    matches!(kind, Some("sync" | "move" | "inbox_changed"))
+        || (kind == Some("flags") && event.get("seen").and_then(Value::as_bool).is_some())
+}
+
 /// Recompute the tray tooltip as "MailMuse（N 封未读）".
-///
-/// The count is a plain scan of the local store on the blocking pool — the
-/// store is a few thousand rows at worst and the recomputation runs once per
-/// sync, not per keystroke. A live count beats a counter that drifts (unread
-/// mail is marked read in several places, and each would have to remember to
-/// decrement).
-fn update_tray_tooltip(app: &AppHandle) {
+/// The event loop awaits each refresh so an older count cannot overwrite a newer one.
+async fn update_tray_tooltip(app: &AppHandle) {
     let Some(tray) = app.tray_by_id("main-tray") else {
         return;
     };
     let state = app.state::<std::sync::Arc<AppState>>().inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let unread = state
-            .store
-            .messages
-            .all()
-            .iter()
-            .filter(|m| !m.flags.seen && m.folder_role == "inbox")
-            .count();
-        let tooltip = if unread > 0 {
-            format!("MailMuse（{unread} 封未读）")
-        } else {
-            "MailMuse".to_string()
-        };
-        let _ = tray.set_tooltip(Some(&tooltip));
-    });
+    let Ok(unread) = tauri::async_runtime::spawn_blocking(move || {
+        let mut unread = 0;
+        state.store.messages.for_each(|message| {
+            if !message.flags.seen && message.folder_role.eq_ignore_ascii_case("inbox") {
+                unread += 1;
+            }
+        });
+        unread
+    })
+    .await
+    else {
+        return;
+    };
+    let tooltip = if unread > 0 {
+        format!("MailMuse（{unread} 封未读）")
+    } else {
+        "MailMuse".to_string()
+    };
+    let _ = tray.set_tooltip(Some(&tooltip));
 }
 
 /// Build the system tray with its right-click menu.
@@ -332,8 +337,11 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 let state = state.inner().clone();
                 tauri::async_runtime::spawn(async move {
                     for account in state.store.accounts.all() {
-                        let _ =
-                            crate::mail::sync::sync_account(state.clone(), &account.id, None).await;
+                        if let Ok(report) =
+                            crate::mail::sync::sync_account(state.clone(), &account.id, None).await
+                        {
+                            crate::mail::sync::emit_sync(&state, &report);
+                        }
                     }
                 });
             }
@@ -368,4 +376,25 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .build(app)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::affects_tray_unread;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn tray_refreshes_after_read_state_and_inbox_changes() {
+        for event in [
+            json!({ "type": "flags", "seen": true }),
+            json!({ "type": "flags", "seen": false }),
+            json!({ "type": "move", "folder": "trash" }),
+            json!({ "type": "inbox_changed" }),
+            json!({ "type": "sync", "newMessages": 0 }),
+        ] {
+            assert!(affects_tray_unread(event["type"].as_str(), &event));
+        }
+        let star_only = json!({ "type": "flags", "seen": Value::Null, "flagged": true });
+        assert!(!affects_tray_unread(star_only["type"].as_str(), &star_only));
+    }
 }

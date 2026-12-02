@@ -449,7 +449,7 @@ async fn stream_until_closed(
 /// a manual 立即同步 queue behind each other instead of racing.
 async fn resync(state: &Arc<AppState>, account_id: &str) {
     match sync::sync_incremental(state.clone(), account_id).await {
-        Ok(report) => sync::emit_new(state, &report),
+        Ok(report) => sync::emit_sync(state, &report),
         Err(err) => crate::trace::log(&format!(
             "ews-push | {account_id} 同步失败: {}",
             err.message

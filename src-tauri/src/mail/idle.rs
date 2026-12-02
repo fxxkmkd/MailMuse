@@ -185,7 +185,7 @@ async fn watch(state: Arc<AppState>, account_id: String) {
             if behind {
                 match sync::sync_account(state.clone(), &account_id, None).await {
                     Ok(report) => {
-                        sync::emit_new(&state, &report);
+                        sync::emit_sync(&state, &report);
                         last_uid = newest_inbox_uid(&state, &account_id);
                         if last_uid == 0 {
                             tokio::time::sleep(backoff(step)).await;
@@ -256,7 +256,7 @@ async fn watch(state: Arc<AppState>, account_id: String) {
                                 .map(|m| sync::RemoteRow::body(m.uid, m.flags, m.parsed))
                                 .collect();
                             match sync::ingest_remote(state.clone(), &account_id, "INBOX", converted).await {
-                                Ok(report) => sync::emit_new(&state, &report),
+                                Ok(report) => sync::emit_sync(&state, &report),
                                 Err(err) => crate::trace::log(&format!(
                                     "idle | {account_id} ingest failed, falling back to full sync: {}",
                                     err.message
@@ -280,7 +280,7 @@ async fn watch(state: Arc<AppState>, account_id: String) {
                 // already holding, and a tokio mutex is not reentrant, so the
                 // watcher would block forever after its first notification.
                 if let Ok(report) = sync::refresh_window(state.clone(), &account_id, 30).await {
-                    sync::emit_new(&state, &report);
+                    sync::emit_sync(&state, &report);
                 }
             }
             Ok(Err(err)) => {

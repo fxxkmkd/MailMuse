@@ -186,6 +186,7 @@
       </div>
     </section>
 
+    <div class="pane-resizer" id="pane-resizer" role="separator" aria-label="邮件列表宽度" aria-orientation="vertical" aria-controls="list-pane" tabindex="0"></div>
     <section class="reader" id="reader" hidden>
       <div class="reader-main">
       <div class="reader-toolbar">
@@ -198,15 +199,20 @@
         <button class="icon-btn" id="btn-unread" title="标为未读"><svg><use href="#i-inbox"/></svg></button>
         <button class="icon-btn" id="btn-not-junk" title="不是垃圾邮件（移回收件箱）" hidden><svg><use href="#i-inbox"/></svg></button>
         <button class="icon-btn" id="btn-prio-important" title="标为重要（重点）"><svg><use href="#i-star"/></svg></button>
-        <button class="icon-btn" id="btn-prio-junk" title="标为垃圾邮件（移入垃圾箱并标已读）"><svg><use href="#i-spam"/></svg></button>
         <span class="divider"></span>
         <button class="icon-btn" id="btn-ai-panel" title="AI 助手"><svg><use href="#i-spark"/></svg></button>
-        <button class="icon-btn" id="btn-translate" title="翻译整封邮件"><svg><use href="#i-globe"/></svg></button>
-        <button class="icon-btn" id="btn-speak" title="朗读"><svg><use href="#i-speaker"/></svg></button>
-        <button class="icon-btn" id="btn-export-eml" title="导出原始邮件 (.eml)"><svg><use href="#i-download"/></svg></button>
+        <button class="mini-btn reader-translate" id="btn-translate" title="翻译会话中最新一封邮件"><svg><use href="#i-globe"/></svg>翻译</button>
         <span class="spacer"></span>
         <button class="icon-btn" id="btn-reply" title="回复 (r)"><svg><use href="#i-reply"/></svg></button>
         <button class="icon-btn" id="btn-forward" title="转发"><svg><use href="#i-forward"/></svg></button>
+        <details class="reader-more" id="reader-more">
+          <summary class="icon-btn" aria-label="更多邮件操作" title="更多邮件操作"><svg><use href="#i-more"/></svg></summary>
+          <div class="reader-more-items">
+            <button type="button" id="btn-speak"><svg><use href="#i-speaker"/></svg>朗读</button>
+            <button type="button" id="btn-export-eml"><svg><use href="#i-download"/></svg>导出原始邮件</button>
+            <button type="button" id="btn-prio-junk"><svg><use href="#i-spam"/></svg>标为垃圾邮件</button>
+          </div>
+        </details>
       </div>
 
       <div class="reader-scroll" id="reader-scroll">

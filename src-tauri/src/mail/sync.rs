@@ -743,6 +743,7 @@ pub async fn backfill(state: Arc<AppState>, account_id: &str, folder: &str) -> A
 
     let fetched = rows.len();
     let persisted_role = providers::role_for_folder(&mailbox);
+    let is_inbox = persisted_role == "inbox";
     let state_for_persist = state.clone();
     let account_id_for_persist = account.id.clone();
     let mailbox_for_persist = mailbox.clone();
@@ -759,6 +760,11 @@ pub async fn backfill(state: Arc<AppState>, account_id: &str, folder: &str) -> A
     })
     .await
     .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))?;
+    if is_inbox {
+        let _ = state
+            .events
+            .send(serde_json::json!({ "type": "inbox_changed" }));
+    }
     Ok(fetched)
 }
 
@@ -1343,14 +1349,9 @@ fn persist(
     new_count
 }
 
-/// Push a "sync" event for `report`, but only when it actually brought new
-/// mail — the event is what triggers the desktop notification, the sidebar
-/// badge update and the tray tooltip. Shared by the IDLE watcher and the
-/// adaptive poller.
-pub(crate) fn emit_new(state: &Arc<AppState>, report: &SyncReport) {
-    if report.new_messages == 0 {
-        return;
-    }
+/// Publish successful syncs, including flag-only updates, for the tray count.
+/// New-mail notifications still depend on `newMessages` being positive.
+pub(crate) fn emit_sync(state: &Arc<AppState>, report: &SyncReport) {
     let email = state
         .store
         .accounts

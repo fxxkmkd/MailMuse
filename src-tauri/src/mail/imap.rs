@@ -684,9 +684,7 @@ fn fetch_from(
 /// notification arrive tens of seconds after the push. The caller usually
 /// learns `after_uid` from the previous sync of the same mailbox.
 ///
-/// IMAP's `UID x:*` range has one famous wrinkle: when `x` is above the last
-/// message, the server still answers with the highest message, so the result
-/// is filtered to UIDs strictly above `after_uid`.
+/// Use a numeric upper bound so a range above the last assigned UID is empty.
 ///
 /// Returns `(rows, highest_uid, uid_validity)`.
 pub fn fetch_new_since(
@@ -708,34 +706,37 @@ pub fn fetch_new_since(
             .map_err(|e| format!("打开文件夹 {mailbox} 失败: {e}"))?;
         let total = info.exists;
         let uid_validity = info.uid_validity.unwrap_or(0);
+        let Some(first) = first_new_uid(after_uid, info.uid_next) else {
+            return Ok((Vec::new(), after_uid, uid_validity));
+        };
         if total == 0 {
-            return Ok((Vec::new(), 0, uid_validity));
+            return Ok((Vec::new(), after_uid, uid_validity));
         }
 
-        let uids: Vec<u32> = session
-            .uid_search(format!("UID {}:*", after_uid + 1))
-            .map_err(|e| format!("检索新 UID 失败: {e}"))?
-            .into_iter()
-            .filter(|uid| *uid > after_uid)
-            .collect();
-
-        let mut out = Vec::new();
-        let mut highest = after_uid;
-        if !uids.is_empty() {
-            let set = uids
-                .iter()
-                .map(|u| u.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            let fetches = session
-                .uid_fetch(set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
-                .map_err(|e| format!("拉取新邮件失败: {e}"))?;
-            out = parse_fetches(fetches.iter());
-            highest = out.iter().map(|m| m.uid).max().unwrap_or(after_uid);
-        }
-
+        let fetches = session
+            .uid_fetch(
+                format!("{first}:{}", u32::MAX),
+                "(UID FLAGS INTERNALDATE BODY.PEEK[])",
+            )
+            .map_err(|e| format!("拉取新邮件失败: {e}"))?;
+        let out = parse_fetches(fetches.iter());
+        let highest = out.iter().map(|m| m.uid).max().unwrap_or(after_uid);
         Ok((out, highest, uid_validity))
     })
+}
+
+fn first_new_uid(after_uid: u32, uid_next: Option<u32>) -> Option<u32> {
+    let first = after_uid.checked_add(1)?;
+    (!matches!(uid_next, Some(next) if next != 0 && next <= first)).then_some(first)
+}
+
+#[cfg(test)]
+#[test]
+fn incremental_fetch_skips_quiet_mailboxes_and_handles_missing_uidnext() {
+    assert_eq!(first_new_uid(40, Some(41)), None);
+    assert_eq!(first_new_uid(40, Some(43)), Some(41));
+    assert_eq!(first_new_uid(40, None), Some(41));
+    assert_eq!(first_new_uid(u32::MAX, None), None);
 }
 
 /// Flags of one fetch item, shared by the metadata and body paths.

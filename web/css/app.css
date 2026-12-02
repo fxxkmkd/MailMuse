@@ -760,15 +760,27 @@ a { color: var(--accent); }
 .mail {
   position: relative;
   display: grid;
-  grid-template-columns: var(--list-w) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   min-height: 0;
   background: var(--surface);
   border-radius: var(--radius);
   box-shadow: var(--shadow-panel);
   overflow: hidden;
 }
-.mail:not(.reading):not(.three-pane) { grid-template-columns: minmax(0, 1fr); }
+.mail.three-pane { grid-template-columns: clamp(240px, var(--preferred-list-w, var(--list-w)), calc(100% - 368px)) 8px minmax(0, 1fr); }
+.mail.reading:not(.three-pane) .list-pane { display: none; }
 .mail:not(.reading):not(.three-pane) .reader { display: none; }
+.pane-resizer {
+  display: none;
+  cursor: col-resize;
+  touch-action: none;
+  background: linear-gradient(var(--border), var(--border)) center / 1px 100% no-repeat;
+}
+.mail.three-pane .pane-resizer { display: block; }
+.pane-resizer:hover, .pane-resizer:focus-visible, .pane-resizer:active {
+  outline: none;
+  background: linear-gradient(var(--accent), var(--accent)) center / 2px 100% no-repeat;
+}
 /* Reading pane with nothing open: a quiet placeholder instead of a void. */
 .mail.three-pane:not(.reading) .reader-toolbar,
 .mail.three-pane:not(.reading) .reader-scroll,
@@ -786,7 +798,8 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
   flex-direction: column;
   min-height: 0;
   position: relative;
-  border-right: 1px solid var(--border);
+  min-width: 0;
+  container: mail-list / inline-size;
 }
 
 .list-toolbar {
@@ -880,7 +893,7 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
 /* Avatar + checkbox share the first cell: the checkbox fades in over the
    avatar on hover (and stays while the row is selected), Gmail-style. */
 .row-check {
-  grid-column: 1; grid-row: 1;
+  grid-column: 1; grid-row: 1 / span 2;
   display: grid; place-items: center;
   opacity: 0; pointer-events: none;
   transition: opacity .12s;
@@ -890,7 +903,7 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
 .thread-row:hover .row-avatar,
 .thread-row.selected .row-avatar { opacity: 0; }
 .row-avatar {
-  grid-column: 1; grid-row: 1;
+  grid-column: 1; grid-row: 1 / span 2;
   width: 34px; height: 34px;
   border-radius: 50%;
   display: grid; place-items: center;
@@ -909,17 +922,27 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
   box-shadow: 0 0 0 2px var(--surface);
 }
 
-.row-main { min-width: 0; }
-.row-line1 { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.row-main { display: contents; }
+.row-line1 { grid-area: 1 / 2; display: flex; align-items: baseline; gap: 6px; min-width: 0; }
 .sender {
   font-size: 13.5px; color: var(--text-2);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   min-width: 0;
 }
 .thread-count { font-size: 11.5px; color: var(--muted); flex: none; }
-.row-line2 { display: flex; align-items: baseline; gap: 6px; margin-top: 2px; min-width: 0; }
-.subject { font-size: 13px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; max-width: 70%; }
-.preview { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+.thread-row .subject {
+  grid-area: 2 / 2 / 3 / -1;
+  font-size: 13px; color: var(--text-2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.thread-row .preview {
+  display: none; grid-area: 3 / 2 / 4 / -1;
+  font-size: 12px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+@container mail-list (min-width: 410px) {
+  .thread-row .preview { display: block; margin-top: 2px; }
+}
 
 /* Unread = bold sender and subject; read steps back to regular weight and
    the secondary grey. No tinted background — the dot and weight carry it. */
@@ -934,12 +957,10 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
    stacks live in the same grid cell so the swap is a cross-fade in place
    and nothing ever floats over the text. */
 .row-side {
-  display: flex; flex-direction: column; align-items: flex-end; gap: 4px;
-  align-self: start; padding-top: 3px;
-  min-width: 0;
-  transition: min-width .16s ease;
+  grid-area: 1 / 3;
+  display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 4px;
+  min-width: 0; max-width: 55cqi;
 }
-.thread-row:hover .row-side { min-width: 124px; }
 .row-slot { display: grid; justify-items: end; }
 .row-meta, .row-actions { grid-area: 1 / 1; transition: opacity .15s ease; }
 .row-meta {
@@ -947,7 +968,7 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
   font-size: 12px; color: var(--muted); white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-.thread-row:hover .row-slot .row-meta { opacity: 0; pointer-events: none; }
+.thread-row:is(:hover, :focus-within) .row-slot .row-meta { opacity: 0; pointer-events: none; }
 .attach-badge { color: var(--muted); display: inline-flex; }
 .attach-badge svg { width: 14px; height: 14px; }
 .star-btn { color: var(--border-strong); display: inline-grid; place-items: center; }
@@ -959,7 +980,7 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
   display: flex; gap: 0; align-items: center;
   opacity: 0; pointer-events: none;
 }
-.thread-row:hover .row-actions { opacity: 1; pointer-events: auto; }
+.thread-row:is(:hover, :focus-within) .row-actions { opacity: 1; pointer-events: auto; }
 .row-actions .icon-btn.sm { width: 26px; height: 26px; color: var(--text-2); border-radius: var(--radius-xs); }
 .row-actions .icon-btn.sm:hover { background: var(--hover-strong); color: var(--text); }
 .row-actions .icon-btn.sm[data-act="trash"]:hover { color: var(--danger); }
@@ -1008,10 +1029,26 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
 .reader-main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 
 .reader-toolbar {
-  display: flex; align-items: center; gap: 2px;
-  height: 48px; padding: 0 10px 0 6px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 2px;
+  min-height: 48px; padding: 4px 10px 4px 6px;
   flex: none;
 }
+.reader-translate { white-space: nowrap; }
+.reader-more { position: relative; flex: none; }
+.reader-more summary { list-style: none; cursor: pointer; }
+.reader-more summary::-webkit-details-marker { display: none; }
+.reader-more-items {
+  position: absolute; z-index: 5; top: calc(100% + 4px); right: 0;
+  width: max-content; padding: 5px;
+  background: var(--float); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); box-shadow: var(--shadow-lg);
+}
+.reader-more-items button {
+  display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 10px;
+  border-radius: var(--radius-xs); text-align: left; color: var(--text);
+}
+.reader-more-items button:hover, .reader-more-items button.on { background: var(--accent-soft); }
+.reader-more-items svg { width: 16px; height: 16px; }
 .divider { width: 1px; height: 22px; background: var(--border); margin: 0 6px; }
 
 /* Empty state for the three-pane layout. */
@@ -1056,6 +1093,19 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
 
 /* Message cards carry no outline: a folded card is a soft tinted block, an
    expanded one lifts onto the surface with the faintest shadow. */
+.thread-history { margin-bottom: 12px; }
+.thread-history summary {
+  display: flex; align-items: center; gap: 6px; width: fit-content;
+  padding: 6px 10px; border-radius: var(--radius-sm);
+  list-style: none; cursor: pointer; color: var(--text-2); font-size: 13px;
+}
+.thread-history summary::-webkit-details-marker { display: none; }
+.thread-history summary:hover { background: var(--hover); color: var(--text); }
+.thread-history summary svg { width: 14px; height: 14px; }
+.thread-history[open] summary svg { transform: rotate(90deg); }
+.thread-history:not([open]) .history-open, .thread-history[open] .history-closed { display: none; }
+.thread-history-cards { padding-top: 6px; }
+
 .message-card {
   border: 0;
   border-radius: var(--radius);
@@ -1093,6 +1143,7 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
 .message-body { padding: 4px 20px 20px; border-top: 1px solid transparent; }
 .message-card.expanded .message-body { border-top-color: var(--border); }
 .message-card:not(.expanded) .message-body { display: none; }
+.message-translation-control { display: flex; margin: 6px 0 10px; }
 
 /* Mail bodies render in a sandboxed iframe: the message keeps its own <style>
    and table layout, and cannot leak CSS into the app shell. The height is set
@@ -1945,6 +1996,7 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
   .rail .folder { justify-content: center; padding: 0; }
   #btn-layout { display: none; }
   .mail, .mail.three-pane { grid-template-columns: minmax(0, 1fr); }
+  .mail.three-pane .pane-resizer { display: none; }
   .mail.reading .list-pane, .mail.three-pane.reading .list-pane { display: none; }
   .mail.three-pane:not(.reading) .reader { display: none; }
   .ai-panel { position: fixed; right: 0; top: 48px; bottom: 0; z-index: 30; box-shadow: var(--shadow-lg); width: min(400px, 92vw); }

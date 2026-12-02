@@ -450,9 +450,23 @@ pub fn is_reserved_folder(name: &str) -> bool {
     }
     // `Sync Issues/Conflicts`, `同步问题/服务器故障`: hide the whole subtree
     // even when the child's leaf name is not in the list.
-    RESERVED_MAILBOXES
+    if RESERVED_MAILBOXES
         .iter()
         .any(|reserved| lower.starts_with(&format!("{reserved}/")))
+    {
+        return true;
+    }
+
+    // Outlook can list generated numeric children under its deleted folder.
+    // Keep named subfolders and numeric folders outside the trash visible.
+    let Some((parent, child)) = lower.rsplit_once('/') else {
+        return false;
+    };
+    matches!(
+        parent,
+        "deleted" | "deleted items" | "已删除" | "已删除邮件"
+    ) && !child.is_empty()
+        && child.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Whether a listed folder should be offered in the sidebar's custom-folder
@@ -551,6 +565,9 @@ mod tests {
             "Sync Issues/Conflicts",
             "Sync Issues/Local Failures",
             "Sync Issues/Server Failures",
+            "Deleted/668666",
+            "Deleted Items/123",
+            "已删除邮件/123",
             "同步问题",
             "同步问题/服务器故障",
             "Conversation History",
@@ -577,6 +594,8 @@ mod tests {
             "[Gmail]/All Mail",
             "工作",
             "Receipts/2026",
+            "Deleted/Receipts",
+            "Projects/Deleted/668666",
             "Draft notes",
             "My Calendar Archive",
         ] {
