@@ -73,22 +73,12 @@ pub fn get(state: &AppState, id: &str) -> ApiResult<Account> {
         .ok_or_else(|| ApiError::not_found("账号不存在"))
 }
 
-pub fn create(state: &AppState, input: NewAccount) -> ApiResult<Account> {
+pub fn prepare(input: NewAccount) -> ApiResult<Account> {
     let preset = providers::provider_by_id(&input.provider_id);
     let email = input.email.trim().to_lowercase();
     if !email.contains('@') {
         return Err(ApiError::bad("请输入有效的邮箱地址"));
     }
-    if let Some(existing) = state
-        .store
-        .accounts
-        .all()
-        .into_iter()
-        .find(|a| a.email.eq_ignore_ascii_case(&email) && a.provider_id == input.provider_id)
-    {
-        return Ok(existing);
-    }
-
     let mut imap = preset.imap.clone();
     if let Some(host) = input.imap_host.filter(|h| !h.trim().is_empty()) {
         imap.host = host;
@@ -148,12 +138,25 @@ pub fn create(state: &AppState, input: NewAccount) -> ApiResult<Account> {
             }
         });
 
-    let account = Account {
+    if transport != "imap" {
+        imap = Default::default();
+    }
+    if transport != "pop3" {
+        pop3 = Default::default();
+    }
+    if !matches!(transport.as_str(), "imap" | "pop3") {
+        smtp = Default::default();
+    }
+    if transport != "ews" {
+        ews = Default::default();
+    }
+
+    Ok(Account {
         id: new_id("acc_"),
         provider_id: preset.id.clone(),
         email,
         display_name: input.display_name.unwrap_or_default(),
-        auth: preset.auth.clone(),
+        auth: "password".into(),
         username: input
             .username
             .filter(|u| !u.trim().is_empty())
@@ -174,13 +177,43 @@ pub fn create(state: &AppState, input: NewAccount) -> ApiResult<Account> {
         status: "ok".into(),
         status_message: String::new(),
         created_at: now_iso(),
-    };
+    })
+}
 
+pub async fn save_verified(state: &AppState, mut account: Account) -> ApiResult<Account> {
+    let _save = state.account_setup_lock.lock().await;
+    let existing = state.store.accounts.all().into_iter().find(|existing| {
+        existing.oauth.is_none()
+            && existing.email.eq_ignore_ascii_case(&account.email)
+            && existing.provider_id == account.provider_id
+            && existing.usable_transport() == account.usable_transport()
+    });
+    let sync_lock = existing
+        .as_ref()
+        .map(|existing| state.sync_lock(&existing.id));
+    let _sync = match &sync_lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    if let Some(existing) = existing.and_then(|existing| state.store.accounts.get(&existing.id)) {
+        account.id = existing.id;
+        account.created_at = existing.created_at;
+        account.last_sync_at = existing.last_sync_at;
+        account.color = existing.color;
+        account.aliases = existing.aliases;
+        if account.display_name.is_empty() {
+            account.display_name = existing.display_name;
+        }
+        if account.signature.is_empty() {
+            account.signature = existing.signature;
+        }
+    }
     state
         .store
         .accounts
         .put(account.clone())
         .map_err(ApiError::from)?;
+    imap::forget(&account.id);
     Ok(account)
 }
 
@@ -381,7 +414,11 @@ pub fn upsert_oauth_account(
         .accounts
         .all()
         .into_iter()
-        .find(|a| a.email.eq_ignore_ascii_case(&email) && a.provider_id == provider_id)
+        .find(|a| {
+            a.auth == "oauth2"
+                && a.email.eq_ignore_ascii_case(&email)
+                && a.provider_id == provider_id
+        })
         .unwrap_or_else(|| Account {
             id: new_id("acc_"),
             provider_id: preset.id.clone(),
@@ -448,4 +485,78 @@ pub fn oauth_state_summary(_state: &AppState) -> Value {
         "providers": auth::availability(),
         "note": "内置 Thunderbird 公开客户端通道，开箱即可登录；本地回环端口在授权时随机分配，完成后立即释放。"
     })
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+
+    fn discovered(transport: &str, password: &str) -> Account {
+        prepare(
+            serde_json::from_value(json!({
+                "providerId": "custom",
+                "email": "person@example.com",
+                "transport": transport,
+                "password": password,
+                "imapHost": "imap.example.com",
+                "pop3Host": "pop.example.com",
+                "smtpHost": "smtp.example.com",
+                "ewsUrl": "https://exchange.example.com/EWS/Exchange.asmx",
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn discovered_servers_are_limited_to_the_selected_transport() {
+        let imap = discovered("imap", "mail-password");
+        assert_eq!(imap.imap.host, "imap.example.com");
+        assert_eq!(imap.smtp.host, "smtp.example.com");
+        assert!(imap.pop3.host.is_empty());
+        assert!(imap.ews.url.is_empty());
+
+        let pop3 = discovered("pop3", "mail-password");
+        assert_eq!(pop3.pop3.host, "pop.example.com");
+        assert_eq!(pop3.smtp.host, "smtp.example.com");
+        assert!(pop3.imap.host.is_empty());
+        assert!(pop3.ews.url.is_empty());
+
+        let ews = discovered("ews", "exchange-password");
+        assert_eq!(
+            ews.ews.url,
+            "https://exchange.example.com/EWS/Exchange.asmx"
+        );
+        assert!(ews.imap.host.is_empty());
+        assert!(ews.pop3.host.is_empty());
+        assert!(ews.smtp.host.is_empty());
+    }
+
+    #[tokio::test]
+    async fn retry_repairs_the_same_protocol_without_touching_ews() {
+        let dir = std::env::temp_dir().join(new_id("mailmuse-account-"));
+        let state = AppState::new(dir.clone()).unwrap();
+        let mut imap = discovered("imap", "stale-password");
+        imap.status = "error".into();
+        imap.display_name = "Work".into();
+        imap.last_sync_at = Some(now_iso());
+        state.store.accounts.put(imap.clone()).unwrap();
+        let ews = save_verified(&state, discovered("ews", "exchange-password"))
+            .await
+            .unwrap();
+        let repaired = save_verified(&state, discovered("imap", "mail-password"))
+            .await
+            .unwrap();
+
+        assert_eq!(state.store.accounts.count(), 2);
+        assert_eq!(repaired.id, imap.id);
+        assert_eq!(repaired.password, "mail-password");
+        assert_eq!(repaired.display_name, "Work");
+        assert_eq!(repaired.last_sync_at, imap.last_sync_at);
+        assert_eq!(repaired.status, "ok");
+        assert_ne!(ews.id, repaired.id);
+        assert_eq!(get(&state, &ews.id).unwrap().password, "exchange-password");
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -1416,11 +1416,15 @@ pub async fn create_account(
     state: tauri::State<'_, Arc<AppState>>,
     body: accounts::NewAccount,
 ) -> ApiResult<Value> {
-    let account = accounts::create(&state, body)?;
+    let account = accounts::prepare(body)?;
+    check_account_connection(&state, &account).await?;
+    let account = accounts::save_verified(&state, account).await?;
     // New account: pick up IDLE / EWS streaming / polling immediately instead of
     // on the next restart.
     crate::mail::idle::ensure(state.inner());
-    crate::mail::ews_push::ensure(state.inner());
+    if account.usable_transport() == "ews" {
+        crate::mail::ews_push::restart(state.inner(), &account.id);
+    }
     crate::mail::poll::ensure(state.inner());
     Ok(account.to_public())
 }
@@ -1457,20 +1461,49 @@ pub async fn delete_account(
 
 #[tauri::command]
 pub async fn test_account(state: tauri::State<'_, Arc<AppState>>, id: String) -> ApiResult<Value> {
+    let lock = state.sync_lock(&id);
+    let _guard = lock.lock().await;
     let account = accounts::get(&state, &id)?;
-    let transport = account.usable_transport().to_string();
+    let transport = account.usable_transport();
+    let outcome = check_account_connection(&state, &account).await;
+    let mut updated = accounts::get(&state, &id)?;
+    match &outcome {
+        Ok(_) => {
+            updated.status = "ok".into();
+            updated.status_message.clear();
+        }
+        Err(err) => {
+            updated.status = "error".into();
+            updated.status_message = err.message.clone();
+        }
+    }
+    let _ = state.store.accounts.put(updated);
+    let folders = outcome?;
+    Ok(json!({ "ok": true, "folders": folders, "transport": transport }))
+}
+
+async fn check_account_connection(state: &AppState, account: &Account) -> ApiResult<Vec<String>> {
+    let transport = account.usable_transport();
+    let label_error = |err: ApiError| {
+        ApiError::new(
+            err.status,
+            format!("{}: {err}", transport.to_ascii_uppercase()),
+        )
+    };
     let cred = if transport == "mapi" {
         crate::mail::imap::Credential::Password(String::new())
     } else {
-        accounts::credential(&state, &account).await?
+        accounts::credential(state, account)
+            .await
+            .map_err(label_error)?
     };
 
-    let outcome = match transport.as_str() {
+    let outcome = match transport {
         "mapi" => tokio::task::spawn_blocking(crate::mail::mapi::test)
             .await
             .map_err(|e| ApiError::upstream(e.to_string()))?
             .map(|line| vec![line]),
-        "ews" => ews::test(&state.http(), &account, &cred)
+        "ews" => ews::test(&state.http(), account, &cred)
             .await
             .map(|_| vec!["EWS: Inbox".to_string()]),
         "pop3" => {
@@ -1482,51 +1515,12 @@ pub async fn test_account(state: tauri::State<'_, Arc<AppState>>, id: String) ->
         }
         _ => {
             let acc = account.clone();
-            let cred_clone = match &cred {
-                crate::mail::imap::Credential::Password(p) => {
-                    crate::mail::imap::Credential::Password(p.clone())
-                }
-                crate::mail::imap::Credential::OAuth(t) => {
-                    crate::mail::imap::Credential::OAuth(t.clone())
-                }
-            };
-            let cred_idle = match &cred {
-                crate::mail::imap::Credential::Password(p) => {
-                    crate::mail::imap::Credential::Password(p.clone())
-                }
-                crate::mail::imap::Credential::OAuth(t) => {
-                    crate::mail::imap::Credential::OAuth(t.clone())
-                }
-            };
-            let acc_idle = account.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut folders = imap::test(&acc, &cred_clone)?;
-                if crate::mail::idle::supports_idle(&acc_idle, &cred_idle).unwrap_or(false) {
-                    folders.push("IDLE: 支持实时推送".to_string());
-                }
-                Ok::<Vec<String>, String>(folders)
-            })
-            .await
-            .map_err(|e| ApiError::upstream(e.to_string()))?
+            tokio::task::spawn_blocking(move || imap::test(&acc, &cred))
+                .await
+                .map_err(|e| ApiError::upstream(e.to_string()))?
         }
     };
-
-    match outcome {
-        Ok(folders) => {
-            let mut updated = account.clone();
-            updated.status = "ok".into();
-            updated.status_message.clear();
-            let _ = state.store.accounts.put(updated);
-            Ok(json!({ "ok": true, "folders": folders, "transport": transport }))
-        }
-        Err(err) => {
-            let mut updated = account.clone();
-            updated.status = "error".into();
-            updated.status_message = err.clone();
-            let _ = state.store.accounts.put(updated);
-            Err(ApiError::upstream(err))
-        }
-    }
+    outcome.map_err(|err| label_error(ApiError::upstream(err)))
 }
 
 #[tauri::command]
@@ -2867,10 +2861,8 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
 
     // Exchange accounts send through `CreateItem` by default: the server files
     // its own copy and the item keeps a real `ItemId`, so the Sent row can be
-    // starred/read back later. SMTP is only used when the account was created
-    // with an explicit relay (a custom `smtp.host`), which is the one case where
-    // the user has said "send through this server instead".
-    let send_via_smtp = transport != "ews" || !account.smtp.host.trim().is_empty();
+    // starred/read back later. Legacy accounts can have an auto-discovered
+    // SMTP server saved alongside EWS, which requires different credentials.
     let mut sent_ref: Option<ews::SentRef> = None;
 
     let outcome: Result<String, String> = if transport == "mapi" {
@@ -2879,7 +2871,7 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
         tokio::task::spawn_blocking(move || crate::mail::mapi::send(&acc, &mail))
             .await
             .map_err(|e| ApiError::upstream(e.to_string()))?
-    } else if transport == "ews" && !send_via_smtp {
+    } else if transport == "ews" {
         match ews::send(&state.http_send(), &account, &cred, &outgoing).await {
             Ok(reference) => {
                 sent_ref = Some(reference);

@@ -105,7 +105,7 @@ mailmuse/
 | 实时推送 | ✅ IDLE | ❌ | ✅ `StreamingSubscription` | ❌ |
 | 已读 / 星标写回 | ✅ | ❌ | ✅ `UpdateItem`（`message:IsRead` / `item:Flag`） | ❌ |
 | 移动 / 归档 | ✅ `MOVE` / `COPY`+`EXPUNGE` | ❌ | ✅ `MoveItem` / `DeleteItem` | ❌ |
-| 发信 | SMTP | SMTP | ✅ EWS `CreateItem` + `MimeContent`（`SendAndSaveCopy` 存到已发送；支持回退 SMTP） | `MAPISendMailW` |
+| 发信 | SMTP | SMTP | ✅ EWS `CreateItem` + `MimeContent`（`SendAndSaveCopy` 存到已发送） | `MAPISendMailW` |
 
 ## 文件夹变更：本地先提交，云端后同步
 

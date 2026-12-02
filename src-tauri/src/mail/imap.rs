@@ -921,23 +921,40 @@ fn list_entries(session: &mut Session) -> Result<Vec<FolderEntry>, String> {
 /// Folders the sidebar should show: selectable, and neither a server-internal
 /// mailbox nor one that already has a fixed top-level row.
 pub fn list_folders(acc: &Account, cred: &Credential) -> Result<Vec<FolderRow>, String> {
-    let entries = with_session(acc, cred, list_entries)?;
-    Ok(entries
+    with_session(acc, cred, |session| {
+        list_entries(session).map(visible_folders)
+    })
+}
+
+fn visible_folders(entries: Vec<FolderEntry>) -> Vec<FolderRow> {
+    entries
         .into_iter()
         .filter(|e| e.selectable && !e.mirror && !providers::is_hidden_folder(&e.name, &e.role))
         .map(|e| FolderRow {
             name: e.name,
             role: e.role,
         })
-        .collect())
+        .collect()
 }
 
 pub fn test(acc: &Account, cred: &Credential) -> Result<Vec<String>, String> {
-    let folders = list_folders(acc, cred)?;
+    let mut session = open(acc, cred)?;
+    send_id(&mut session);
+    let mut folders: Vec<_> = visible_folders(list_entries(&mut session)?)
+        .into_iter()
+        .map(|folder| folder.name)
+        .collect();
     if folders.is_empty() {
         return Err("连接成功但未读取到任何文件夹".into());
     }
-    Ok(folders.into_iter().map(|f| f.name).collect())
+    if session
+        .capabilities()
+        .is_ok_and(|caps| caps.has_str("IDLE"))
+    {
+        folders.push("IDLE: 支持实时推送".to_string());
+    }
+    let _ = session.logout();
+    Ok(folders)
 }
 
 /// Every `LIST` entry, hidden ones included, so role/name resolution still

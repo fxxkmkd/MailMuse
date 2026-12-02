@@ -20,7 +20,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::error::ApiResult;
 // `imap` is our own transport module here, so the crate needs an explicit path.
 use ::imap::extensions::idle::WaitOutcome;
 
@@ -299,17 +298,6 @@ async fn watch(state: Arc<AppState>, account_id: String) {
             }
         }
     }
-}
-
-/// Probe that the server actually supports IDLE, for the account test button.
-pub fn supports_idle(acc: &Account, cred: &imap::Credential) -> ApiResult<bool> {
-    let mut session = imap::open(acc, cred).map_err(crate::error::ApiError::upstream)?;
-    let caps = session
-        .capabilities()
-        .map_err(|e| crate::error::ApiError::upstream(format!("读取能力失败: {e}")))?;
-    let has = caps.has_str("IDLE");
-    let _ = session.logout();
-    Ok(has)
 }
 
 #[cfg(test)]

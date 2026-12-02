@@ -4622,11 +4622,12 @@ function renderAccountSettings(body) {
     <div class="field">
       <label>${t('密码 / 授权码')}</label>
       <input id="acc-password" type="password" placeholder="163 / QQ 请用客户端授权码" autocomplete="current-password">
+      <div class="help" id="acc-password-scope"></div>
       <div class="help" id="acc-hint"></div>
     </div>
     <div class="grid-3">
-      <div class="field"><label>IMAP · ${t('服务器')}</label><input id="acc-imap-host" placeholder="imap.example.com"></div>
-      <div class="field"><label>${t('端口')}</label><input id="acc-imap-port" placeholder="993" value="993"></div>
+      <div class="field" data-account-protocols="imap"><label>IMAP · ${t('服务器')}</label><input id="acc-imap-host" placeholder="imap.example.com"></div>
+      <div class="field" data-account-protocols="imap"><label>${t('端口')}</label><input id="acc-imap-port" placeholder="993" value="993"></div>
       <div class="field"><label>${t('收信协议')}</label>
         <select id="acc-transport">
           <option value="imap">IMAP</option>
@@ -4636,7 +4637,7 @@ function renderAccountSettings(body) {
         </select>
       </div>
     </div>
-    <div class="grid-3">
+    <div class="grid-3" data-account-protocols="pop3">
       <div class="field"><label>POP3 · ${t('服务器')}</label><input id="acc-pop3-host" placeholder="pop.example.com"></div>
       <div class="field"><label>${t('端口')}</label><input id="acc-pop3-port" placeholder="995" value="995"></div>
       <div class="field"><label>POP3 · ${t('加密')}</label>
@@ -4647,7 +4648,7 @@ function renderAccountSettings(body) {
         </select>
       </div>
     </div>
-    <div class="grid-3">
+    <div class="grid-3" data-account-protocols="imap pop3">
       <div class="field"><label>SMTP · ${t('服务器')}</label><input id="acc-smtp-host" placeholder="smtp.example.com"></div>
       <div class="field"><label>${t('端口')}</label><input id="acc-smtp-port" placeholder="465" value="465"></div>
       <div class="field"><label>SMTP · ${t('加密')}</label>
@@ -4658,7 +4659,7 @@ function renderAccountSettings(body) {
         </select>
       </div>
     </div>
-    <div class="field"><label>${t('EWS 地址')}</label><input id="acc-ews" placeholder="https://mail.corp.com/EWS/Exchange.asmx"></div>
+    <div class="field" data-account-protocols="ews"><label>${t('EWS 地址')}</label><input id="acc-ews" placeholder="https://mail.corp.com/EWS/Exchange.asmx"></div>
     <button class="btn-primary" data-acc-action="create">${icon('plus')}${t('添加账号')}</button>
 
     <h4>${t('收信与同步')}</h4>
@@ -4693,6 +4694,7 @@ function renderAccountSettings(body) {
     $('#acc-hint').textContent = p.hint || '';
     if (p.capabilities?.includes('ews') && !p.capabilities?.includes('imap')) $('#acc-transport').value = 'ews';
     else $('#acc-transport').value = 'imap';
+    updateAccountProtocolFields();
   };
   providerSelect?.addEventListener('change', () => {
     resetDiscovery();
@@ -4709,7 +4711,8 @@ function renderAccountSettings(body) {
     });
   }
   $('#acc-transport').addEventListener('change', (event) => {
-    if (state.discovery) selectDiscoveredProtocol(event.target.value);
+    if (state.discovery?.protocols?.length) selectDiscoveredProtocol(event.target.value);
+    else updateAccountProtocolFields();
   });
 
   const emailInput = $('#acc-email');
@@ -4802,6 +4805,7 @@ async function runDiscover({ auto = false } = {}) {
       $('#acc-provider').value = 'custom';
       fillAccountServers(result);
       if (pick) $('#acc-transport').value = pick;
+      updateAccountProtocolFields();
       $('#acc-hint').textContent = pick
         ? '已填入探测到的服务器。请选择收信协议并填写密码 / 授权码。'
         : '已填入 SMTP 服务器，请手动设置收信服务器。';
@@ -4853,9 +4857,28 @@ function discoverySummary(result, pick) {
     if (pick === 'ews') rows.push(`EWS：${server.url}`);
     else rows.push(`${protocolLabel(pick)}：${server.host}:${server.port} · ${socketLabel(server)}`);
   }
-  if (result.smtp) rows.push(`SMTP：${result.smtp.host}:${result.smtp.port} · ${socketLabel(result.smtp)}`);
+  if (result.smtp && (!pick || pick === 'imap' || pick === 'pop3')) {
+    rows.push(`SMTP：${result.smtp.host}:${result.smtp.port} · ${socketLabel(result.smtp)}`);
+  }
   if (result.username) rows.push(`用户名：${result.username}`);
   return rows.map((line) => `<div>${esc(line)}</div>`).join('');
+}
+
+function updateAccountProtocolFields() {
+  const transport = $('#acc-transport').value;
+  const scope = transport === 'ews' || transport === 'mapi' ? transport : 'standard';
+  const password = $('#acc-password');
+  if (password.dataset.scope && password.dataset.scope !== scope) password.value = '';
+  password.dataset.scope = scope;
+  password.disabled = transport === 'mapi';
+  $('#acc-password-scope').textContent = {
+    standard: t('请填写 IMAP / POP3 / SMTP 的密码或授权码。'),
+    ews: t('请填写 EWS（Exchange）的密码。'),
+    mapi: '',
+  }[scope];
+  document.querySelectorAll('[data-account-protocols]').forEach((field) => {
+    field.hidden = !field.dataset.accountProtocols.split(' ').includes(transport);
+  });
 }
 
 function socketLabel(server) {
@@ -4882,6 +4905,7 @@ function selectDiscoveredProtocol(pick) {
   if (!state.discovery.protocols?.length || !summary) return;
   state.discoveryPick = pick;
   $('#acc-transport').value = pick;
+  updateAccountProtocolFields();
   box.querySelectorAll('[data-proto]').forEach((btn) => btn.classList.toggle('active', btn.dataset.proto === pick));
   summary.innerHTML = discoverySummary(state.discovery, pick);
 }
@@ -6970,41 +6994,51 @@ async function handleAccountAction(action, id) {
       toast('请填写邮箱地址', 'error');
       return;
     }
-    const smtpSecure = $('#acc-smtp-secure').value;
-    const pop3Secure = $('#acc-pop3-secure').value;
-    try {
-      const created = await api('/accounts', {
-        method: 'POST',
-        body: {
-          providerId,
-          email,
-          password: $('#acc-password').value,
-          imapHost: $('#acc-imap-host').value,
-          imapPort: Number($('#acc-imap-port').value) || undefined,
-          smtpHost: $('#acc-smtp-host').value,
-          smtpPort: Number($('#acc-smtp-port').value) || undefined,
-          smtpSecure: smtpSecure === 'tls',
-          smtpPlain: smtpSecure === 'plain',
-          pop3Host: $('#acc-pop3-host').value,
-          pop3Port: Number($('#acc-pop3-port').value) || undefined,
-          pop3Secure: pop3Secure === 'tls',
-          pop3Plain: pop3Secure === 'plain',
-          ewsUrl: $('#acc-ews').value,
-          transport: $('#acc-transport').value,
-        },
+    const transport = $('#acc-transport').value;
+    const body = { providerId, email, transport, password: $('#acc-password').value };
+    if (transport === 'ews') {
+      body.ewsUrl = $('#acc-ews').value;
+    }
+    if (transport === 'imap' || transport === 'pop3') {
+      const smtpSecure = $('#acc-smtp-secure').value;
+      Object.assign(body, {
+        smtpHost: $('#acc-smtp-host').value,
+        smtpPort: Number($('#acc-smtp-port').value) || undefined,
+        smtpSecure: smtpSecure === 'tls',
+        smtpPlain: smtpSecure === 'plain',
       });
-      toast(`已添加 ${created.email}，正在测试连接…`);
+    }
+    if (transport === 'imap') {
+      body.imapHost = $('#acc-imap-host').value;
+      body.imapPort = Number($('#acc-imap-port').value) || undefined;
+    }
+    if (transport === 'pop3') {
+      const pop3Secure = $('#acc-pop3-secure').value;
+      Object.assign(body, {
+        pop3Host: $('#acc-pop3-host').value,
+        pop3Port: Number($('#acc-pop3-port').value) || undefined,
+        pop3Secure: pop3Secure === 'tls',
+        pop3Plain: pop3Secure === 'plain',
+      });
+    }
+    const button = $('[data-acc-action="create"]');
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      toast(`正在测试 ${protocolLabel(transport)} 连接…`);
+      const created = await api('/accounts', { method: 'POST', body });
+      toast(`已保存 ${created.email}，开始同步`);
       await refreshBootstrap();
       try {
-        await api(`/accounts/${created.id}/test`, { method: 'POST' });
-        toast('连接成功，开始同步');
         await api(`/accounts/${created.id}/sync`, { method: 'POST' });
         await loadThreads();
       } catch (err) {
-        toast(`连接失败：${err.message}`, 'error', 8000);
+        toast(`账号已保存，首次同步失败：${err.message}`, 'error', 8000);
       }
     } catch (err) {
       toast(err.message, 'error', 6000);
+    } finally {
+      button.disabled = false;
     }
     return;
   }

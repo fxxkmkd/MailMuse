@@ -59,6 +59,9 @@ pub struct AppState {
     /// account (the last writer would resurrect stale flags). Same pattern as
     /// `refresh_locks` — tokio mutexes, held across awaits.
     pub sync_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes saving verified password accounts so concurrent adds reuse
+    /// the same record for the same provider, address and protocol.
+    pub account_setup_lock: tokio::sync::Mutex<()>,
     /// Whether the main window is in the foreground. The adaptive poller runs
     /// 20 s intervals while the user is actively looking (and right after a
     /// send), 45 s while the app sits in the tray.
@@ -233,6 +236,7 @@ impl AppState {
             streaming_live: Mutex::new(HashSet::new()),
             refresh_locks: Mutex::new(HashMap::new()),
             sync_locks: Mutex::new(HashMap::new()),
+            account_setup_lock: tokio::sync::Mutex::new(()),
             foreground: std::sync::atomic::AtomicBool::new(true),
             last_send_at: Mutex::new(None),
             folder_sync: Mutex::new(HashMap::new()),
