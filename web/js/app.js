@@ -573,8 +573,6 @@ const state = {
   ai: { summary: null, tasks: null, draft: null, loading: false, threadId: null },
   translation: null,
   compose: { mode: 'new', thread: null, minimized: false, files: [] },
-  /** Content kept when the composer is closed without sending. */
-  composeStash: null,
   localDrafts: [],
   composeFileCache: {},
   settingsTab: 'accounts',
@@ -3665,28 +3663,9 @@ function openCompose({ mode = 'new', thread = null, message = null, restoring = 
   $('#compose-bcc-row').hidden = true;
   $('#btn-compose-cc').textContent = $('#compose-cc-row').hidden ? '抄送 / 密送' : '收起抄送';
 
-  // Restore a draft that was stashed by closing the window (only for a fresh
-  // message — a reply starts from the quoted thread).
-  const stash = mode === 'new' ? state.composeStash : null;
-  if (stash) {
-    chipsSet('to', stash.to || []);
-    chipsSet('cc', stash.cc || []);
-    chipsSet('bcc', stash.bcc || []);
-    $('#compose-cc-row').hidden = !chipState.cc.length;
-    $('#compose-bcc-row').hidden = !chipState.bcc.length;
-    $('#btn-compose-cc').textContent = $('#compose-cc-row').hidden ? '抄送 / 密送' : '收起抄送';
-    $('#compose-subject').value = stash.subject || '';
-    editor.innerHTML = stash.html || '<div><br></div>';
-    state.compose.files = stash.files || [];
-    state.compose.quoteHtml = stash.quoteHtml || '';
-    state.compose.signatureHtml = stash.signatureHtml || '';
-    state.compose.accountId = stash.accountId || state.compose.accountId;
-    state.compose.draftId = stash.draftId || null;
-    state.composeStash = null;
-    toast('已恢复上次未发送的内容', 'ok', 2600);
-  } else {
-    editor.innerHTML = `<div><br></div>${state.compose.signatureHtml}${quoteHtml}`;
-  }
+  // Starting a new message always opens a clean composer. Saved drafts remain
+  // available in the Drafts folder and are restored only when selected there.
+  editor.innerHTML = `<div><br></div>${state.compose.signatureHtml}${quoteHtml}`;
 
   editor.dataset.empty = composeIsEmpty(editor) ? 'true' : 'false';
   renderComposeFrom(state.compose.accountId);
@@ -3706,32 +3685,28 @@ function closeCompose() {
   const cc = recipientList('cc');
   const bcc = recipientList('bcc');
   const subject = $('#compose-subject')?.value || '';
-  if (editor && (to.length || cc.length || bcc.length || subject.trim() || !composeIsEmpty(editor) || state.compose?.files?.length)) {
-    state.composeStash = {
-      to,
-      cc,
-      bcc,
-      subject,
-      html: editor.innerHTML,
-      quoteHtml: state.compose?.quoteHtml || '',
-      signatureHtml: state.compose?.signatureHtml || '',
-      files: state.compose?.files || [],
-      accountId: state.compose?.accountId || null,
-      draftId: state.compose?.draftId || null,
-    };
-    persistComposeDraft().catch((err) => toast(`草稿自动保存失败：${err.message}`, 'error', 6000));
-  }
+  const hasDraftContent = editor && (
+    to.length || cc.length || bcc.length || subject.trim() || !composeIsEmpty(editor) || state.compose?.files?.length
+  );
+  const saveOnClose = hasDraftContent
+    ? persistComposeDraft().then((saved) => {
+      if (saved) toast('已保存到草稿箱', 'ok', 2600);
+      return saved;
+    }).catch((err) => {
+      toast(`草稿自动保存失败：${err.message}`, 'error', 6000);
+    })
+    : Promise.resolve(null);
   $('#compose').hidden = true;
   closeComposePops();
   state.compose = { mode: 'new', thread: null, minimized: false, files: [] };
   renderComposeFiles();
+  return saveOnClose;
 }
 
 /** Close after a successful send/discard: nothing left to restore. */
 function resetCompose() {
   clearTimeout(composeDraftTimer);
   if (state.compose?.draftId) deleteLocalDraft(state.compose.draftId).catch(() => {});
-  state.composeStash = null;
   $('#compose').hidden = true;
   closeComposePops();
   $('#btn-compose-discard').disabled = true;
@@ -6666,8 +6641,7 @@ function onGlobalKey(event) {
     if (!$('#settings-modal').hidden) return closeSettings();
     if ($('#move-pop') && !$('#move-pop').hidden) return closeMovePop();
     if (!$('#compose').hidden) {
-      // First Escape dismisses an open popover, the second one closes (and
-      // stashes) the composer.
+      // First Escape dismisses an open popover; the second closes the composer.
       const openPop = COMPOSE_POPS.map((selector) => $(selector)).find((node) => node && !node.hidden);
       if (openPop) {
         closeComposePops();
