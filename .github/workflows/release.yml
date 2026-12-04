@@ -187,7 +187,9 @@ jobs:
             | `MailMuse_<version>_x64_en-US.msi` | WiX MSI, for managed / enterprise deployment |
 
             Both need the Microsoft Edge WebView2 runtime; the installers fetch it
-            automatically if it is missing. Data lives in `%APPDATA%\MailMuse`.
+            automatically if it is missing. Data lives in the `data` folder beside
+            `MailMuse.exe` by default, with `%APPDATA%\MailMuse` as the fallback
+            when that folder is not writable. `MAILMUSE_DATA_DIR` overrides the location.
           releaseDraft: true
           prerelease: false
           # No in-app updater is configured, so do not generate `latest.json`.
