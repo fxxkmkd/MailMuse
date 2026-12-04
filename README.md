@@ -7,6 +7,9 @@
 [![Rust](https://img.shields.io/badge/rust-1.78%2B-orange.svg)](https://www.rust-lang.org)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24c8db.svg)](https://tauri.app)
 [![Release](https://github.com/fxxkmkd/MailMuse/actions/workflows/release.yml/badge.svg)](https://github.com/fxxkmkd/MailMuse/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/fxxkmkd/MailMuse?label=latest)](https://github.com/fxxkmkd/MailMuse/releases/latest)
+
+**[下载最新版 MailMuse](https://github.com/fxxkmkd/MailMuse/releases/latest)** · Windows 10 / 11 · 免费开源
 
 ![MailMuse 主界面](docs/screenshot.png)
 
@@ -20,6 +23,7 @@
 | 主流邮箱都能登 | OAuth2（Google、Microsoft 365）+ IMAP/SMTP（QQ、163、126、iCloud、Zoho、Fastmail、阿里云…）+ POP3 + Exchange EWS + 本机 Outlook（Simple MAPI） |
 | 新邮件自己出现 | 每个 IMAP 账号常驻一条 `IDLE` 长连接，Exchange 账号常驻一条 `StreamingSubscription` 长连接；服务器一有动静就同步并推给界面，新邮件弹系统通知 |
 | 几千封也不卡 | 会话复用 + 两阶段拉取（先元数据、后正文）+ `UIDVALIDITY` 增量游标；列表滚到底自动续拉更早的邮件 |
+| 写一半可以随时离开 | 写信内容自动保存到草稿箱；关闭写信窗口时保存并提示。点「写邮件」开启空白新邮件，需要继续编辑时从草稿箱打开 |
 | 邮件里的活会丢 | 待办提取：标题、负责人、截止日、优先级、出处，可导出 Markdown / ICS |
 | 长邮件串看不懂 | 一键摘要：核心结论、未决问题、截止时间、下一步动作，按线程缓存 15 分钟 |
 | 回信费脑子 | 结合线程上下文生成草稿，可指定语气与语言；未覆盖的问题留 `[TODO]` 而不是瞎编 |
@@ -36,7 +40,7 @@
 
 ## 安装
 
-到 [Releases](https://github.com/fxxkmkd/MailMuse/releases) 下载任一安装包，双击按向导完成。**按当前用户安装，不需要管理员权限**，也不需要预装 Rust、Node 或 .NET。
+到 [Releases](https://github.com/fxxkmkd/MailMuse/releases/latest) 下载最新版安装包，双击按向导完成。**按当前用户安装，不需要管理员权限**，也不需要预装 Rust、Node 或 .NET。
 
 | | |
 | --- | --- |
