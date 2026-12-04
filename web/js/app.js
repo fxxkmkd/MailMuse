@@ -8,6 +8,7 @@
 
 import { api, boot, runtime } from './api.js';
 import { bindStaticLabels, currentLanguage, languages, setLanguage, t } from './i18n.js';
+import { replyRecipients } from './reply.js';
 import { reservedShortcut, shortcutBindings, shortcutConflict, shortcutKey, shortcuts } from './shortcuts.js';
 
 const TAU = window.__TAURI__;
@@ -3274,10 +3275,10 @@ function applyFontSize(px) {
   });
 }
 
-function defaultSignature() {
+function defaultSignature(account = currentAccount()) {
   const configured = state.settings?.compose?.signature || '';
   if (configured.trim()) return configured;
-  return currentAccount()?.signature || '';
+  return account?.signature || '';
 }
 
 /** Plain-text signature → HTML. Escaped line by line, so a pasted `<script>`
@@ -3579,7 +3580,7 @@ function bindChipField(field) {
   input.addEventListener('input', () => acUpdate(field));
 }
 
-function openCompose({ mode = 'new', thread = null, restoring = false } = {}) {
+function openCompose({ mode = 'new', thread = null, message = null, restoring = false } = {}) {
   const layer = $('#compose');
   const editor = composeEditor();
 
@@ -3596,14 +3597,16 @@ function openCompose({ mode = 'new', thread = null, restoring = false } = {}) {
   $('#compose-format').hidden = !formatBarPreferred();
   $('#compose-ai-hint').hidden = true;
 
-  const me = currentAccount();
-  const last = thread?.messages?.[thread.messages.length - 1];
+  const composeIdentity = mode === 'new' ? currentAccount() : accountFor(thread?.accountId) || currentAccount();
+  const last = message || thread?.messages?.[thread.messages.length - 1];
   const quoteHtml = mode === 'new' ? '' : buildQuote(last);
-  const sig = defaultSignature();
+  const sig = defaultSignature(composeIdentity);
+  const recipients = mode === 'new' || mode === 'forward' ? { to: [], cc: [] } : replyRecipients(last, mode === 'reply-all', composeIdentity);
 
   state.compose = {
     mode,
     thread,
+    replyMessage: mode === 'new' ? null : last,
     files: [],
     minimized: false,
     quoteHtml,
@@ -3618,16 +3621,12 @@ function openCompose({ mode = 'new', thread = null, restoring = false } = {}) {
   chipsReset();
   chipsSet(
     'to',
-    mode === 'new'
-      ? []
-      : mode === 'forward'
-        ? []
-        : [last?.reply_to?.email || last?.from?.email, ...(mode === 'reply-all' ? (last?.to || []).map((a) => a.email).filter((e) => e && e !== me?.email) : [])].filter(Boolean),
+    recipients.to,
   );
   const subject = last?.subject || '';
   $('#compose-subject').value =
     mode === 'new' ? '' : mode === 'forward' ? (subject.startsWith('Fwd:') ? subject : `Fwd: ${subject}`) : subject.startsWith('Re:') ? subject : `Re: ${subject}`;
-  chipsSet('cc', mode === 'reply-all' ? (last?.cc || []).map((a) => a.email) : []);
+  chipsSet('cc', recipients.cc);
   chipsSet('bcc', []);
   $('#compose-cc-row').hidden = !chipState.cc.length;
   $('#compose-bcc-row').hidden = true;
@@ -3727,7 +3726,7 @@ function composeHtml(editor = composeEditor()) {
 
 function composePayload(account, { to, cc, bcc, attachments }) {
   const editor = composeEditor();
-  const last = state.compose?.thread?.messages?.[state.compose.thread.messages.length - 1];
+  const last = state.compose?.replyMessage || state.compose?.thread?.messages?.[state.compose.thread.messages.length - 1];
   return {
     accountId: account.id,
     // Send as the alias when one is picked; the backend drops it unless the
@@ -3762,6 +3761,7 @@ function composeSnapshot() {
   return {
     mode: state.compose?.mode || 'new',
     thread: state.compose?.thread || null,
+    message: state.compose?.replyMessage || null,
     accountId: state.compose?.accountId || null,
     fromAlias: state.compose?.fromAlias || '',
     to: recipientList('to'),
@@ -3776,7 +3776,7 @@ function composeSnapshot() {
 }
 
 function restoreCompose(snap) {
-  openCompose({ mode: snap.mode, thread: snap.thread, restoring: true });
+  openCompose({ mode: snap.mode, thread: snap.thread, message: snap.message, restoring: true });
   chipsSet('to', snap.to);
   chipsSet('cc', snap.cc);
   chipsSet('bcc', snap.bcc);
@@ -6170,7 +6170,7 @@ function bindEvents() {
     if (!message) return;
     if (act.dataset.msgAct === 'translate') translateMessage(message.id);
     if (act.dataset.msgAct === 'speak') speak(message.text, detectLang(message.text));
-    if (act.dataset.msgAct === 'reply') openCompose({ mode: 'reply', thread: state.thread });
+    if (act.dataset.msgAct === 'reply') openCompose({ mode: 'reply', thread: state.thread, message });
   });
 
   $('#btn-back').addEventListener('click', () => {
