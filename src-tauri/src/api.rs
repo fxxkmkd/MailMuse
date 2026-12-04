@@ -3281,6 +3281,25 @@ pub async fn save_draft(
     Ok(json!(body))
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteDraftRequest {
+    pub id: String,
+}
+
+#[tauri::command]
+pub async fn delete_draft(
+    state: tauri::State<'_, Arc<AppState>>,
+    body: DeleteDraftRequest,
+) -> ApiResult<Value> {
+    let deleted = state
+        .store
+        .drafts
+        .delete(&body.id)
+        .map_err(ApiError::from)?;
+    Ok(json!({ "ok": true, "deleted": deleted }))
+}
+
 /* ---------------------------------------------------------------- settings */
 
 #[tauri::command]
@@ -4524,6 +4543,7 @@ mod wire_args {
             "discover_mail_config" => parse::<WithEmail>(args.clone(), command),
             "get_attachment" => parse::<AttachmentQuery>(wrapped("query")?, command),
             "save_draft" => parse::<crate::model::Draft>(wrapped("body")?, command),
+            "delete_draft" => parse::<DeleteDraftRequest>(wrapped("body")?, command),
             "ai_summary" | "ai_tasks" => parse::<AiThreadRequest>(wrapped("body")?, command),
             "ai_draft" => parse::<DraftRequest>(wrapped("body")?, command),
             "ai_search" => parse::<SearchRequest>(wrapped("body")?, command),

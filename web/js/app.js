@@ -575,6 +575,8 @@ const state = {
   compose: { mode: 'new', thread: null, minimized: false, files: [] },
   /** Content kept when the composer is closed without sending. */
   composeStash: null,
+  localDrafts: [],
+  composeFileCache: {},
   settingsTab: 'accounts',
   /** Auto-discovery: last result, which address it belongs to, and the run in
    *  flight (so a second click cannot start a duplicate probe). */
@@ -1384,6 +1386,11 @@ async function loadThreads({ silent = false, more = false } = {}) {
   if (!silent && !more) $('#thread-list').innerHTML = skeleton(4);
   state.loadingThreads = true;
   try {
+    if (state.folder === 'drafts' && !state.query) {
+      const drafts = await api('/drafts');
+      if (seq !== state.listSeq) return;
+      state.localDrafts = drafts || [];
+    }
     // The 未读 / 重要 favorites are virtual views: they filter unread or
     // starred mail across every normal folder. Sending an empty `folder`
     // (with the unread/starred flag) tells the backend to skip the
@@ -1515,6 +1522,31 @@ function hideAiBanner() {
 function renderList() {
   const list = $('#thread-list');
   const empty = $('#list-empty');
+
+  if (state.folder === 'drafts' && !state.query) {
+    const drafts = state.localDrafts || [];
+    if (!drafts.length && !state.threads.length) {
+      list.innerHTML = '';
+      empty.hidden = false;
+      $('#empty-title').textContent = '草稿箱是空的';
+      $('#empty-hint').textContent = '写到一半的邮件会自动保存在这里。';
+      $('#btn-demo').hidden = true;
+      $('#list-meta').textContent = '';
+      return;
+    }
+    empty.hidden = true;
+    list.innerHTML = drafts.map((d) => `<div class="thread-row" data-local-draft="${esc(d.id)}">
+      <span class="row-avatar">${icon('draft')}</span><div class="row-main">
+        <div class="row-line1"><span class="sender">${esc((d.to || '').trim() || '未填写收件人')}</span><span class="date">${esc(fmtDate(d.updatedAt))}</span></div>
+        <span class="subject">${esc(d.subject || '（无主题）')}</span><span class="preview">${esc((d.body || '').slice(0, 180) || '暂无正文')}</span>
+      </div><div class="row-side"><button class="icon-btn sm" data-delete-draft="${esc(d.id)}" title="删除草稿">${icon('trash')}</button></div>
+    </div>`).join('') + state.threads.map((t) => `<div class="thread-row" data-thread="${esc(t.id)}">
+      <span class="row-avatar">${icon('draft')}</span><div class="row-main"><div class="row-line1"><span class="sender">${esc(t.participants?.[0]?.email || '服务器草稿')}</span></div>
+      <span class="subject">${esc(t.subject || '（无主题）')}</span><span class="preview">${esc(t.snippet || '')}</span></div>
+      <span class="date">${esc(fmtDate(t.lastDate))}</span></div>`).join('');
+    $('#list-meta').textContent = `${drafts.length + state.threads.length} 封草稿`;
+    return;
+  }
 
   if (!state.threads.length) {
     list.innerHTML = '';
@@ -3585,11 +3617,11 @@ function openCompose({ mode = 'new', thread = null, message = null, restoring = 
   const editor = composeEditor();
 
   if (!layer.hidden && !restoring) {
-    state.compose.minimized = false;
-    syncComposeChrome();
-    editor.focus({ preventScroll: true });
-    if (mode !== 'new') toast('请先处理当前正在编辑的邮件');
-    return false;
+    // Gmail-style compose switching: preserve the current message as its own
+    // draft, then open the requested reply/new message in the same composer.
+    clearTimeout(composeDraftTimer);
+    persistComposeDraft().catch(() => {});
+    layer.hidden = true;
   }
   layer.hidden = false;
   layer.dataset.mode = 'side';
@@ -3615,6 +3647,7 @@ function openCompose({ mode = 'new', thread = null, message = null, restoring = 
     // Reply/forward goes out from the mailbox that received the mail; a new
     // message from the account currently being browsed.
     accountId: mode === 'new' ? state.accountId : thread?.accountId || state.accountId,
+    draftId: null,
   };
 
   $('#compose-title').textContent = composeTitleFor(mode);
@@ -3648,6 +3681,7 @@ function openCompose({ mode = 'new', thread = null, message = null, restoring = 
     state.compose.quoteHtml = stash.quoteHtml || '';
     state.compose.signatureHtml = stash.signatureHtml || '';
     state.compose.accountId = stash.accountId || state.compose.accountId;
+    state.compose.draftId = stash.draftId || null;
     state.composeStash = null;
     toast('已恢复上次未发送的内容', 'ok', 2600);
   } else {
@@ -3666,6 +3700,7 @@ function openCompose({ mode = 'new', thread = null, message = null, restoring = 
 
 /** Closing keeps the text around: an accidental close should not lose a draft. */
 function closeCompose() {
+  clearTimeout(composeDraftTimer);
   const editor = composeEditor();
   const to = recipientList('to');
   const cc = recipientList('cc');
@@ -3682,7 +3717,9 @@ function closeCompose() {
       signatureHtml: state.compose?.signatureHtml || '',
       files: state.compose?.files || [],
       accountId: state.compose?.accountId || null,
+      draftId: state.compose?.draftId || null,
     };
+    persistComposeDraft().catch(() => {});
   }
   $('#compose').hidden = true;
   closeComposePops();
@@ -3692,6 +3729,8 @@ function closeCompose() {
 
 /** Close after a successful send/discard: nothing left to restore. */
 function resetCompose() {
+  clearTimeout(composeDraftTimer);
+  if (state.compose?.draftId) deleteLocalDraft(state.compose.draftId).catch(() => {});
   state.composeStash = null;
   $('#compose').hidden = true;
   closeComposePops();
@@ -3699,6 +3738,80 @@ function resetCompose() {
   chipsReset();
   state.compose = { mode: 'new', thread: null, minimized: false, files: [] };
   renderComposeFiles();
+}
+
+let composeDraftTimer = 0;
+let composeDraftSaving = Promise.resolve();
+
+function currentComposeDraft() {
+  const editor = composeEditor();
+  const c = state.compose || {};
+  const last = c.replyMessage || c.thread?.messages?.at(-1);
+  const account = accountFor(c.accountId) || currentAccount();
+  return {
+    id: c.draftId || '', accountId: c.accountId || account?.id || '',
+    to: recipientList('to').join(', '), cc: recipientList('cc').join(', '), bcc: recipientList('bcc').join(', '),
+    subject: $('#compose-subject')?.value || '', body: composePlainText(editor), html: editor?.innerHTML || '',
+    mode: c.mode || 'new', threadId: c.thread?.id || null, replyMessageId: last?.messageId || null,
+    references: last?.references || [], accountAlias: c.fromAlias || '',
+  };
+}
+
+function persistComposeDraft() {
+  if ($('#compose')?.hidden || !state.compose) return Promise.resolve(null);
+  const draft = currentComposeDraft();
+  const composeRef = state.compose;
+  if (!draft.id) draft.id = `draft_${crypto.randomUUID?.() || `${Date.now()}_${Math.random().toString(16).slice(2)}`}`;
+  composeRef.draftId = draft.id;
+  state.composeFileCache[draft.id] = [...(composeRef.files || [])];
+  if (!draft.to && !draft.cc && !draft.bcc && !draft.subject.trim() && !draft.body.trim()) return Promise.resolve(null);
+  composeDraftSaving = composeDraftSaving.catch(() => {}).then(async () => {
+    const saved = await api('/mail/draft', { method: 'POST', body: draft });
+    if (state.compose === composeRef) state.compose.draftId = saved.id;
+    state.localDrafts = [saved, ...(state.localDrafts || []).filter((d) => d.id !== saved.id)];
+    if (state.folder === 'drafts') renderList();
+    return saved;
+  });
+  return composeDraftSaving;
+}
+
+function queueComposeDraftSave() {
+  clearTimeout(composeDraftTimer);
+  composeDraftTimer = setTimeout(() => persistComposeDraft().catch(() => {}), 700);
+}
+
+async function deleteLocalDraft(id) {
+  await api('/mail/draft/delete', { method: 'POST', body: { id } });
+  delete state.composeFileCache[id];
+  state.localDrafts = (state.localDrafts || []).filter((d) => d.id !== id);
+  if (state.folder === 'drafts') renderList();
+}
+
+function editLocalDraft(id) {
+  const d = state.localDrafts.find((item) => item.id === id);
+  if (!d) return;
+  if (!openCompose({ mode: 'new' })) return;
+  chipsSet('to', (d.to || '').split(/[;,]/).map((s) => s.trim()).filter(Boolean));
+  chipsSet('cc', (d.cc || '').split(/[;,]/).map((s) => s.trim()).filter(Boolean));
+  chipsSet('bcc', (d.bcc || '').split(/[;,]/).map((s) => s.trim()).filter(Boolean));
+  $('#compose-subject').value = d.subject || '';
+  composeEditor().innerHTML = d.html || `<div>${esc(d.body || '')}</div>`;
+  state.compose.draftId = d.id;
+  state.compose.files = state.composeFileCache[d.id] || [];
+  state.compose.accountId = d.accountId || state.compose.accountId;
+  state.compose.fromAlias = d.accountAlias || '';
+  if (d.mode && d.mode !== 'new') {
+    state.compose.mode = d.mode;
+    state.compose.replyMessage = d.replyMessageId ? { messageId: d.replyMessageId, references: d.references || [] } : null;
+    state.compose.thread = d.threadId ? { id: d.threadId, accountId: d.accountId } : null;
+    $('#compose-title').textContent = composeTitleFor(d.mode);
+  }
+  renderComposeFrom(state.compose.accountId);
+  renderComposeFiles();
+  editor.dataset.empty = composeIsEmpty(composeEditor()) ? 'true' : 'false';
+  $('#compose-cc-row').hidden = !recipientList('cc').length;
+  $('#compose-bcc-row').hidden = !recipientList('bcc').length;
+  syncComposeChrome();
 }
 
 /** True when the editor holds anything at all (a quote or signature counts). */
@@ -3961,19 +4074,11 @@ async function saveComposeDraft() {
   closeComposePops();
   try {
     $('#compose-status').textContent = '正在保存草稿…';
-    await api('/mail/draft', {
-      method: 'POST',
-      body: {
-        id: '',
-        accountId: account.id,
-        to: recipientList('to').join(', '),
-        cc: recipientList('cc').join(', '),
-        bcc: recipientList('bcc').join(', '),
-        subject: $('#compose-subject').value,
-        body: composePlainText(),
-      },
-    });
+    const saved = await persistComposeDraft();
+    if (!saved) { toast('草稿内容为空'); return; }
     toast('已存为草稿');
+    // Manual save keeps the item in the draft box when the editor closes.
+    state.compose.draftId = null;
     resetCompose();
   } catch (err) {
     toast(err.message, 'error', 5000);
@@ -4287,6 +4392,12 @@ function bindComposeEvents() {
   const layer = $('#compose');
   const card = $('#compose-card');
   const editor = composeEditor();
+  $('#compose-subject').addEventListener('input', queueComposeDraftSave);
+  editor.addEventListener('input', queueComposeDraftSave);
+  for (const field of ['to', 'cc', 'bcc']) {
+    $(`#compose-${field}`).addEventListener('input', queueComposeDraftSave);
+    $(`#compose-${field}`).addEventListener('blur', queueComposeDraftSave);
+  }
 
   $('#btn-compose-close').addEventListener('click', closeCompose);
   $('#btn-compose-min').addEventListener('click', () => {
@@ -6058,6 +6169,14 @@ function bindEvents() {
   });
 
   $('#thread-list').addEventListener('click', async (event) => {
+    const removeDraft = event.target.closest('[data-delete-draft]');
+    if (removeDraft) {
+      event.stopPropagation();
+      await deleteLocalDraft(removeDraft.dataset.deleteDraft).catch((err) => toast(err.message, 'error'));
+      return;
+    }
+    const localDraft = event.target.closest('[data-local-draft]');
+    if (localDraft) { editLocalDraft(localDraft.dataset.localDraft); return; }
     // The 验证码 chip sits inside the row; copying must not open the mail.
     const otpChip = event.target.closest('[data-copy-otp]');
     if (otpChip) {

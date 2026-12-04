@@ -540,6 +540,16 @@ pub struct Draft {
     #[serde(default)]
     pub body: String,
     #[serde(default)]
+    pub html: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub reply_message_id: Option<String>,
+    #[serde(default)]
+    pub account_alias: String,
+    #[serde(default)]
     pub in_reply_to: Option<String>,
     #[serde(default)]
     pub references: Vec<String>,

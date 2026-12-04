@@ -9,6 +9,7 @@
 const NOW = Date.now();
 const ago = (mins) => new Date(NOW - mins * 60_000).toISOString();
 const ME = { name: '林可', email: 'ke.lin@acme.io' };
+const demoDrafts = [];
 
 const ACCOUNT = {
   id: 'acc_demo',
@@ -1185,7 +1186,20 @@ export const DEMO = {
         rows.sort((a, b) => String(b.date).localeCompare(String(a.date)));
         return { attachments: rows.slice(0, Number(query?.limit) || 200), total: rows.length };
       },
-      drafts: () => [],
+      drafts: () => [...demoDrafts].sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt))),
+      'mail/draft': ({ body }) => {
+        const row = { ...body, id: body?.id || `draft_${Date.now()}`, updatedAt: new Date().toISOString() };
+        const index = demoDrafts.findIndex((d) => d.id === row.id);
+        if (index >= 0) demoDrafts.splice(index, 1);
+        demoDrafts.unshift(row);
+        return row;
+      },
+      'mail/draft/delete': ({ body }) => {
+        const index = demoDrafts.findIndex((d) => d.id === body?.id);
+        if (index < 0) return { ok: true, deleted: false };
+        demoDrafts.splice(index, 1);
+        return { ok: true, deleted: true };
+      },
       stats: () => ({ accounts: [{ email: ACCOUNT.email, messages: 11, status: 'ok' }], byFolder: { inbox: 10, sent: 1 }, totalMessages: 11 }),
       health: () => ({ ok: true, version: '0.1.0-demo', demo: true }),
     };

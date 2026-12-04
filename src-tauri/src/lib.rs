@@ -225,6 +225,7 @@ pub fn run() {
             api::save_raw,
             api::list_drafts,
             api::save_draft,
+            api::delete_draft,
             api::get_settings,
             api::put_settings,
             api::ai_summary,

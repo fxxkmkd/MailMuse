@@ -14,6 +14,9 @@ export const calls = [
   ['/bootstrap'],
   ['/health'],
   ['/stats'],
+  ['/drafts'],
+  ['/mail/draft', { method: 'POST', body: { id: 'draft_test', accountId: 'acc_1', body: 'text', html: '<div>text</div>', mode: 'new', references: [] } }],
+  ['/mail/draft/delete', { method: 'POST', body: { id: 'draft_test' } }],
 
   // Native title bar follows the CSS theme (light palettes → light chrome).
   ['/ui/theme', { method: 'PUT', body: { theme: 'dark' } }],
