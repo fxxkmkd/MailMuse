@@ -3620,7 +3620,7 @@ function openCompose({ mode = 'new', thread = null, message = null, restoring = 
     // Gmail-style compose switching: preserve the current message as its own
     // draft, then open the requested reply/new message in the same composer.
     clearTimeout(composeDraftTimer);
-    persistComposeDraft().catch(() => {});
+    persistComposeDraft().catch((err) => toast(`草稿自动保存失败：${err.message}`, 'error', 6000));
     layer.hidden = true;
   }
   layer.hidden = false;
@@ -3690,7 +3690,7 @@ function openCompose({ mode = 'new', thread = null, message = null, restoring = 
 
   editor.dataset.empty = composeIsEmpty(editor) ? 'true' : 'false';
   renderComposeFrom(state.compose.accountId);
-  $('#compose-status').textContent = '';
+  setComposeStatus('', 'idle');
   $('#btn-compose-discard').disabled = !composeHasAnyContent(editor);
   renderComposeFiles();
   syncComposeChrome();
@@ -3706,7 +3706,7 @@ function closeCompose() {
   const cc = recipientList('cc');
   const bcc = recipientList('bcc');
   const subject = $('#compose-subject')?.value || '';
-  if (editor && (to.length || cc.length || bcc.length || subject.trim() || !composeIsEmpty(editor))) {
+  if (editor && (to.length || cc.length || bcc.length || subject.trim() || !composeIsEmpty(editor) || state.compose?.files?.length)) {
     state.composeStash = {
       to,
       cc,
@@ -3719,7 +3719,7 @@ function closeCompose() {
       accountId: state.compose?.accountId || null,
       draftId: state.compose?.draftId || null,
     };
-    persistComposeDraft().catch(() => {});
+    persistComposeDraft().catch((err) => toast(`草稿自动保存失败：${err.message}`, 'error', 6000));
   }
   $('#compose').hidden = true;
   closeComposePops();
@@ -3735,6 +3735,7 @@ function resetCompose() {
   $('#compose').hidden = true;
   closeComposePops();
   $('#btn-compose-discard').disabled = true;
+  setComposeStatus('', 'idle');
   chipsReset();
   state.compose = { mode: 'new', thread: null, minimized: false, files: [] };
   renderComposeFiles();
@@ -3742,6 +3743,14 @@ function resetCompose() {
 
 let composeDraftTimer = 0;
 let composeDraftSaving = Promise.resolve();
+
+function setComposeStatus(message, status = 'idle', detail = '') {
+  const el = $('#compose-status');
+  if (!el) return;
+  el.textContent = message;
+  el.dataset.state = status;
+  el.title = detail || message;
+}
 
 function currentComposeDraft() {
   const editor = composeEditor();
@@ -3761,14 +3770,30 @@ function persistComposeDraft() {
   if ($('#compose')?.hidden || !state.compose) return Promise.resolve(null);
   const draft = currentComposeDraft();
   const composeRef = state.compose;
+  const revision = composeRef.draftRevision || 0;
   if (!draft.id) draft.id = `draft_${crypto.randomUUID?.() || `${Date.now()}_${Math.random().toString(16).slice(2)}`}`;
   composeRef.draftId = draft.id;
   state.composeFileCache[draft.id] = [...(composeRef.files || [])];
-  if (!draft.to && !draft.cc && !draft.bcc && !draft.subject.trim() && !draft.body.trim()) return Promise.resolve(null);
+  if (!draft.to && !draft.cc && !draft.bcc && !draft.subject.trim() && !draft.body.trim() && !composeRef.files?.length) {
+    if (state.compose === composeRef && !$('#compose').hidden) setComposeStatus('', 'idle');
+    return Promise.resolve(null);
+  }
+  if (state.compose === composeRef && !$('#compose').hidden) setComposeStatus('正在保存草稿…', 'saving');
   composeDraftSaving = composeDraftSaving.catch(() => {}).then(async () => {
-    const saved = await api('/mail/draft', { method: 'POST', body: draft });
+    let saved;
+    try {
+      saved = await api('/mail/draft', { method: 'POST', body: draft });
+    } catch (error) {
+      if (state.compose === composeRef && (composeRef.draftRevision || 0) === revision && !$('#compose').hidden) {
+        setComposeStatus('草稿保存失败', 'error', error.message);
+      }
+      throw error;
+    }
     if (state.compose === composeRef) state.compose.draftId = saved.id;
     state.localDrafts = [saved, ...(state.localDrafts || []).filter((d) => d.id !== saved.id)];
+    if (state.compose === composeRef && (composeRef.draftRevision || 0) === revision && !$('#compose').hidden) {
+      setComposeStatus('已保存到草稿箱', 'saved');
+    }
     if (state.folder === 'drafts') renderList();
     return saved;
   });
@@ -3777,6 +3802,8 @@ function persistComposeDraft() {
 
 function queueComposeDraftSave() {
   clearTimeout(composeDraftTimer);
+  state.compose.draftRevision = (state.compose.draftRevision || 0) + 1;
+  setComposeStatus('有未保存的更改', 'dirty');
   composeDraftTimer = setTimeout(() => persistComposeDraft().catch(() => {}), 700);
 }
 
@@ -3994,7 +4021,7 @@ async function deliverUndoSend() {
     toast(err.message, 'error', 6000);
     // The mail never left: hand the text back instead of losing it.
     restoreCompose(pending.snap);
-    $('#compose-status').textContent = '发送失败';
+    setComposeStatus('发送失败', 'error');
   }
 }
 
@@ -4048,18 +4075,18 @@ async function sendMail() {
   const btn = $('#btn-send');
   btn.disabled = true;
   try {
-    $('#compose-status').textContent = files.length ? `正在处理 ${files.length} 个附件…` : '正在发送…';
+    setComposeStatus(files.length ? `正在处理 ${files.length} 个附件…` : '正在发送…', 'saving');
     const attachments = await uploadComposeFiles();
     const snap = composeSnapshot();
     const payload = composePayload(account, { to, cc, bcc, attachments });
-    $('#compose-status').textContent = '';
+    setComposeStatus('', 'idle');
     resetCompose();
     // The network call waits out the undo window; the composer is already
     // closed, which is what makes "send" feel instant.
     startUndoSend(snap, payload);
   } catch (err) {
     toast(err.message, 'error', 6000);
-    $('#compose-status').textContent = '发送失败';
+    setComposeStatus('发送失败', 'error');
   } finally {
     btn.disabled = false;
   }
@@ -4073,7 +4100,7 @@ async function saveComposeDraft() {
   }
   closeComposePops();
   try {
-    $('#compose-status').textContent = '正在保存草稿…';
+    setComposeStatus('正在保存草稿…', 'saving');
     const saved = await persistComposeDraft();
     if (!saved) { toast('草稿内容为空'); return; }
     toast('已存为草稿');
@@ -4082,7 +4109,7 @@ async function saveComposeDraft() {
     resetCompose();
   } catch (err) {
     toast(err.message, 'error', 5000);
-    $('#compose-status').textContent = '草稿保存失败';
+    setComposeStatus('草稿保存失败', 'error', err.message);
   }
 }
 
@@ -4118,7 +4145,7 @@ async function scheduleCompose() {
   }
   closeComposePops();
   try {
-    $('#compose-status').textContent = '正在排期…';
+    setComposeStatus('正在排期…', 'saving');
     const attachments = await uploadComposeFiles();
     await api('/mail/schedule', {
       method: 'POST',
@@ -4136,7 +4163,7 @@ async function scheduleCompose() {
     resetCompose();
   } catch (err) {
     toast(err.message, 'error', 6000);
-    $('#compose-status').textContent = '排期失败';
+    setComposeStatus('排期失败', 'error', err.message);
   }
 }
 
