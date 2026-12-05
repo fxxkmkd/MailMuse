@@ -186,17 +186,24 @@ async fn get_json(
     http: &reqwest::Client,
     url: &str,
     headers: Vec<(&'static str, String)>,
-) -> Option<Value> {
+) -> ApiResult<Value> {
     let mut req = http.get(url).timeout(std::time::Duration::from_secs(6));
     for (key, value) in headers {
         req = req.header(key, value);
     }
-    let res = req.send().await.ok()?;
-    if !res.status().is_success() {
-        return None;
+    let res = req
+        .send()
+        .await
+        .map_err(|_| ApiError::upstream("拉取模型列表连接失败，请检查服务地址与网络。"))?;
+    let status = res.status();
+    let text = res.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(ApiError::upstream(format!(
+            "拉取模型列表返回 HTTP {status}，请检查服务配置。"
+        )));
     }
-    let text = res.text().await.ok()?;
-    serde_json::from_str::<Value>(&text).ok()
+    serde_json::from_str::<Value>(&text)
+        .map_err(|_| ApiError::upstream("模型列表响应格式异常，请检查服务端接口。"))
 }
 
 pub async fn chat(
@@ -349,86 +356,107 @@ pub async fn chat(
     }
 }
 
-pub async fn list_models(http: &reqwest::Client, cfg: &ModelConfig, provider: &str) -> Vec<String> {
-    let suggested: Vec<String> = meta(provider)
-        .map(|m| m.suggested_models.iter().map(|s| s.to_string()).collect())
-        .unwrap_or_default();
-    let base = base_of(cfg, provider);
-
-    let discovered: Option<Vec<String>> = match provider {
-        "ollama" => get_json(http, &format!("{base}/api/tags"), vec![])
-            .await
-            .map(|v| {
-                v.get("models")
-                    .and_then(|m| m.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|m| {
-                                m.get("name").and_then(|n| n.as_str()).map(str::to_string)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
+fn parse_model_list(provider: &str, response: &Value) -> Vec<String> {
+    let models: Option<Vec<String>> = match provider {
+        "ollama" => response
+            .get("models")
+            .and_then(|m| m.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                    .collect()
             }),
-        "gemini" => get_json(
-            http,
-            &format!("{base}/models?pageSize=100"),
-            vec![("x-goog-api-key", cfg.api_key.clone())],
-        )
-        .await
-        .map(|v| {
-            v.get("models")
-                .and_then(|m| m.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
-                        .map(|n| n.trim_start_matches("models/").to_string())
-                        .collect()
-                })
-                .unwrap_or_default()
+        "gemini" => response
+            .get("models")
+            .and_then(|m| m.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
+                    .map(|n| n.trim_start_matches("models/").to_string())
+                    .collect()
+            }),
+        "anthropic" => response.get("data").and_then(|m| m.as_array()).map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("id").and_then(|n| n.as_str()).map(str::to_string))
+                .collect()
         }),
-        "anthropic" => get_json(
-            http,
-            &format!("{base}/v1/models"),
-            vec![
-                ("x-api-key", cfg.api_key.clone()),
-                ("anthropic-version", "2023-06-01".into()),
-            ],
-        )
-        .await
-        .map(|v| {
-            v.get("data")
-                .and_then(|m| m.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|m| m.get("id").and_then(|n| n.as_str()).map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default()
-        }),
-        _ => get_json(
-            http,
-            &format!("{base}/models"),
-            vec![("authorization", format!("Bearer {}", cfg.api_key))],
-        )
-        .await
-        .map(|v| {
-            v.get("data")
-                .and_then(|m| m.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|m| m.get("id").and_then(|n| n.as_str()).map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default()
-        }),
+        _ => response
+            .pointer("/data")
+            .and_then(|m| m.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("id").and_then(|n| n.as_str()).map(str::to_string))
+                    .collect()
+            }),
     };
+    let mut models = models.unwrap_or_default();
+    models.sort();
+    models.dedup();
+    models
+}
 
-    match discovered {
-        Some(mut list) if !list.is_empty() => {
-            list.sort();
-            list
+pub async fn list_models(
+    http: &reqwest::Client,
+    cfg: &ModelConfig,
+    provider: &str,
+) -> ApiResult<Vec<String>> {
+    let base = base_of(cfg, provider);
+    let response = match provider {
+        "ollama" => get_json(http, &format!("{base}/api/tags"), vec![]).await?,
+        "gemini" => {
+            get_json(
+                http,
+                &format!("{base}/models?pageSize=100"),
+                vec![("x-goog-api-key", cfg.api_key.clone())],
+            )
+            .await?
         }
-        _ => suggested,
+        "anthropic" => {
+            get_json(
+                http,
+                &format!("{base}/v1/models"),
+                vec![
+                    ("x-api-key", cfg.api_key.clone()),
+                    ("anthropic-version", "2023-06-01".into()),
+                ],
+            )
+            .await?
+        }
+        _ => {
+            get_json(
+                http,
+                &format!("{base}/models"),
+                vec![("authorization", format!("Bearer {}", cfg.api_key))],
+            )
+            .await?
+        }
+    };
+    Ok(parse_model_list(provider, &response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parser_returns_current_models_sorted_and_deduplicated() {
+        let response = serde_json::json!({ "models": [
+            { "name": "zeta:latest" }, { "name": "alpha:latest" }, { "name": "zeta:latest" }
+        ] });
+        assert_eq!(
+            parse_model_list("ollama", &response),
+            ["alpha:latest", "zeta:latest"]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_models_reports_connection_errors_instead_of_using_presets() {
+        let mut config = ModelConfig::default();
+        config.base_url = "http://127.0.0.1:1".into();
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let error = list_models(&http, &config, "ollama").await.unwrap_err();
+        assert!(error.message.contains("连接失败"));
+        assert!(!error.message.contains("127.0.0.1"));
     }
 }

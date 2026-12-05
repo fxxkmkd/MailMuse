@@ -3536,7 +3536,7 @@ pub async fn ai_models(
             None => guard.active_model(),
         }
     };
-    let models = ai_providers::list_models(&state.http(), &cfg, &provider).await;
+    let models = ai_providers::list_models(&state.http(), &cfg, &provider).await?;
     Ok(json!({ "provider": provider, "models": models }))
 }
 

@@ -5110,6 +5110,7 @@ function renderModelSettings(body) {
         <label>模型</label>
         <input id="model-name" value="${esc(active.model || '')}" list="model-suggestions">
         <datalist id="model-suggestions">${(meta.suggestedModels || []).map((m) => `<option value="${esc(m)}">`).join('')}</datalist>
+        <div id="model-discovered" class="help" aria-live="polite">拉取列表后，可在这里选择服务端实际提供的模型。</div>
       </div>
     </div>
     <div class="row-flex" style="gap:8px;margin-bottom:16px">
@@ -5134,7 +5135,10 @@ function renderModelSettings(body) {
       <div class="field"><label>温度（0 = 稳定，1 = 发散）</label><input id="model-temp" type="number" min="0" max="1" step="0.05" value="${ai.temperature}"></div>
       <div class="field"><label>单线程最多读取邮件数</label><input id="model-maxmsgs" type="number" min="4" max="80" value="${ai.features.maxThreadMessages}"></div>
     </div>
-    <button class="btn-primary" data-model-action="save">${icon('check')}保存模型设置</button>`;
+    <div class="row-flex" style="gap:8px;margin-top:16px">
+      <button class="btn-primary" data-model-action="save">${icon('check')}保存模型设置</button>
+      <button class="btn-secondary" data-model-action="clear">清除此服务商配置</button>
+    </div>`;
 }
 
 function renderTranslationSettings(body) {
@@ -7004,17 +7008,32 @@ function onSettingsClick(event) {
   const modelProvider = event.target.closest('[data-model-provider]');
   if (modelProvider) {
     const id = modelProvider.dataset.modelProvider;
+    const previous = state.settings.ai.activeProvider;
+    state.settings.ai.activeProvider = id;
+    renderModelSettings($('#settings-body'));
     saveSettings({ ai: { ...state.settings.ai, activeProvider: id } })
       .then((data) => {
         state.settings = data;
         renderModelSettings($('#settings-body'));
       })
-      .catch(() => {});
+      .catch(() => {
+        state.settings.ai.activeProvider = previous;
+        renderModelSettings($('#settings-body'));
+      });
     return;
   }
   const modelAction = event.target.closest('[data-model-action]')?.dataset.modelAction;
   if (modelAction) {
     handleModelAction(modelAction);
+    return;
+  }
+  const modelPick = event.target.closest('[data-model-pick]');
+  if (modelPick) {
+    const input = $('#model-name');
+    const model = modelPick.dataset.modelPick;
+    if (input) input.value = model;
+    const status = $('#model-discovered span');
+    if (status) status.textContent = `已选择「${model}」，保存设置后生效。`;
     return;
   }
   const trAction = event.target.closest('[data-tr-action]')?.dataset.trAction;
@@ -7337,15 +7356,65 @@ async function handleAccountAction(action, id) {
 async function handleModelAction(action) {
   const provider = state.settings.ai.activeProvider;
   if (action === 'fetch') {
+    const fetchButton = $('[data-model-action="fetch"]');
+    if (fetchButton) {
+      fetchButton.disabled = true;
+      fetchButton.textContent = '拉取中…';
+    }
     try {
       const data = await api(`/ai/models?provider=${encodeURIComponent(provider)}`);
+      if (state.settings.ai.activeProvider !== provider) return;
+      const models = [...new Set((data.models || []).map((m) => String(m).trim()).filter(Boolean))];
       const list = $('#model-suggestions');
-      if (list && data.models) {
-        list.innerHTML = data.models.map((m) => `<option value="${esc(m)}">`).join('');
+      if (list) {
+        list.innerHTML = models.map((m) => `<option value="${esc(m)}">`).join('');
       }
-      toast(`拉到 ${data.models?.length || 0} 个模型`);
+      const discovered = $('#model-discovered');
+      if (discovered) {
+        const current = $('#model-name')?.value.trim();
+        const matched = models.some((model) => model.toLowerCase() === current?.toLowerCase());
+        discovered.innerHTML = models.length
+          ? `<span>${matched ? '当前模型已在服务端列表中' : current ? `当前填写的「${esc(current)}」不在服务端列表中，可保留自定义名称或选择下方模型` : '选择一个服务端模型以更新配置：'}</span><div class="row-flex" style="gap:6px;flex-wrap:wrap;margin-top:8px">${models
+              .map((model) => `<button type="button" class="btn-secondary" data-model-pick="${esc(model)}">${esc(model)}</button>`)
+              .join('')}</div>`
+          : '没有发现可用模型，请检查服务地址和服务状态。';
+      }
+      toast(`拉到 ${models.length} 个模型`);
     } catch (err) {
-      toast(err.message, 'error');
+      if (state.settings.ai.activeProvider === provider) {
+        const discovered = $('#model-discovered');
+        if (discovered) discovered.textContent = `拉取失败：${err.message}。下拉预设项不代表服务端实际模型。`;
+        toast(err.message, 'error');
+      }
+    } finally {
+      if (fetchButton?.isConnected) {
+        fetchButton.disabled = false;
+        fetchButton.innerHTML = `${icon('refresh')}拉取模型列表`;
+      }
+    }
+    return;
+  }
+  if (action === 'clear') {
+    const confirmed = await askConfirm(
+      '这会清除当前服务商保存的 API Key 和模型名称，并将服务地址恢复为默认值。',
+      { title: '清除此服务商配置', kind: 'warning' },
+    );
+    if (!confirmed) return;
+    const meta = state.aiProviders.find((item) => item.id === provider) || {};
+    const providers = structuredClone(state.settings.ai.providers);
+    providers[provider] = {
+      ...providers[provider],
+      apiKey: '',
+      clearApiKey: true,
+      baseUrl: meta.defaultBaseUrl || '',
+      model: '',
+    };
+    try {
+      await saveSettings({ ai: { ...state.settings.ai, providers } });
+      renderSettings('models');
+      toast('已清除此服务商配置');
+    } catch {
+      // saveSettings already reports the failure.
     }
     return;
   }

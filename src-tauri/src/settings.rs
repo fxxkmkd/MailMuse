@@ -42,6 +42,9 @@ pub struct ModelConfig {
     pub api_key: String,
     pub base_url: String,
     pub model: String,
+    /// One-shot settings update flag; never persisted or returned to the UI.
+    #[serde(default, skip_serializing)]
+    pub clear_api_key: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +91,7 @@ impl Default for AiSettings {
                 api_key: String::new(),
                 base_url: "https://api.openai.com/v1".into(),
                 model: "gpt-4o-mini".into(),
+                clear_api_key: false,
             },
         );
         providers.insert(
@@ -96,6 +100,7 @@ impl Default for AiSettings {
                 api_key: String::new(),
                 base_url: "https://api.anthropic.com".into(),
                 model: "claude-3-5-sonnet-latest".into(),
+                clear_api_key: false,
             },
         );
         providers.insert(
@@ -104,6 +109,7 @@ impl Default for AiSettings {
                 api_key: String::new(),
                 base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
                 model: "gemini-2.0-flash".into(),
+                clear_api_key: false,
             },
         );
         providers.insert(
@@ -112,6 +118,7 @@ impl Default for AiSettings {
                 api_key: String::new(),
                 base_url: "http://127.0.0.1:11434".into(),
                 model: "llama3.1".into(),
+                clear_api_key: false,
             },
         );
         providers.insert(
@@ -120,6 +127,7 @@ impl Default for AiSettings {
                 api_key: String::new(),
                 base_url: "https://api.deepseek.com/v1".into(),
                 model: "deepseek-chat".into(),
+                clear_api_key: false,
             },
         );
         Self {
@@ -392,7 +400,10 @@ impl SettingsStore {
         let old = &self.current;
 
         for (name, cfg) in next.ai.providers.iter_mut() {
-            if cfg.api_key.trim().is_empty() {
+            if cfg.clear_api_key {
+                cfg.api_key.clear();
+                cfg.clear_api_key = false;
+            } else if cfg.api_key.trim().is_empty() {
                 if let Some(prev) = old.ai.providers.get(name) {
                     cfg.api_key = prev.api_key.clone();
                 }
@@ -696,6 +707,42 @@ mod tests {
         #[cfg(not(windows))]
         assert_eq!(back["network"]["password"], "s3cret");
         assert_eq!(back["network"]["mode"], "custom");
+    }
+
+    #[test]
+    fn model_settings_can_explicitly_clear_a_saved_api_key() {
+        let mut previous = Settings::default();
+        let openai = previous.ai.providers.get_mut("openai").unwrap();
+        openai.api_key = "saved-secret".into();
+        openai.model = "old-model".into();
+        let store = SettingsStore {
+            path: PathBuf::from("unused.json"),
+            current: previous,
+        };
+        let incoming: Settings = serde_json::from_value(json!({
+            "ai": {
+                "activeProvider": "openai",
+                "providers": {
+                    "openai": {
+                        "apiKey": "",
+                        "clearApiKey": true,
+                        "baseUrl": "https://api.openai.com/v1",
+                        "model": ""
+                    }
+                }
+            }
+        }))
+        .expect("settings with explicit key clear");
+
+        let merged = store.merged(incoming);
+        let config = merged.ai.providers.get("openai").unwrap();
+        assert!(config.api_key.is_empty());
+        assert!(config.model.is_empty());
+        assert!(!config.clear_api_key);
+        let persisted = serde_json::to_value(&merged).unwrap();
+        assert!(persisted["ai"]["providers"]["openai"]
+            .get("clearApiKey")
+            .is_none());
     }
 
     #[cfg(windows)]
