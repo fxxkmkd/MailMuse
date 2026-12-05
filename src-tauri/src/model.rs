@@ -360,9 +360,9 @@ pub struct EwsConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OauthTokens {
-    #[serde(default)]
+    #[serde(default, with = "crate::secret")]
     pub access_token: String,
-    #[serde(default)]
+    #[serde(default, with = "crate::secret::option")]
     pub refresh_token: Option<String>,
     /// Unix milliseconds.
     #[serde(default)]
@@ -391,7 +391,11 @@ pub struct Account {
     #[serde(default)]
     pub username: String,
     /// Write-only: never leaves the process.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        with = "crate::secret"
+    )]
     pub password: String,
     #[serde(default)]
     pub oauth: Option<OauthTokens>,

@@ -161,6 +161,11 @@ where
         self.rows.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    pub fn compact_now(&self) {
+        let _file_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.compact_locked();
+    }
+
     pub fn put(&self, item: T) -> std::io::Result<()> {
         let line = serde_json::to_string(&item)?;
         if let Some(parent) = self.path.parent() {
@@ -345,12 +350,57 @@ pub struct Store {
     pub bayes_meta: Jsonl<BayesMeta>,
 }
 
+#[cfg(all(test, windows))]
+mod secret_migration_tests {
+    use super::*;
+
+    #[test]
+    fn opening_legacy_accounts_rewrites_plaintext_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "mailmuse-account-migration-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("accounts.jsonl");
+        fs::write(
+            &path,
+            r#"{"id":"account-1","providerId":"custom","email":"user@example.com","password":"legacy-secret"}"#,
+        )
+        .unwrap();
+
+        let store = Store::open(&dir);
+        assert_eq!(
+            store.accounts.get("account-1").unwrap().password,
+            "legacy-secret"
+        );
+        let persisted = fs::read_to_string(&path).unwrap();
+        assert!(persisted.contains("dpapi:v1:"));
+        assert!(!persisted.contains("legacy-secret"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 impl Store {
     pub fn open(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
         let _ = fs::create_dir_all(&dir);
+        let accounts_path = dir.join("accounts.jsonl");
+        let accounts = Jsonl::open(&accounts_path);
+        let migrate_secrets = fs::read_to_string(&accounts_path)
+            .ok()
+            .is_some_and(|contents| {
+                contents.lines().any(|line| {
+                    serde_json::from_str::<Value>(line)
+                        .is_ok_and(|value| crate::secret::has_plaintext_secrets(&value))
+                })
+            });
+        if migrate_secrets {
+            accounts.compact_now();
+        }
         Self {
-            accounts: Jsonl::open(dir.join("accounts.jsonl")),
+            accounts,
             messages: Jsonl::open(dir.join("messages.jsonl")),
             drafts: Jsonl::open(dir.join("drafts.jsonl")),
             scheduled: Jsonl::open(dir.join("scheduled.jsonl")),

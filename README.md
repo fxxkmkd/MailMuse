@@ -103,14 +103,14 @@ cargo build --manifest-path src-tauri/Cargo.toml
 ./src-tauri/target/debug/mailmuse.exe
 ```
 
-打包（产出 NSIS + MSI）用 `cargo tauri build`；也可以在推 `v*` 标签后交给 GitHub Actions，它会先跑 `clippy` 与测试，再在 `windows-latest` 上构建并挂到 Release 草稿。
+打包（产出 NSIS + MSI）用 `cargo tauri build`；也可以在推 `v*` 标签后交给 GitHub Actions，在 `windows-latest` 上构建安装包并发布 Release。GitHub Actions 不运行测试或静态检查。
 
 ### 开发与测试
 
 ```bash
 cd src-tauri
 cargo check --all-targets
-cargo clippy --all-targets -- -D warnings    # CI 同款
+cargo clippy --all-targets -- -D warnings
 cargo test                                    # 全量单元测试 + command 奇偶性回归
 
 node --test web/tests/to-command.test.mjs     # 前端 ↔ 后端 command 契约

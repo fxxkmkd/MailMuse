@@ -2385,7 +2385,7 @@ dependencies = [
 
 [[package]]
 name = "mailmuse"
-version = "0.2.57"
+version = "0.2.58"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2412,6 +2412,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tokio",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

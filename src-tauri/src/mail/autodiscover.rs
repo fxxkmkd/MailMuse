@@ -1410,21 +1410,14 @@ fn connect_any(addrs: &[SocketAddr]) -> Result<TcpStream, ProbeError> {
 
 fn tls_connector() -> Option<&'static native_tls::TlsConnector> {
     static CONNECTOR: OnceLock<Option<native_tls::TlsConnector>> = OnceLock::new();
-    // Certificates are accepted blindly: this only reads a greeting, and the
-    // account keeps its own strict verification afterwards.
     CONNECTOR
-        .get_or_init(|| {
-            native_tls::TlsConnector::builder()
-                .danger_accept_invalid_certs(true)
-                .danger_accept_invalid_hostnames(true)
-                .build()
-                .ok()
-        })
+        .get_or_init(|| native_tls::TlsConnector::builder().build().ok())
         .as_ref()
 }
 
 /// One host, both ways round: an implicit TLS handshake first, then a plaintext
-/// greeting. Certificate mistakes are ignored on purpose (see `tls_connector`).
+/// greeting. TLS certificates and hostnames must validate before a greeting is
+/// trusted as a candidate server.
 fn probe_addrs(host: &str, addrs: &[SocketAddr]) -> Result<Probe, ProbeError> {
     probe_socket(host, || connect_any(addrs))
 }

@@ -22,6 +22,7 @@ mod move_queue;
 mod paths;
 mod proxy;
 mod query;
+mod secret;
 mod settings;
 mod state;
 mod store;

@@ -1,6 +1,6 @@
 //! Settings + secrets.
 //!
-//! Stored at `data/settings.json` (0600 on unix). The public view replaces every
+//! Stored at `data/settings.json` (DPAPI-protected secrets on Windows, 0600 on Unix). The public view replaces every
 //! secret with `{configured, hint}` so keys never reach the browser — which also
 //! means the frontend can round-trip the whole object without wiping them.
 
@@ -38,6 +38,7 @@ impl Default for Appearance {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ModelConfig {
+    #[serde(with = "crate::secret")]
     pub api_key: String,
     pub base_url: String,
     pub model: String,
@@ -133,9 +134,12 @@ impl Default for AiSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TranslationKeys {
+    #[serde(with = "crate::secret")]
     pub google: String,
+    #[serde(with = "crate::secret")]
     pub microsoft: String,
     pub microsoft_region: String,
+    #[serde(with = "crate::secret")]
     pub deepl: String,
     pub libretranslate_url: String,
 }
@@ -232,8 +236,10 @@ impl Default for SyncSettings {
 #[serde(rename_all = "camelCase", default)]
 pub struct OauthSettings {
     pub google_client_id: String,
+    #[serde(with = "crate::secret")]
     pub google_client_secret: String,
     pub microsoft_client_id: String,
+    #[serde(with = "crate::secret")]
     pub microsoft_client_secret: String,
 }
 
@@ -274,7 +280,7 @@ impl Default for ComposeSettings {
 /// `{configured, hint}` mask is exactly what broke the first proxy UI — the
 /// form round-trips the whole settings object on every save, so a masked value
 /// would silently wipe the saved password on an unrelated change. It lives in
-/// `settings.json` (0600 on unix) next to the OAuth secrets.
+/// `settings.json` next to the OAuth secrets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct NetworkSettings {
@@ -286,11 +292,13 @@ pub struct NetworkSettings {
     pub host: String,
     pub port: u16,
     pub username: String,
+    #[serde(with = "crate::secret")]
     pub password: String,
     /// Legacy single-string form (v0.2.16–0.2.19). Newer settings leave it
     /// empty; [`SettingsStore::load`] migrates a non-empty one into the
     /// structured fields above, and `proxy::parse` still understands it for
     /// environment variables.
+    #[serde(with = "crate::secret")]
     pub proxy: String,
 }
 
@@ -331,14 +339,22 @@ pub struct SettingsStore {
 impl SettingsStore {
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("settings.json");
-        let current = fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Settings>(&raw).ok())
-            .unwrap_or_default();
-        Self {
+        let loaded = fs::read_to_string(&path).ok().and_then(|raw| {
+            let has_plaintext_secrets = serde_json::from_str::<Value>(&raw)
+                .is_ok_and(|value| crate::secret::has_plaintext_secrets(&value));
+            serde_json::from_str::<Settings>(&raw)
+                .ok()
+                .map(|settings| (settings, has_plaintext_secrets))
+        });
+        let (current, migrate_secrets) = loaded.unwrap_or_default();
+        let mut store = Self {
             path,
             current: migrate_network(current),
+        };
+        if migrate_secrets {
+            let _ = store.save(store.current.clone());
         }
+        store
     }
 
     pub fn get(&self) -> &Settings {
@@ -669,8 +685,42 @@ mod tests {
         });
         let settings: Settings = serde_json::from_value(raw).expect("deserialise");
         let back = serde_json::to_value(&settings).expect("serialise");
+        #[cfg(windows)]
+        {
+            let stored = back["network"]["password"].as_str().unwrap();
+            assert!(stored.starts_with("dpapi:v1:"));
+            assert!(!stored.contains("s3cret"));
+            let restored: Settings = serde_json::from_value(back.clone()).expect("reload");
+            assert_eq!(restored.network.password, "s3cret");
+        }
+        #[cfg(not(windows))]
         assert_eq!(back["network"]["password"], "s3cret");
         assert_eq!(back["network"]["mode"], "custom");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn loading_legacy_settings_encrypts_secrets_immediately() {
+        let dir = std::env::temp_dir().join(format!(
+            "mailmuse-settings-migration-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            r#"{"network":{"mode":"custom","password":"legacy-secret"}}"#,
+        )
+        .unwrap();
+
+        let loaded = SettingsStore::load(&dir);
+        assert_eq!(loaded.current.network.password, "legacy-secret");
+        let persisted = fs::read_to_string(&path).unwrap();
+        assert!(persisted.contains("dpapi:v1:"));
+        assert!(!persisted.contains("legacy-secret"));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

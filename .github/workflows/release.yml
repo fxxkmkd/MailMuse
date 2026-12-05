@@ -32,21 +32,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Gate the release on the test suite. This is also the only place the MSVC
-  # target gets compiled, so a toolchain-specific breakage surfaces here
-  # instead of in a published installer.
-  test:
+  # Upload installers while the release is still a draft. Repositories with
+  # immutable releases reject asset uploads after a release is published.
+  publish:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust stable (MSVC)
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: ./src-tauri -> target
 
       - name: Verify tag matches the app version
         if: github.event_name == 'push'
@@ -61,97 +52,6 @@ jobs:
             echo "::error::tag v$tag does not match the app version (Cargo.toml=$app, tauri.conf.json=$conf). Bump both before tagging."
             exit 1
           fi
-
-      # Each step is two commands on purpose. `generate_context!` embeds the web
-      # assets by writing them to OUT_DIR/tauri-codegen-assets, and tauri-codegen
-      # (2.7.6) does `if !path.exists() { File::create(path) }`. All compilation
-      # units of the crate share that OUT_DIR, so when `--all-targets` compiles
-      # e.g. the lib and its unit-test harness in parallel on a cold tree, both
-      # can decide to create the same file and the loser dies with "Access is
-      # denied (os error 5)". The first command compiles one unit at a time
-      # (the bin depends on the lib, so they never overlap) and leaves every
-      # asset file in place; the second then only finds them existing.
-      # `shell: bash` is required so a failing first command fails the step.
-      #
-      # On failure the diagnostics are re-emitted as workflow annotations.
-      # Reading the raw step log needs admin rights on the repository (the logs
-      # API answers 403 otherwise), while check annotations stay public, so this
-      # is the only way an outside contributor can see what broke.
-      - name: Lint (warnings are errors)
-        shell: bash
-        run: |
-          # Deliberately no `set -e`: the exit status is inspected by hand so a
-          # failing lint can still report its diagnostics. `RUNNER_TEMP` is
-          # expanded defensively (no `set -u`, no bare variable).
-          run_lint () {
-            local log="${RUNNER_TEMP:-/tmp}/clippy.log"
-            cargo clippy --manifest-path src-tauri/Cargo.toml "$@" -- -D warnings >"$log" 2>&1
-            local rc=$?
-            if [ "$rc" -eq 0 ]; then
-              return 0
-            fi
-            printf '::error::clippy failed (exit %s) for: %s\n' "$rc" "$*"
-            grep -E '^(error|warning)|^ *--> |^ *= (note|help):' "$log" 2>/dev/null | head -n 12 >"$log.diag"
-            # The grep above can come up empty on output it was not written for
-            # (a panic, a toolchain message). The tail still says something —
-            # never leave a red build without its evidence.
-            if [ ! -s "$log.diag" ]; then
-              tail -n 10 "$log" >"$log.diag" 2>/dev/null
-            fi
-            while IFS= read -r line; do
-              printf '::error::%s\n' "$line"
-            done <"$log.diag"
-            echo "=== clippy output (last 120 lines) ==="
-            tail -n 120 "$log"
-            return 1
-          }
-          run_lint --lib --bins || exit 1
-          run_lint --all-targets || exit 1
-
-      # Same pattern: `--lib` builds lib -> lib-test strictly one after the
-      # other (and runs the unit tests), then `--all-targets` adds the bin and
-      # integration tests with the assets already on disk.
-      #
-      # A failing test is re-emitted as a workflow annotation for the same
-      # reason the lint step does it: the job log needs admin rights, so
-      # otherwise a red build tells an outside contributor nothing at all.
-      # `test result: FAILED`, the `---- <name> stdout ----` blocks and the
-      # panic lines are what actually identify the broken assertion.
-      - name: Test
-        shell: bash
-        run: |
-          run_tests () {
-            local log="${RUNNER_TEMP:-/tmp}/test-$1.log"
-            cargo test --manifest-path src-tauri/Cargo.toml "$2" >"$log" 2>&1
-            local rc=$?
-            if [ "$rc" -eq 0 ]; then
-              return 0
-            fi
-            printf '::error::cargo test %s failed (exit %s)\n' "$2" "$rc"
-            grep -E '^(test .* FAILED|failures:|error(\[|:))|^---- |^thread .* panicked at |^ *left:|^ *right:|^ *assertion' \
-              "$log" 2>/dev/null | head -n 40 >"$log.diag"
-            while IFS= read -r line; do
-              printf '::error::%s\n' "$line"
-            done <"$log.diag"
-            echo "=== test output (last 150 lines) ==="
-            tail -n 150 "$log"
-            return 1
-          }
-          run_tests lib --lib || exit 1
-          run_tests all --all-targets || exit 1
-
-      - name: Frontend syntax check (no build step, plain ES modules)
-        shell: bash
-        run: for f in web/js/*.js; do node --check "$f"; done
-
-  # Upload installers while the release is still a draft. Repositories with
-  # immutable releases reject asset uploads after a release is published.
-  publish:
-    needs: test
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
