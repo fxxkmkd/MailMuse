@@ -28,6 +28,41 @@ Téléchargez l’installateur `.exe` depuis [Releases](https://github.com/fxxkm
 
 MailMuse n’a ni compte utilisateur, ni télémétrie, ni synchronisation cloud. Les e-mails et identifiants restent sur l’appareil. Les requêtes IA sont envoyées directement au fournisseur configuré ; consultez ses règles de confidentialité avant utilisation.
 
+## Guide d’utilisation détaillé
+
+### Synchronisation et recherche
+
+MailMuse regroupe les messages liés en conversations à l’aide des en-têtes Message-ID, In-Reply-To et References, puis utilise le sujet normalisé comme solution de repli. Chaque compte IMAP maintient une connexion IDLE et ne synchronise que les changements. Exchange utilise une StreamingSubscription renouvelable. POP3 est interrogé périodiquement et ne fournit pas l’état lu du serveur. La liste charge d’abord les métadonnées, puis le corps si nécessaire ; le défilement permet de charger les messages plus anciens.
+
+La recherche est locale et comprend les filtres de type Gmail : from:, subject:, has:attachment, is:unread, after: et larger:. La recherche sémantique facultative envoie au modèle choisi uniquement l’expéditeur, la date, l’objet et un extrait des messages candidats.
+
+### Rédaction et gestion des messages
+
+L’éditeur propose la mise en forme, plusieurs destinataires, des signatures et alias d’expéditeur propres à chaque compte, ainsi que l’enregistrement automatique des brouillons. Une alerte peut signaler qu’un message mentionne une pièce jointe sans fichier sélectionné. Un message envoyé peut être annulé pendant cinq secondes. Les réponses et réponses à tous déterminent les destinataires à partir des en-têtes et retirent vos propres adresses.
+
+Le centre des pièces jointes rassemble les fichiers non intégrés aux messages de tous les comptes. Filtrez par nom, puis ouvrez ou enregistrez un fichier sans retrouver le message d’origine. Les images et les PDF sont prévisualisés dans le volet de lecture ; les autres formats s’ouvrent avec une application du système. Le message original peut être exporté au format EML.
+
+### Configuration de l’IA, de la traduction et de la voix
+
+L’IA est facultative. Choisissez le fournisseur et le modèle dans Paramètres → Modèles IA. Saisissez une clé uniquement pour les services qui en ont besoin et testez la connexion avant usage. Pour Ollama en local, démarrez le service à http://127.0.0.1:11434 après avoir téléchargé un modèle. La liste des modèles interroge le service configuré ; un nom suggéré ne garantit pas que le modèle existe chez ce fournisseur.
+
+Plusieurs moteurs de traduction sont disponibles, dont Microsoft Edge et des modèles d’IA. La lecture vocale et la dictée utilisent les composants vocaux de Windows ; les voix disponibles dépendent des langues installées.
+
+### Emplacement des données, sauvegardes et confidentialité
+
+Par défaut, le profil se trouve dans le dossier data à côté de l’exécutable. Définissez MAILMUSE_DATA_DIR avant le lancement pour choisir un autre emplacement. Fermez l’application avant de sauvegarder tout ce dossier : il contient le cache local des messages, les paramètres et les identifiants. La désinstallation conserve le dossier. Une sauvegarde pouvant contenir des secrets, protégez-la.
+
+MailMuse ne propose ni synchronisation cloud ni récupération de compte. Si vous configurez un fournisseur d’IA hébergé, les seules données décrites plus haut lui sont envoyées directement et restent soumises à ses conditions et à sa politique de conservation. Ollama exécute les modèles localement, mais leur téléchargement nécessite une connexion réseau.
+
+### Autres limites
+
+La version distribuée cible Windows 10/11. Simple MAPI ne couvre que la boîte de réception et Outlook doit avoir la même architecture que MailMuse (32 ou 64 bits). Les pièces jointes sont limitées à 20 Mo par message et les messages bruts à 48 Mo. L’envoi programmé nécessite que MailMuse reste ouvert ; un échec n’est pas automatiquement réessayé.
+
+## Notes de développement
+
+Le dossier web/ contient le frontend en modules ES sans étape de compilation ; src-tauri/ contient l’application Rust/Tauri. Aucun paquet frontend n’est à installer. Le workflow de publication construit les installateurs Windows lorsqu’un tag de version est poussé ; il ne remplace pas les tests locaux.
+
+
 ## Documentation
 
 - [Architecture et fonctionnalités](architecture.md)
