@@ -277,11 +277,10 @@ impl AppState {
 
     /// A client for an upload-shaped EWS call (`CreateItem` with attachments).
     ///
-    /// A 20 MB attachment is ~27 MB of base64 in one SOAP body; on a 2 Mbit/s
-    /// uplink that alone is nearly two minutes, so the shared 120 s budget would
-    /// abort a send that is still progressing.
+    /// A 50 MB attachment is ~67 MB of base64 in one SOAP body; on a 2 Mbit/s
+    /// uplink that alone takes several minutes, so allow a longer send timeout.
     pub fn http_send(&self) -> reqwest::Client {
-        self.http_with_timeout(std::time::Duration::from_secs(5 * 60))
+        self.http_with_timeout(std::time::Duration::from_secs(10 * 60))
     }
 
     /// Build a client that differs from the shared one only in its timeout.

@@ -2766,7 +2766,7 @@ pub struct UploadedAttachment {
     pub data: String,
 }
 
-const MAX_ATTACHMENT_TOTAL: usize = 20 * 1024 * 1024;
+const MAX_ATTACHMENT_TOTAL: usize = 50 * 1024 * 1024;
 
 #[tauri::command]
 pub async fn send_mail(
@@ -2790,7 +2790,7 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
             .map_err(|e| ApiError::bad(format!("附件「{}」{e}", file.filename)))?;
         total_bytes += data.len();
         if total_bytes > MAX_ATTACHMENT_TOTAL {
-            return Err(ApiError::bad("附件总大小超过 20 MB，请改用网盘链接"));
+            return Err(ApiError::bad("附件总大小超过 50 MB，请改用网盘链接"));
         }
         attachments.push(mime::OutAttachment {
             filename: if file.filename.trim().is_empty() {
@@ -3007,9 +3007,24 @@ pub async fn schedule_mail(
     // nobody is watching.
     accounts::get(&state, &body.mail.account_id)?;
 
-    let total: usize = body.mail.attachments.iter().map(|a| a.data.len()).sum();
-    if total > MAX_ATTACHMENT_TOTAL * 2 {
-        return Err(ApiError::bad("待发附件太大，请先发送或改用网盘链接"));
+    let encoded_total = body
+        .mail
+        .attachments
+        .iter()
+        .fold(0usize, |sum, attachment| {
+            sum.saturating_add(attachment.data.len())
+        });
+    if encoded_total > MAX_ATTACHMENT_TOTAL * 2 {
+        return Err(ApiError::bad("待发附件总大小超过 50 MB，请改用网盘链接"));
+    }
+    let mut total = 0usize;
+    for attachment in &body.mail.attachments {
+        let decoded = crate::util::unb64(&attachment.data)
+            .map_err(|error| ApiError::bad(format!("附件「{}」{error}", attachment.filename)))?;
+        total = total.saturating_add(decoded.len());
+        if total > MAX_ATTACHMENT_TOTAL {
+            return Err(ApiError::bad("待发附件总大小超过 50 MB，请改用网盘链接"));
+        }
     }
 
     let job = crate::model::ScheduledMail {
@@ -3311,13 +3326,55 @@ pub async fn get_settings(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<V
         .public_view())
 }
 
+/// Read native file-drop paths for the composer. Paths come from Tauri's
+/// trusted OS drag-and-drop event; the aggregate cap matches the compose UI.
+#[tauri::command]
+pub async fn read_dropped_files(paths: Vec<String>) -> ApiResult<Value> {
+    use base64::Engine;
+    const MAX_BYTES: u64 = 50 * 1024 * 1024;
+    let mut total = 0_u64;
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let path = std::path::PathBuf::from(path);
+        let metadata = std::fs::metadata(&path).map_err(ApiError::from)?;
+        if !metadata.is_file() {
+            continue;
+        }
+        total = total.saturating_add(metadata.len());
+        if total > MAX_BYTES {
+            return Err(ApiError::bad("拖入文件超过 50 MB 附件限制"));
+        }
+        let bytes = std::fs::read(&path).map_err(ApiError::from)?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("attachment");
+        files.push(serde_json::json!({
+            "name": name,
+            "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+        }));
+    }
+    Ok(serde_json::json!({ "files": files }))
+}
+
 #[tauri::command]
 pub async fn put_settings(
+    app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
     body: crate::settings::Settings,
 ) -> ApiResult<Value> {
     let mut guard = state.settings.write().unwrap_or_else(|e| e.into_inner());
-    guard.save(body).map_err(ApiError::from)?;
+    let old_startup = guard.get().start_with_system;
+    let startup_changed = old_startup != body.start_with_system;
+    if startup_changed {
+        crate::startup::set_enabled(&app, body.start_with_system).map_err(ApiError::from)?;
+    }
+    if let Err(error) = guard.save(body) {
+        if startup_changed {
+            let _ = crate::startup::set_enabled(&app, old_startup);
+        }
+        return Err(ApiError::from(error));
+    }
     // The OAuth client id/secret just entered must be usable without a restart,
     // including by the token-refresh path that never sees `AppState`.
     crate::auth::apply_settings(&guard.get().oauth);
@@ -4408,6 +4465,11 @@ mod wire_args {
         content: String,
     }
 
+    #[derive(Deserialize, Serialize)]
+    struct WithPaths {
+        paths: Vec<String>,
+    }
+
     /// `suggest_recipients(query, limit)` binds two flat scalars, the second
     /// optional so a caller can take the default result count.
     #[derive(Deserialize, Serialize)]
@@ -4568,6 +4630,7 @@ mod wire_args {
                 Ok(())
             }
             "put_settings" => parse::<crate::settings::Settings>(wrapped("body")?, command),
+            "read_dropped_files" => parse::<WithPaths>(args.clone(), command),
             "delete_account" | "test_account" | "sync_account_cmd" | "folders" => {
                 parse::<WithId>(args.clone(), command)
             }

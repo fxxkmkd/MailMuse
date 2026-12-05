@@ -24,6 +24,7 @@ mod proxy;
 mod query;
 mod secret;
 mod settings;
+mod startup;
 mod state;
 mod store;
 mod threads;
@@ -228,6 +229,7 @@ pub fn run() {
             api::save_draft,
             api::delete_draft,
             api::get_settings,
+            api::read_dropped_files,
             api::put_settings,
             api::ai_summary,
             api::ai_tasks,

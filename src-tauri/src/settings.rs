@@ -327,6 +327,8 @@ impl Default for NetworkSettings {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    /// Whether MailMuse should launch when the current Windows user signs in.
+    pub start_with_system: bool,
     pub appearance: Appearance,
     pub ai: AiSettings,
     pub translation: TranslationSettings,
@@ -478,6 +480,7 @@ impl SettingsStore {
                 .collect();
 
         json!({
+            "startWithSystem": s.start_with_system,
             "appearance": s.appearance,
             "ai": {
                 "activeProvider": s.ai.active_provider,
@@ -604,6 +607,21 @@ mod tests {
         assert_eq!(net.mode, "system");
         assert_eq!(net.protocol, "http");
         assert_eq!(net.port, 0);
+    }
+
+    #[test]
+    fn startup_is_disabled_by_default_and_exposed_to_the_ui() {
+        let store = SettingsStore {
+            path: PathBuf::from("unused.json"),
+            current: Settings::default(),
+        };
+        assert!(!store.current.start_with_system);
+        assert_eq!(store.public_view()["startWithSystem"], false);
+        let mut enabled = store.current.clone();
+        enabled.start_with_system = true;
+        let loaded: Settings =
+            serde_json::from_value(serde_json::to_value(enabled).unwrap()).unwrap();
+        assert!(loaded.start_with_system);
     }
 
     #[test]

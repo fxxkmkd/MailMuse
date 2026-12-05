@@ -58,6 +58,7 @@ export function toCommand(path, { method = 'GET', body, query } = {}) {
     // Native window chrome: the OS draws the title bar, so the theme has to be
     // pushed to the window as well as to the CSS tokens.
     'ui/theme': ['set_window_theme', { theme: body?.theme ?? q.theme }],
+    'files/read-dropped': ['read_dropped_files', { paths: body?.paths ?? [] }],
 
     // oauth
     'oauth/start': ['oauth_start', { body: { provider: q.provider, loginHint: q.loginHint } }],

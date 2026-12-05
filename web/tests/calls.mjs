@@ -14,6 +14,7 @@ export const calls = [
   ['/bootstrap'],
   ['/health'],
   ['/stats'],
+  ['/files/read-dropped', { method: 'POST', body: { paths: ['C:\\Users\\TOM\\Downloads\\one.txt'] } }],
   ['/drafts'],
   ['/mail/draft', { method: 'POST', body: { id: 'draft_test', accountId: 'acc_1', body: 'text', html: '<div>text</div>', mode: 'new', references: [] } }],
   ['/mail/draft/delete', { method: 'POST', body: { id: 'draft_test' } }],

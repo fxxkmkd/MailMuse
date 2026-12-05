@@ -13,6 +13,10 @@ export const languages = {
 const messages = {
   '设置': ['設定', 'Settings', '設定', '설정', 'Paramètres', 'Einstellungen', 'Configuración'],
   '账号与协议': ['帳號與通訊協定', 'Accounts & protocols', 'アカウントとプロトコル', '계정 및 프로토콜', 'Comptes et protocoles', 'Konten und Protokolle', 'Cuentas y protocolos'],
+  '常规': ['一般', 'General', '一般', '일반', 'Général', 'Allgemein', 'General'],
+  '网络': ['網路', 'Network', 'ネットワーク', '네트워크', 'Réseau', 'Netzwerk', 'Red'],
+  '开机自启': ['開機自動啟動', 'Launch at sign-in', 'ログイン時に起動', '로그인 시 시작', 'Lancer à la connexion', 'Beim Anmelden starten', 'Iniciar al iniciar sesión'],
+  '登录 Windows 后自动启动 MailMuse，默认关闭。': ['登入 Windows 後自動啟動 MailMuse，預設關閉。', 'Start MailMuse when you sign in to Windows. Off by default.', 'Windows へのサインイン時に MailMuse を起動します。既定ではオフです。', 'Windows 로그인 시 MailMuse를 시작합니다. 기본값은 꺼짐입니다.', 'Démarrer MailMuse à l’ouverture de session Windows. Désactivé par défaut.', 'MailMuse bei der Windows-Anmeldung starten. Standardmäßig deaktiviert.', 'Iniciar MailMuse al iniciar sesión en Windows. Desactivado de forma predeterminada.'],
   '翻译': ['翻譯', 'Translate', '翻訳', '번역', 'Traduire', 'Übersetzen', 'Traducir'],
   '语音': ['語音', 'Voice', '音声', '음성', 'Voix', 'Spracheingabe', 'Voz'],
   '写信': ['撰寫', 'Compose', 'メール作成', '메일 작성', 'Rédaction', 'Verfassen', 'Redacción'],

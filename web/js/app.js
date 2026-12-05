@@ -10,6 +10,7 @@ import { api, boot, runtime } from './api.js';
 import { bindStaticLabels, currentLanguage, languages, setLanguage, t } from './i18n.js';
 import { replyRecipients } from './reply.js';
 import { reservedShortcut, shortcutBindings, shortcutConflict, shortcutKey, shortcuts } from './shortcuts.js';
+import { zipFiles } from './zip.js';
 
 const TAU = window.__TAURI__;
 const isTauri = Boolean(runtime.tauri);
@@ -556,6 +557,7 @@ const state = {
   noMoreThreads: false,
   activeId: null,
   thread: null,
+  localDraftPreview: null,
   /** Row selection (thread ids) driven by the toolbar select-all checkbox. */
   selected: new Set(),
   /** Thread ids with a 删除 / 归档 / 移动 in flight. The row disappears from the
@@ -702,6 +704,7 @@ async function init() {
 
 let eventSource = null;
 let eventUnlisten = null;
+let fileDropUnlisten = null;
 /** Coalesces the burst of `flags`/`move` events a bulk action produces (one
  *  per message) into a single list reload. */
 let eventListTimer = 0;
@@ -715,6 +718,29 @@ let eventListTimer = 0;
 function startEvents() {
   if (eventSource || eventUnlisten) return;
   if (state.demo) return;
+
+  if (isTauri && !fileDropUnlisten && TAU?.webview?.getCurrentWebview) {
+    TAU.webview.getCurrentWebview().onDragDropEvent(async (event) => {
+      const payload = event?.payload;
+      if (payload?.type !== 'drop' || $('#compose').hidden || !Array.isArray(payload.paths) || !payload.paths.length) return;
+      const rect = $('#compose-card').getBoundingClientRect();
+      const scale = window.devicePixelRatio || 1;
+      const pos = payload.position || {};
+      const inside = (x, y) => x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+      if (!inside(pos.x, pos.y) && !inside(pos.x / scale, pos.y / scale)) return;
+      try {
+        const result = await api('/files/read-dropped', { method: 'POST', body: { paths: payload.paths } });
+        const files = (result.files || []).map(({ name, data }) => {
+          const raw = atob(data);
+          const bytes = Uint8Array.from(raw, (char) => char.charCodeAt(0));
+          return new File([bytes], name, { type: 'application/octet-stream' });
+        });
+        await addDroppedComposeFiles(files);
+      } catch (error) {
+        toast(`读取拖入文件失败：${error.message || error}`, 'error', 5000);
+      }
+    }).then((unlisten) => { fileDropUnlisten = unlisten; }).catch(() => {});
+  }
 
   if (isTauri && TAU?.event?.listen) {
     TAU.event
@@ -1533,7 +1559,7 @@ function renderList() {
       return;
     }
     empty.hidden = true;
-    list.innerHTML = drafts.map((d) => `<div class="thread-row" data-local-draft="${esc(d.id)}">
+    list.innerHTML = drafts.map((d) => `<div class="thread-row ${state.localDraftPreview?.id === d.id ? 'active' : ''}" data-local-draft="${esc(d.id)}">
       <span class="row-avatar">${icon('draft')}</span><div class="row-main">
         <div class="row-line1"><span class="sender">${esc((d.to || '').trim() || '未填写收件人')}</span><span class="date">${esc(fmtDate(d.updatedAt))}</span></div>
         <span class="subject">${esc(d.subject || '（无主题）')}</span><span class="preview">${esc((d.body || '').slice(0, 180) || '暂无正文')}</span>
@@ -1762,6 +1788,13 @@ let threadRequest = 0;
 
 async function openThread(id, { silent = false } = {}) {
   if (!id) return;
+  state.localDraftPreview = null;
+  $('#reader-more').hidden = false;
+  for (const buttonId of ['btn-archive', 'btn-trash', 'btn-move', 'btn-unread', 'btn-prio-important', 'btn-ai-panel', 'btn-translate', 'btn-reply', 'btn-forward']) {
+    const button = $(`#${buttonId}`);
+    if (button) button.hidden = false;
+  }
+  $('#quick-reply').hidden = false;
   const request = ++threadRequest;
   state.activeId = id;
   $('#mail').classList.add('reading');
@@ -1807,6 +1840,7 @@ function isAiConfigured() {
 }
 
 function renderThread() {
+  if (state.localDraftPreview) return renderLocalDraftPreview(state.localDraftPreview);
   const t = state.thread;
   if (!t) return;
   // "不是垃圾邮件" only makes sense for a message that sits in 垃圾邮件.
@@ -2317,7 +2351,7 @@ async function openAttachmentExternal(messageId, index, name, size, mime) {
 
 /* -------------------------------------------------- compose attachments */
 
-const MAX_UPLOAD = 20 * 1024 * 1024;
+const MAX_UPLOAD = 50 * 1024 * 1024;
 
 function addComposeFiles(fileList) {
   if (!state.compose) return;
@@ -2329,13 +2363,29 @@ function addComposeFiles(fileList) {
   for (const file of incoming) {
     if (state.compose.files.some((f) => f.name === file.name && f.size === file.size)) continue;
     if (total + file.size > MAX_UPLOAD) {
-      toast('附件总大小超过 20 MB，剩下的没有添加', 'error', 5000);
+      toast('附件总大小超过 50 MB，剩下的没有添加', 'error', 5000);
       break;
     }
     total += file.size;
     state.compose.files.push(file);
   }
   renderComposeFiles();
+}
+
+async function addDroppedComposeFiles(fileList) {
+  const files = [...(fileList || [])];
+  if (files.length > 1) {
+    try {
+      const archive = await zipFiles(files);
+      addComposeFiles([archive]);
+      toast(`已将 ${files.length} 个文件打包为 ZIP 附件`);
+    } catch (error) {
+      toast(`打包附件失败：${error.message}`, 'error', 5000);
+    }
+    return;
+  }
+  if (files.length === 1 && files[0].type.startsWith('image/')) insertImageFile(files[0]);
+  else addComposeFiles(files);
 }
 
 function renderComposeFiles() {
@@ -3766,6 +3816,7 @@ function persistComposeDraft() {
     }
     if (state.compose === composeRef) state.compose.draftId = saved.id;
     state.localDrafts = [saved, ...(state.localDrafts || []).filter((d) => d.id !== saved.id)];
+    if (state.localDraftPreview?.id === saved.id) state.localDraftPreview = saved;
     if (state.compose === composeRef && (composeRef.draftRevision || 0) === revision && !$('#compose').hidden) {
       setComposeStatus('已保存到草稿箱', 'saved');
     }
@@ -3786,7 +3837,56 @@ async function deleteLocalDraft(id) {
   await api('/mail/draft/delete', { method: 'POST', body: { id } });
   delete state.composeFileCache[id];
   state.localDrafts = (state.localDrafts || []).filter((d) => d.id !== id);
+  if (state.localDraftPreview?.id === id) {
+    state.localDraftPreview = null;
+    state.activeId = null;
+    $('#thread-head').innerHTML = '';
+    $('#thread-messages').innerHTML = '';
+    closeReaderPane();
+  }
   if (state.folder === 'drafts') renderList();
+}
+
+function openLocalDraft(id) {
+  const draft = state.localDrafts.find((item) => item.id === id);
+  if (!draft) return;
+  threadRequest++;
+  state.activeId = `local:${id}`;
+  state.thread = null;
+  state.localDraftPreview = draft;
+  $('#mail').classList.add('reading');
+  $('#reader').hidden = false;
+  $('#thread-head').innerHTML = `<div class="thread-title-row"><h1 class="thread-title">${esc(draft.subject || '（无主题）')}</h1><span class="tag count">本地草稿</span><button class="btn-secondary" data-edit-local-draft="${esc(draft.id)}">${icon('edit')}编辑草稿</button></div>`;
+  $('#thread-tools').hidden = true;
+  $('#image-banner').hidden = true;
+  $('#reader-more').hidden = true;
+  for (const id of ['btn-archive', 'btn-trash', 'btn-move', 'btn-purge', 'btn-unread', 'btn-not-junk', 'btn-prio-important', 'btn-ai-panel', 'btn-translate', 'btn-reply', 'btn-forward']) {
+    const button = $(`#${id}`);
+    if (button) button.hidden = true;
+  }
+  const quickReply = $('#quick-reply');
+  if (quickReply) quickReply.hidden = true;
+  const addresses = (value) => String(value || '').split(/[;,]/).map((email) => email.trim()).filter(Boolean).map((email) => ({ email }));
+  const account = state.accounts.find((item) => item.id === draft.accountId) || currentAccount();
+  const message = {
+    id: `local-draft:${draft.id}`,
+    from: { name: account?.displayName || account?.email || '我', email: account?.email || '' },
+    to: addresses(draft.to), cc: addresses(draft.cc), bcc: addresses(draft.bcc),
+    subject: draft.subject || '', text: draft.body || '', html: draft.html || '',
+    date: draft.updatedAt || new Date().toISOString(), flags: { seen: true }, attachments: [],
+  };
+  $('#thread-messages').dataset.threadId = message.id;
+  $('#thread-messages').innerHTML = messageCard(message, true);
+  $('.msg-ai-row', $('#thread-messages'))?.remove();
+  fitEmailFrames($('#reader'));
+  $('#reader-scroll').scrollTop = 0;
+  renderList();
+}
+
+function renderLocalDraftPreview(draft) {
+  // The preview is rendered on selection, not through the regular mail-thread
+  // path; calling this again keeps the non-mail actions hidden after repaint.
+  openLocalDraft(draft.id);
 }
 
 function editLocalDraft(id) {
@@ -4562,9 +4662,7 @@ function bindComposeEvents() {
   card.addEventListener('drop', (event) => {
     event.preventDefault();
     card.classList.remove('dropping');
-    const files = [...(event.dataTransfer?.files || [])];
-    if (files.length === 1 && files[0].type.startsWith('image/')) insertImageFile(files[0]);
-    else addComposeFiles(files);
+    addDroppedComposeFiles(event.dataTransfer?.files || []);
   });
 
   $('#compose-files').addEventListener('click', (event) => {
@@ -4600,6 +4698,8 @@ function renderSettings(tab) {
   state.settingsTab = tab;
   $$('.settings-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   const body = $('#settings-body');
+  if (tab === 'general') return renderGeneralSettings(body);
+  if (tab === 'network') return renderNetworkSettings(body);
   if (tab === 'accounts') return renderAccountSettings(body);
   if (tab === 'notifications') return renderNotificationSettings(body);
   if (tab === 'models') return renderModelSettings(body);
@@ -4620,6 +4720,47 @@ function renderNotificationSettings(body) {
       <span class="track"></span>
       <span><span class="label">${t('新邮件提示音')}</span><span class="desc">${t('关闭声音后，仍会显示桌面通知。')}</span></span>
     </label>`;
+}
+
+function renderGeneralSettings(body) {
+  body.innerHTML = `
+    <h3>${t('常规')}</h3>
+    <label class="switch">
+      <input type="checkbox" id="startup-enabled" ${state.settings?.startWithSystem ? 'checked' : ''}>
+      <span class="track"></span>
+      <span><span class="label">${t('开机自启')}</span><span class="desc">${t('登录 Windows 后自动启动 MailMuse，默认关闭。')}</span></span>
+    </label>`;
+}
+
+function renderNetworkSettings(body) {
+  const net = state.settings?.network || { mode: 'system', protocol: 'http', host: '', port: 0, username: '', password: '' };
+  body.innerHTML = `
+    <h4>${t('网络代理')}</h4>
+    <p class="sub" style="margin-top:0">应用发出的全部连接（OAuth 换令牌、IMAP/POP3/SMTP 收发、AI、翻译）共用这里的代理。<strong>浏览器能打开授权页但应用一直失败</strong>，多半是代理没有跟上。保存立即生效，无需重启。</p>
+    <div class="row-flex" style="gap:8px;margin:4px 0 8px">
+      <select id="network-mode" style="max-width:180px">
+        <option value="system" ${net.mode === 'system' ? 'selected' : ''}>跟随系统代理</option>
+        <option value="direct" ${net.mode === 'direct' ? 'selected' : ''}>直连（不走代理）</option>
+        <option value="custom" ${net.mode === 'custom' ? 'selected' : ''}>自定义代理</option>
+      </select>
+      <button class="btn-secondary" data-acc-action="save-network">${icon('check')}保存网络设置</button>
+    </div>
+    <div id="network-custom" ${net.mode === 'custom' ? '' : 'hidden'} style="margin:8px 0 16px">
+      <div class="row-flex" style="gap:8px;margin:4px 0">
+        <select id="network-protocol" style="max-width:120px">
+          <option value="http" ${net.protocol === 'http' ? 'selected' : ''}>http</option>
+          <option value="socks5h" ${net.protocol === 'socks5h' ? 'selected' : ''}>socks5h</option>
+        </select>
+        <input id="network-host" placeholder="代理主机，如 127.0.0.1" autocomplete="off" spellcheck="false" value="${esc(net.host)}">
+        <input id="network-port" placeholder="端口" type="number" min="1" max="65535" style="max-width:100px" value="${net.port ? esc(String(net.port)) : ''}">
+      </div>
+      <div class="row-flex" style="gap:8px;margin:4px 0">
+        <input id="network-user" placeholder="账号（可选）" autocomplete="off" spellcheck="false" value="${esc(net.username)}">
+        <input id="network-pass" type="password" placeholder="密码（可选）" autocomplete="off" value="${esc(net.password)}">
+      </div>
+      <div class="help">socks5h 表示由代理服务器远程解析域名（推荐）；http 模式通过 CONNECT 建立隧道。收发邮件走同一代理隧道，TLS 证书始终按原始域名校验。</div>
+    </div>
+  `;
 }
 
 function renderAccountSettings(body) {
@@ -4644,10 +4785,6 @@ function renderAccountSettings(body) {
     : state.capabilities?.mapiChecked
       ? { cls: 'off', text: 'MAPI（未检测到 Outlook）', warn: true }
       : { cls: '', text: 'MAPI（未检测，点「测试连接」探测）', warn: false };
-  // Older settings may not carry the structured network block yet (v0.2.19 and
-  // earlier only had a single proxy string on the backend, and the public view
-  // omitted the field entirely — which is why the input always came back empty).
-  const net = state.settings?.network || { mode: 'system', protocol: 'http', host: '', port: 0, username: '', password: '' };
   body.innerHTML = `
     <h3>${t('账号与协议')}</h3>
     <p class="sub">密码与令牌只保存在本机的 data/settings.json（权限 0600），不经过任何中转服务器。</p>
@@ -4722,31 +4859,6 @@ function renderAccountSettings(body) {
         链接里的 state 必须对应刚才那次登录（3 分钟内有效）；过期了请重新点一次登录。</div>
       </div>
     </details>
-    <h4>${t('网络代理')}</h4>
-    <p class="sub" style="margin-top:0">应用发出的全部连接（OAuth 换令牌、IMAP/POP3/SMTP 收发、AI、翻译）共用这里的代理。<strong>浏览器能打开授权页但应用一直失败</strong>，多半是代理没有跟上。保存立即生效，无需重启。</p>
-    <div class="row-flex" style="gap:8px;margin:4px 0 8px">
-      <select id="network-mode" style="max-width:180px">
-        <option value="system" ${net.mode === 'system' ? 'selected' : ''}>跟随系统代理</option>
-        <option value="direct" ${net.mode === 'direct' ? 'selected' : ''}>直连（不走代理）</option>
-        <option value="custom" ${net.mode === 'custom' ? 'selected' : ''}>自定义代理</option>
-      </select>
-      <button class="btn-secondary" data-acc-action="save-network">${icon('check')}保存网络设置</button>
-    </div>
-    <div id="network-custom" ${net.mode === 'custom' ? '' : 'hidden'} style="margin:8px 0 16px">
-      <div class="row-flex" style="gap:8px;margin:4px 0">
-        <select id="network-protocol" style="max-width:120px">
-          <option value="http" ${net.protocol === 'http' ? 'selected' : ''}>http</option>
-          <option value="socks5h" ${net.protocol === 'socks5h' ? 'selected' : ''}>socks5h</option>
-        </select>
-        <input id="network-host" placeholder="代理主机，如 127.0.0.1" autocomplete="off" spellcheck="false" value="${esc(net.host)}">
-        <input id="network-port" placeholder="端口" type="number" min="1" max="65535" style="max-width:100px" value="${net.port ? esc(String(net.port)) : ''}">
-      </div>
-      <div class="row-flex" style="gap:8px;margin:4px 0">
-        <input id="network-user" placeholder="账号（可选）" autocomplete="off" spellcheck="false" value="${esc(net.username)}">
-        <input id="network-pass" type="password" placeholder="密码（可选）" autocomplete="off" value="${esc(net.password)}">
-      </div>
-      <div class="help">socks5h 表示由代理服务器远程解析域名（推荐）；http 模式通过 CONNECT 建立隧道。收发邮件走同一代理隧道，TLS 证书始终按原始域名校验。</div>
-    </div>
     <div class="field" style="margin-top:12px">
       ${isTauri
         ? `<label>OAuth 回调</label>
@@ -6182,7 +6294,7 @@ function bindEvents() {
       return;
     }
     const localDraft = event.target.closest('[data-local-draft]');
-    if (localDraft) { editLocalDraft(localDraft.dataset.localDraft); return; }
+    if (localDraft) { openLocalDraft(localDraft.dataset.localDraft); return; }
     // The 验证码 chip sits inside the row; copying must not open the mail.
     const otpChip = event.target.closest('[data-copy-otp]');
     if (otpChip) {
@@ -6217,6 +6329,11 @@ function bindEvents() {
     if (event.target.closest('[data-check]')) return;
     const row = event.target.closest('[data-thread]');
     if (row) openThread(row.dataset.thread);
+  });
+
+  $('#thread-head').addEventListener('click', (event) => {
+    const edit = event.target.closest('[data-edit-local-draft]');
+    if (edit) editLocalDraft(edit.dataset.editLocalDraft);
   });
 
   // Toolbar select-all: write the exact same ids the rows render from into the
@@ -6305,6 +6422,7 @@ function bindEvents() {
     if (purgeBtn) purgeBtn.hidden = true;
     state.activeId = null;
     state.thread = null;
+    state.localDraftPreview = null;
     renderList();
   });
 
@@ -6723,7 +6841,7 @@ function forgetAccount(id) {
   }
   renderAccountTree();
   renderViews();
-  if (!$('#settings-modal')?.hidden) renderAccountSettings($('#settings-body'));
+  if (!$('#settings-modal')?.hidden) renderSettings(state.settingsTab);
 }
 
 async function refreshBootstrap({ dropAccountId = null } = {}) {
@@ -7192,6 +7310,7 @@ async function handleAccountAction(action, id) {
     }
     try {
       await saveSettings({ network }, { quiet: true });
+      renderNetworkSettings($('#settings-body'));
       const label = mode === 'direct' ? '已切换为直连'
         : mode === 'custom' ? `代理已生效：${network.protocol}://${network.host}:${network.port}`
         : '已改为自动跟随系统代理';

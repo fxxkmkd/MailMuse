@@ -1,6 +1,6 @@
 [package]
 name = "mailmuse"
-version = "0.2.59"
+version = "0.2.60"
 description = "Local-first, open-source mail client with bring-your-own-model AI"
 authors = ["MailMuse"]
 edition = "2021"
@@ -60,7 +60,7 @@ encoding_rs = "0.8"
 quick-xml = "0.31"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Registry"] }
 
 # Release: optimise for size with cargo's default parallel codegen. Fat LTO and
 # `codegen-units = 1` were tried first but stalled the build on the local MinGW

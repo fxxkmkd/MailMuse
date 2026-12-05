@@ -568,7 +568,7 @@ pub struct Draft {
 /// The full send payload is kept as JSON so the scheduler does not have to know
 /// about `api::SendRequest` internals — it deserialises the value back into that
 /// request at delivery time. Attachments therefore travel base64-encoded in the
-/// store, which is why scheduling is capped at the same 20 MB as a normal send.
+/// store, which is why scheduling is capped at the same 50 MB as a normal send.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduledMail {
