@@ -2,6 +2,10 @@
 
 **本地优先的开源邮件客户端。** Rust 后端 + Tauri v2 桌面外壳 + 没有构建链的前端，界面按 Gmail 的操作习惯组织；AI 全部走你自己配置的模型（BYOK 或本地 Ollama），邮件正文不经过任何中转服务器。
 
+[简体中文](README.md) · [繁體中文](docs/README-zh-TW.md) · [English](docs/README-en.md) · [日本語](docs/README-ja.md) · [한국어](docs/README-ko.md) · [Français](docs/README-fr.md) · [Deutsch](docs/README-de.md) · [Español](docs/README-es.md)
+
+应用界面支持简体中文、繁體中文、English、日本語、한국어、Français、Deutsch 与 Español，可在「设置 → 语言」中切换。
+
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey.svg)](#安装)
 [![Rust](https://img.shields.io/badge/rust-1.78%2B-orange.svg)](https://www.rust-lang.org)
