@@ -41,6 +41,9 @@ pub struct EwsItem {
     pub subject: String,
     pub from_name: String,
     pub from_email: String,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub bcc: Vec<Address>,
     pub date: String,
     pub body: String,
     /// EWS can return either plain text or markup in item:Body.
@@ -395,6 +398,59 @@ pub async fn send(
         }
         Err(err) => Err(err),
     }
+}
+
+/// Save a draft in Exchange. Create the replacement first; callers may then
+/// remove the previous item using its stored ItemId/ChangeKey.
+pub async fn save_draft(
+    http: &reqwest::Client,
+    acc: &Account,
+    cred: &Credential,
+    outgoing: &Outgoing,
+) -> Result<SentRef, String> {
+    let raw = crate::mail::mime::render_for_ews(outgoing);
+    let body = create_draft_mime_body(&raw);
+    let xml = match call(http, acc, cred, &body).await {
+        Ok(xml) => xml,
+        Err(err) if mime_content_unsupported(&err) => {
+            let structured = create_item_structured_body(outgoing)
+                .replace(
+                    "MessageDisposition=\"SendAndSaveCopy\"",
+                    "MessageDisposition=\"SaveOnly\"",
+                )
+                .replace("Id=\"sentitems\"", "Id=\"drafts\"");
+            call(http, acc, cred, &structured).await?
+        }
+        Err(err) => return Err(err),
+    };
+    parse_sent_ref(&xml).map_err(|err| format!("EWS 保存草稿失败: {err}"))
+}
+
+pub fn create_draft_mime_body(raw: &[u8]) -> String {
+    format!(
+        r#"<m:CreateItem MessageDisposition="SaveOnly">
+          <m:SavedItemFolderId><t:DistinguishedFolderId Id="drafts"/></m:SavedItemFolderId>
+          <m:Items><t:Message><t:MimeContent CharacterSet="UTF-8">{}</t:MimeContent></t:Message></m:Items>
+        </m:CreateItem>"#,
+        crate::util::b64(&raw)
+    )
+}
+
+pub async fn delete_draft(
+    http: &reqwest::Client,
+    acc: &Account,
+    cred: &Credential,
+    item_id: &str,
+    change_key: &str,
+) -> Result<(), String> {
+    let xml = call(
+        http,
+        acc,
+        cred,
+        &delete_item_body(item_id, change_key, true),
+    )
+    .await?;
+    single_result(&xml, "删除草稿")
 }
 
 /// `SendAndSaveCopy` + an explicit `SavedItemFolderId` is what makes Exchange
@@ -1258,6 +1314,8 @@ fn parse_get_items(xml: &str) -> Vec<EwsItem> {
     let mut items: Vec<EwsItem> = Vec::new();
     let mut current: Option<EwsItem> = None;
     let mut field: Option<String> = None;
+    let mut recipient_kind: Option<String> = None;
+    let mut recipient: Option<Address> = None;
     // GetItem responses carry MimeContent (we ask for it with
     // IncludeMimeContent). The old parser had no "MimeContent" arm, so the
     // base64 blob fell into `_ => {}` and every EWS message ended up with an
@@ -1275,6 +1333,14 @@ fn parse_get_items(xml: &str) -> Vec<EwsItem> {
                         read_item_id(&e, item);
                     }
                 } else if current.is_some() {
+                    if matches!(
+                        name.as_str(),
+                        "ToRecipients" | "CcRecipients" | "BccRecipients"
+                    ) {
+                        recipient_kind = Some(name.clone());
+                    } else if name == "Mailbox" && recipient_kind.is_some() {
+                        recipient = Some(Address::default());
+                    }
                     if name == "Body" {
                         if let Some(item) = current.as_mut() {
                             item.body_is_html = attr(&e, "BodyType")
@@ -1298,7 +1364,17 @@ fn parse_get_items(xml: &str) -> Vec<EwsItem> {
                         "Subject" => item.subject = text,
                         "DateTimeReceived" => item.date = normalize_datetime(&text),
                         "Body" => item.body.push_str(&text),
+                        "Name" if recipient.is_some() => {
+                            if let Some(address) = recipient.as_mut() {
+                                address.name = text;
+                            }
+                        }
                         "Name" => item.from_name = text,
+                        "EmailAddress" if recipient.is_some() => {
+                            if let Some(address) = recipient.as_mut() {
+                                address.email = text;
+                            }
+                        }
                         "EmailAddress" => item.from_email = text,
                         "IsRead" => item.is_read = text.eq_ignore_ascii_case("true"),
                         "FlagStatus" => item.flag_status = Some(text),
@@ -1319,6 +1395,26 @@ fn parse_get_items(xml: &str) -> Vec<EwsItem> {
                         item.mime = crate::util::unb64(&mime_buf).ok();
                     }
                     mime_buf.clear();
+                }
+                if name == "Mailbox" {
+                    if let (Some(item), Some(address), Some(kind)) = (
+                        current.as_mut(),
+                        recipient.take(),
+                        recipient_kind.as_deref(),
+                    ) {
+                        match kind {
+                            "ToRecipients" => item.to.push(address),
+                            "CcRecipients" => item.cc.push(address),
+                            "BccRecipients" => item.bcc.push(address),
+                            _ => {}
+                        }
+                    }
+                }
+                if matches!(
+                    name.as_str(),
+                    "ToRecipients" | "CcRecipients" | "BccRecipients"
+                ) {
+                    recipient_kind = None;
                 }
                 if name == "Message" {
                     if let Some(item) = current.take() {
@@ -1537,8 +1633,9 @@ pub fn to_parsed(item: &EwsItem) -> Parsed {
             name: item.from_name.clone(),
             email: item.from_email.clone(),
         },
-        to: vec![],
-        cc: vec![],
+        to: item.to.clone(),
+        cc: item.cc.clone(),
+        bcc: item.bcc.clone(),
         reply_to: None,
         subject: if item.subject.is_empty() {
             "(无主题)".into()
@@ -1651,6 +1748,14 @@ mod tests {
         ])
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn draft_create_is_save_only_and_targets_drafts() {
+        let body = create_draft_mime_body(b"Subject: hi\r\n\r\nbody");
+        assert!(body.contains("MessageDisposition=\"SaveOnly\""));
+        assert!(body.contains("DistinguishedFolderId Id=\"drafts\""));
+        assert!(!body.contains("SendAndSaveCopy"));
     }
 
     #[tokio::test]
@@ -1817,6 +1922,23 @@ mod tests {
         let parsed = to_parsed(&item);
         assert_eq!(parsed.html.as_deref(), Some(item.body.as_str()));
         assert!(parsed.text.contains("Sale"));
+    }
+
+    #[test]
+    fn structured_ews_drafts_keep_to_cc_and_bcc_recipients() {
+        let xml = format!(
+            r#"<s:Envelope xmlns:s="{NS_SOAP}" xmlns:m="{NS_M}" xmlns:t="{NS_T}"><s:Body>
+<m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage><m:Items><t:Message><t:ItemId Id="draft-1"/>
+<t:ToRecipients><t:Mailbox><t:Name>Ada</t:Name><t:EmailAddress>ada@example.com</t:EmailAddress></t:Mailbox></t:ToRecipients>
+<t:CcRecipients><t:Mailbox><t:EmailAddress>cc@example.com</t:EmailAddress></t:Mailbox></t:CcRecipients>
+<t:BccRecipients><t:Mailbox><t:EmailAddress>bcc@example.com</t:EmailAddress></t:Mailbox></t:BccRecipients>
+</t:Message></m:Items></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse>
+</s:Body></s:Envelope>"#
+        );
+        let parsed = to_parsed(&parse_get_items(&xml).remove(0));
+        assert_eq!(parsed.to[0].email, "ada@example.com");
+        assert_eq!(parsed.cc[0].email, "cc@example.com");
+        assert_eq!(parsed.bcc[0].email, "bcc@example.com");
     }
 
     #[test]

@@ -945,7 +945,7 @@ async fn sync_folder_locked(
 /// transports that do not expose a numeric one (EWS). The same id always
 /// hashes to the same u32, so the local row id `{account}::{mailbox}::{uid}`
 /// stays constant across syncs even when the server changes ordering.
-fn stable_uid(id: &str) -> u32 {
+pub(crate) fn stable_uid(id: &str) -> u32 {
     let mut hash: u32 = 2_166_136_261;
     for byte in id.as_bytes() {
         hash ^= *byte as u32;
@@ -1372,7 +1372,7 @@ fn persist_rows(
             from: parsed.from,
             to: parsed.to,
             cc: parsed.cc,
-            bcc: Vec::new(),
+            bcc: parsed.bcc,
             reply_to: parsed.reply_to,
             subject: parsed.subject,
             date: parsed.date,

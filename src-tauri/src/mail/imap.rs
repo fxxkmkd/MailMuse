@@ -23,6 +23,7 @@
 //! login) is reproduced here on top of the public `imap::Client` API.
 
 use imap::types::Flag;
+use imap_proto::types::UidSetMember;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::sync::{Mutex, OnceLock};
@@ -784,6 +785,7 @@ fn flags_of(fetch: &imap::types::Fetch<'_>) -> Flags {
             Flag::Flagged => flags.flagged = true,
             Flag::Answered => flags.answered = true,
             Flag::Draft => flags.draft = true,
+            Flag::Deleted => flags.deleted = true,
             _ => {}
         }
     }
@@ -1025,6 +1027,105 @@ pub fn resolve_folder_on(session: &mut Session, role: &str) -> Result<(String, S
     match_folder(&entries, role)
         .map(|e| (e.wire.clone(), e.name.clone()))
         .ok_or_else(|| format!("服务器上没有找到 {role} 文件夹"))
+}
+
+/// Replace one IMAP draft only after its new copy has been accepted by the
+/// server. UID EXPUNGE is scoped to the old UID; if the server lacks UIDPLUS,
+/// keep the old draft rather than risk expunging another client's deletions.
+pub fn save_draft(
+    acc: &Account,
+    cred: &Credential,
+    mailbox: Option<&str>,
+    old_uid: u32,
+    message_id: &str,
+    raw: &[u8],
+) -> Result<(String, u32), String> {
+    with_session(acc, cred, |session| {
+        let mailbox = match mailbox {
+            Some(name) if !name.is_empty() => name.to_string(),
+            _ => resolve_folder_on(session, "drafts")?.0,
+        };
+        session
+            .select(&mailbox)
+            .map_err(|e| format!("打开草稿箱失败: {e}"))?;
+        let key = message_id
+            .trim()
+            .trim_matches(['<', '>'])
+            .replace(['"', '\\'], "");
+        let appended = session
+            .append(&mailbox, raw)
+            .flag(Flag::Draft)
+            .finish()
+            .map_err(|e| format!("保存云端草稿失败: {e}"))?;
+        let matches = session
+            .uid_search(format!("HEADER Message-ID \"<{key}>\""))
+            .ok();
+        let new_uid = appended
+            .uids
+            .and_then(|set| {
+                set.into_iter().find_map(|member| match member {
+                    UidSetMember::Uid(uid) => Some(uid),
+                    UidSetMember::UidRange(range) => Some(*range.start()),
+                })
+            })
+            .or_else(|| matches.as_ref().and_then(|uids| uids.iter().max().copied()));
+        let Some(new_uid) = new_uid else {
+            return Err(
+                "云端已接收草稿，但服务器未返回可识别的邮件编号；旧草稿已保留，请稍后同步草稿箱"
+                    .into(),
+            );
+        };
+        if old_uid > 0
+            && old_uid != new_uid
+            && matches.as_ref().is_some_and(|uids| uids.contains(&old_uid))
+        {
+            session
+                .uid_store(old_uid.to_string(), "+FLAGS (\\Deleted)")
+                .map_err(|e| format!("新草稿已保存，但旧草稿未能标记清理: {e}"))?;
+            // UID EXPUNGE is safe; a plain EXPUNGE could remove other messages.
+            let _ = session.uid_expunge(old_uid.to_string());
+        }
+        Ok((mailbox.clone(), new_uid))
+    })
+}
+
+pub fn delete_draft(
+    acc: &Account,
+    cred: &Credential,
+    mailbox: &str,
+    uid: u32,
+    message_id: &str,
+) -> Result<(), String> {
+    if mailbox.is_empty() || uid == 0 {
+        return Ok(());
+    }
+    with_session(acc, cred, |session| {
+        session
+            .select(mailbox)
+            .map_err(|e| format!("打开草稿箱失败: {e}"))?;
+        let key = message_id
+            .trim()
+            .trim_matches(['<', '>'])
+            .replace(['"', '\\'], "");
+        let Some(found_uid) = session
+            .uid_search(format!("HEADER Message-ID \"<{key}>\""))
+            .ok()
+            .and_then(|matches| matches.into_iter().find(|candidate| *candidate == uid))
+        else {
+            // The server may already have removed it, or UIDVALIDITY may have
+            // changed. Never trust the stale numeric UID alone for deletion.
+            return Ok(());
+        };
+        session
+            .uid_store(found_uid.to_string(), "+FLAGS (\\Deleted)")
+            .map_err(|e| format!("标记草稿删除失败: {e}"))?;
+        // Never issue unscoped EXPUNGE here: it could remove another client's
+        // messages that happen to be marked deleted.
+        session
+            .uid_expunge(found_uid.to_string())
+            .map(|_| ())
+            .map_err(|e| format!("草稿已标记删除，服务器暂不支持安全清理: {e}"))
+    })
 }
 
 /// Set/clear flags on several UIDs of one mailbox in a single SELECT + UID

@@ -159,6 +159,8 @@ export function toCommand(path, { method = 'GET', body, query } = {}) {
     drafts: ['list_drafts', {}],
     'mail/draft': ['save_draft', { body: body || {} }],
     'mail/draft/delete': ['delete_draft', { body: body || {} }],
+    'mail/draft/remote': ['save_remote_draft', { body: body || {} }],
+    'mail/draft/remote/delete': ['delete_remote_draft', { body: body || {} }],
 
     // settings
     settings: [method === 'PUT' ? 'put_settings' : 'get_settings', method === 'PUT' ? { body: body || {} } : {}],

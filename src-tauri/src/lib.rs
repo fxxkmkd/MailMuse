@@ -228,6 +228,8 @@ pub fn run() {
             api::list_drafts,
             api::save_draft,
             api::delete_draft,
+            api::save_remote_draft,
+            api::delete_remote_draft,
             api::get_settings,
             api::read_dropped_files,
             api::put_settings,

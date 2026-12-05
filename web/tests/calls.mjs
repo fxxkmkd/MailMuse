@@ -18,6 +18,8 @@ export const calls = [
   ['/drafts'],
   ['/mail/draft', { method: 'POST', body: { id: 'draft_test', accountId: 'acc_1', body: 'text', html: '<div>text</div>', mode: 'new', references: [] } }],
   ['/mail/draft/delete', { method: 'POST', body: { id: 'draft_test' } }],
+  ['/mail/draft/remote', { method: 'POST', body: { accountId: ACCOUNT, remoteId: '', changeKey: '', mailbox: 'Drafts', uid: 0, messageId: 'draft@test', messageLocalId: 'local-1', to: ['ada@example.com'], cc: [], bcc: [], from: null, inReplyTo: null, references: [], subject: 'Draft', body: 'text', html: '<div>text</div>', attachments: [] } }],
+  ['/mail/draft/remote/delete', { method: 'POST', body: { accountId: ACCOUNT, remoteId: 'ews-id', changeKey: 'key', mailbox: 'Drafts', uid: 0, messageId: 'draft@test' } }],
 
   // Native title bar follows the CSS theme (light palettes → light chrome).
   ['/ui/theme', { method: 'PUT', body: { theme: 'dark' } }],

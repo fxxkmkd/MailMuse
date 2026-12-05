@@ -26,6 +26,7 @@ pub struct Parsed {
     pub from: Address,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
+    pub bcc: Vec<Address>,
     pub reply_to: Option<Address>,
     pub subject: String,
     pub date: String,
@@ -82,6 +83,7 @@ pub fn parse(raw: &[u8]) -> Parsed {
         from: Address::default(),
         to: vec![],
         cc: vec![],
+        bcc: vec![],
         reply_to: None,
         subject: String::from("(无法解析的邮件)"),
         date: crate::util::now_iso(),
@@ -109,6 +111,7 @@ pub fn parse(raw: &[u8]) -> Parsed {
     let from = parse_address(&header("From"));
     let to = parse_address_list(&header("To"));
     let cc = parse_address_list(&header("Cc"));
+    let bcc = parse_address_list(&header("Bcc"));
     let reply_to_raw = header("Reply-To");
     let reply_to = if reply_to_raw.is_empty() {
         None
@@ -172,6 +175,7 @@ pub fn parse(raw: &[u8]) -> Parsed {
         from,
         to,
         cc,
+        bcc,
         reply_to,
         subject: if subject.trim().is_empty() {
             String::from("(无主题)")
@@ -585,7 +589,13 @@ impl Outgoing {
 /// Bcc is deliberately absent: SMTP carries it in the envelope (`RCPT TO`), and
 /// putting it in the message would leak the blind recipients to everyone else.
 pub fn render(outgoing: &Outgoing) -> Vec<u8> {
-    render_inner(outgoing, false)
+    render_inner(outgoing, false, None)
+}
+
+/// Render a draft with a stable caller-supplied Message-ID so an IMAP server
+/// without UIDPLUS can still find the newly appended copy before replacing the old one.
+pub fn render_draft(outgoing: &Outgoing, message_id: &str) -> Vec<u8> {
+    render_inner(outgoing, true, Some(message_id))
 }
 
 /// Render for a transport that has **no envelope**: EWS `CreateItem`.
@@ -595,10 +605,10 @@ pub fn render(outgoing: &Outgoing) -> Vec<u8> {
 /// header is what makes Bcc delivery work there; Exchange expands it and strips
 /// it for the delivered copies, exactly as a relay would.
 pub fn render_for_ews(outgoing: &Outgoing) -> Vec<u8> {
-    render_inner(outgoing, true)
+    render_inner(outgoing, true, None)
 }
 
-fn render_inner(outgoing: &Outgoing, include_bcc: bool) -> Vec<u8> {
+fn render_inner(outgoing: &Outgoing, include_bcc: bool, message_id: Option<&str>) -> Vec<u8> {
     let boundary = format!(
         "=_mailmuse_{}",
         crate::util::new_id("")
@@ -654,9 +664,10 @@ fn render_inner(outgoing: &Outgoing, include_bcc: bool) -> Vec<u8> {
     ));
     headers.push(format!("Date: {}", chrono::Local::now().to_rfc2822()));
     headers.push(format!(
-        "Message-ID: <{}@{}>",
-        crate::util::new_id("m"),
-        domain
+        "Message-ID: <{}>",
+        message_id
+            .map(|id| id.trim().trim_matches(['<', '>']).to_string())
+            .unwrap_or_else(|| format!("{}@{}", crate::util::new_id("m"), domain))
     ));
     if let Some(irt) = &outgoing.in_reply_to {
         headers.push(format!(
@@ -872,6 +883,10 @@ mod tests {
         assert!(!smtp.contains("Bcc:"), "an SMTP message must not carry Bcc");
         let ews = String::from_utf8(render_for_ews(&outgoing)).unwrap();
         assert!(ews.contains("Bcc: <secret@example.com>"));
+        assert_eq!(
+            parse(&render_draft(&outgoing, "draft@example.com")).bcc[0].email,
+            "secret@example.com"
+        );
     }
 
     #[test]
@@ -898,6 +913,9 @@ mod tests {
         assert_eq!(parsed.subject, "Hello");
         assert!(parsed.text.contains("Body text"));
         assert_eq!(parsed.to[0].email, "ada@example.com");
+        let stable =
+            String::from_utf8(render_draft(&outgoing, "stable-draft@example.com")).unwrap();
+        assert!(stable.contains("Message-ID: <stable-draft@example.com>"));
     }
 
     #[test]

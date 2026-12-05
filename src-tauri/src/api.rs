@@ -1629,12 +1629,24 @@ pub struct ThreadQuery {
 
 fn collect_threads(state: &AppState, account_id: Option<&str>) -> Vec<Thread> {
     match account_id {
-        Some(id) => threads::group(state.store.messages_for_account(id)),
+        Some(id) => threads::group(
+            state
+                .store
+                .messages_for_account(id)
+                .into_iter()
+                .filter(|m| !m.flags.deleted)
+                .collect(),
+        ),
         None => {
             let mut all: Vec<Thread> = Vec::new();
             for account in state.store.accounts.all() {
                 all.extend(threads::group(
-                    state.store.messages_for_account(&account.id),
+                    state
+                        .store
+                        .messages_for_account(&account.id)
+                        .into_iter()
+                        .filter(|m| !m.flags.deleted)
+                        .collect(),
                 ));
             }
             all.sort_by(|a, b| b.last_date.cmp(&a.last_date));
@@ -3315,6 +3327,231 @@ pub async fn delete_draft(
     Ok(json!({ "ok": true, "deleted": deleted }))
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveRemoteDraftRequest {
+    pub account_id: String,
+    #[serde(default)]
+    pub remote_id: String,
+    #[serde(default)]
+    pub change_key: String,
+    #[serde(default)]
+    pub mailbox: String,
+    #[serde(default)]
+    pub uid: u32,
+    #[serde(default)]
+    pub message_id: String,
+    #[serde(default)]
+    pub message_local_id: String,
+    #[serde(default)]
+    pub to: Vec<String>,
+    #[serde(default)]
+    pub cc: Vec<String>,
+    #[serde(default)]
+    pub bcc: Vec<String>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub in_reply_to: Option<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub html: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<UploadedAttachment>,
+}
+
+#[tauri::command]
+pub async fn save_remote_draft(
+    state: tauri::State<'_, Arc<AppState>>,
+    body: SaveRemoteDraftRequest,
+) -> ApiResult<Value> {
+    let account = accounts::get(&state, &body.account_id)?;
+    let transport = account.usable_transport();
+    let cred = accounts::credential(&state, &account).await?;
+    let parse = |items: &[String]| {
+        items
+            .iter()
+            .map(|a| crate::util::parse_address(a))
+            .filter(|a| !a.email.is_empty())
+            .collect::<Vec<_>>()
+    };
+    let mut attachments = Vec::new();
+    let mut total = 0usize;
+    for item in &body.attachments {
+        let data = crate::util::unb64(&item.data)
+            .map_err(|e| ApiError::bad(format!("附件「{}」{e}", item.filename)))?;
+        total = total.saturating_add(data.len());
+        if total > MAX_ATTACHMENT_TOTAL {
+            return Err(ApiError::bad("附件总大小超过 50 MB"));
+        }
+        attachments.push(mime::OutAttachment {
+            filename: if item.filename.is_empty() {
+                "attachment".into()
+            } else {
+                item.filename.clone()
+            },
+            mime: if item.mime.is_empty() {
+                "application/octet-stream".into()
+            } else {
+                item.mime.clone()
+            },
+            data,
+        });
+    }
+    let requested = body
+        .from
+        .as_deref()
+        .map(crate::contacts::normalize_email)
+        .unwrap_or_default();
+    let from = account
+        .aliases
+        .iter()
+        .find(|a| {
+            let alias = crate::contacts::normalize_email(a);
+            !alias.is_empty() && alias == requested
+        })
+        .cloned()
+        .unwrap_or_else(|| account.email.clone());
+    let outgoing = mime::Outgoing {
+        from: crate::model::Address {
+            name: if account.display_name.is_empty() {
+                from.clone()
+            } else {
+                account.display_name.clone()
+            },
+            email: from,
+        },
+        to: parse(&body.to),
+        cc: parse(&body.cc),
+        bcc: parse(&body.bcc),
+        subject: body.subject,
+        text: body.body,
+        html: body.html.filter(|h| !h.trim().is_empty()),
+        in_reply_to: body.in_reply_to,
+        references: body.references,
+        attachments,
+    };
+    let mut message_id = body.message_id.trim().trim_matches(['<', '>']).to_string();
+    if message_id.is_empty() {
+        message_id = format!("{}@draft.mailmuse", new_id("draft"));
+    }
+    match transport {
+        "ews" => {
+            let new_ref = ews::save_draft(&state.http_send(), &account, &cred, &outgoing)
+                .await
+                .map_err(ApiError::upstream)?;
+            if !body.remote_id.is_empty() {
+                if let Err(err) = ews::delete_draft(
+                    &state.http(),
+                    &account,
+                    &cred,
+                    &body.remote_id,
+                    &body.change_key,
+                )
+                .await
+                {
+                    crate::trace::log(&format!("draft | 新版已保存，旧 EWS 草稿清理失败: {err}"));
+                }
+            }
+            Ok(
+                json!({ "remoteId": new_ref.item_id, "changeKey": new_ref.change_key, "mailbox": "Drafts", "uid": 0, "messageId": message_id,
+                    "localMessageId": format!("{}::Drafts::{}", account.id, crate::mail::sync::stable_uid(&new_ref.item_id)) }),
+            )
+        }
+        "imap" => {
+            let raw = mime::render_draft(&outgoing, &message_id);
+            let account_for_task = account.clone();
+            let cred_for_task = cred.clone();
+            let mailbox = if body.mailbox.is_empty() {
+                None
+            } else {
+                Some(body.mailbox.clone())
+            };
+            let uid = body.uid;
+            let message_id_for_task = message_id.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                crate::mail::imap::save_draft(
+                    &account_for_task,
+                    &cred_for_task,
+                    mailbox.as_deref(),
+                    uid,
+                    &message_id_for_task,
+                    &raw,
+                )
+            })
+            .await
+            .map_err(|e| ApiError::upstream(e.to_string()))?
+            .map_err(ApiError::upstream)?;
+            Ok(
+                json!({ "remoteId": "", "changeKey": "", "mailbox": saved.0, "uid": saved.1, "messageId": message_id,
+                    "localMessageId": format!("{}::{}::{}", account.id, saved.0, saved.1) }),
+            )
+        }
+        _ => Err(ApiError::bad(
+            "此账号协议暂不支持云端草稿；内容仍保存在本地草稿箱",
+        )),
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteRemoteDraftRequest {
+    pub account_id: String,
+    #[serde(default)]
+    pub message_id: String,
+    #[serde(default)]
+    pub remote_id: String,
+    #[serde(default)]
+    pub change_key: String,
+    #[serde(default)]
+    pub mailbox: String,
+    #[serde(default)]
+    pub uid: u32,
+}
+
+#[tauri::command]
+pub async fn delete_remote_draft(
+    state: tauri::State<'_, Arc<AppState>>,
+    body: DeleteRemoteDraftRequest,
+) -> ApiResult<Value> {
+    let account = accounts::get(&state, &body.account_id)?;
+    let cred = accounts::credential(&state, &account).await?;
+    match account.usable_transport() {
+        "ews" if !body.remote_id.is_empty() => ews::delete_draft(
+            &state.http(),
+            &account,
+            &cred,
+            &body.remote_id,
+            &body.change_key,
+        )
+        .await
+        .map_err(ApiError::upstream)?,
+        "imap" => {
+            let acc = account.clone();
+            let credential = cred.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::mail::imap::delete_draft(
+                    &acc,
+                    &credential,
+                    &body.mailbox,
+                    body.uid,
+                    &body.message_id,
+                )
+            })
+            .await
+            .map_err(|e| ApiError::upstream(e.to_string()))?
+            .map_err(ApiError::upstream)?;
+        }
+        _ => return Err(ApiError::bad("此账号协议暂不支持删除云端草稿")),
+    }
+    Ok(json!({ "ok": true }))
+}
+
 /* ---------------------------------------------------------------- settings */
 
 #[tauri::command]
@@ -4606,6 +4843,8 @@ mod wire_args {
             "get_attachment" => parse::<AttachmentQuery>(wrapped("query")?, command),
             "save_draft" => parse::<crate::model::Draft>(wrapped("body")?, command),
             "delete_draft" => parse::<DeleteDraftRequest>(wrapped("body")?, command),
+            "save_remote_draft" => parse::<SaveRemoteDraftRequest>(wrapped("body")?, command),
+            "delete_remote_draft" => parse::<DeleteRemoteDraftRequest>(wrapped("body")?, command),
             "ai_summary" | "ai_tasks" => parse::<AiThreadRequest>(wrapped("body")?, command),
             "ai_draft" => parse::<DraftRequest>(wrapped("body")?, command),
             "ai_search" => parse::<SearchRequest>(wrapped("body")?, command),

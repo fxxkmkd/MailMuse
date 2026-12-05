@@ -558,6 +558,7 @@ const state = {
   activeId: null,
   thread: null,
   localDraftPreview: null,
+  cloudDraftPreview: null,
   /** Row selection (thread ids) driven by the toolbar select-all checkbox. */
   selected: new Set(),
   /** Thread ids with a 删除 / 归档 / 移动 in flight. The row disappears from the
@@ -1549,7 +1550,9 @@ function renderList() {
 
   if (state.folder === 'drafts' && !state.query) {
     const drafts = state.localDrafts || [];
-    if (!drafts.length && !state.threads.length) {
+    const visibleDrafts = drafts.filter((draft) => !(draft.remoteId || draft.remoteUid)
+      || !state.threads.some((thread) => thread.lastMessageId === draft.messageLocalId));
+    if (!visibleDrafts.length && !state.threads.length) {
       list.innerHTML = '';
       empty.hidden = false;
       $('#empty-title').textContent = '草稿箱是空的';
@@ -1559,16 +1562,16 @@ function renderList() {
       return;
     }
     empty.hidden = true;
-    list.innerHTML = drafts.map((d) => `<div class="thread-row ${state.localDraftPreview?.id === d.id ? 'active' : ''}" data-local-draft="${esc(d.id)}">
+    list.innerHTML = visibleDrafts.map((d) => `<div class="thread-row ${state.localDraftPreview?.id === d.id ? 'active' : ''}" data-local-draft="${esc(d.id)}">
       <span class="row-avatar">${icon('draft')}</span><div class="row-main">
         <div class="row-line1"><span class="sender">${esc((d.to || '').trim() || '未填写收件人')}</span><span class="date">${esc(fmtDate(d.updatedAt))}</span></div>
         <span class="subject">${esc(d.subject || '（无主题）')}</span><span class="preview">${esc((d.body || '').slice(0, 180) || '暂无正文')}</span>
       </div><div class="row-side"><button class="icon-btn sm" data-delete-draft="${esc(d.id)}" title="删除草稿">${icon('trash')}</button></div>
-    </div>`).join('') + state.threads.map((t) => `<div class="thread-row" data-thread="${esc(t.id)}">
+    </div>`).join('') + state.threads.map((t) => `<div class="thread-row ${state.activeId === t.id ? 'active' : ''}" data-thread="${esc(t.id)}">
       <span class="row-avatar">${icon('draft')}</span><div class="row-main"><div class="row-line1"><span class="sender">${esc(t.participants?.[0]?.email || '服务器草稿')}</span></div>
       <span class="subject">${esc(t.subject || '（无主题）')}</span><span class="preview">${esc(t.snippet || '')}</span></div>
       <span class="date">${esc(fmtDate(t.lastDate))}</span></div>`).join('');
-    $('#list-meta').textContent = `${drafts.length + state.threads.length} 封草稿`;
+    $('#list-meta').textContent = `${visibleDrafts.length + state.threads.length} 封草稿`;
     return;
   }
 
@@ -1789,6 +1792,7 @@ let threadRequest = 0;
 async function openThread(id, { silent = false } = {}) {
   if (!id) return;
   state.localDraftPreview = null;
+  state.cloudDraftPreview = null;
   $('#reader-more').hidden = false;
   for (const buttonId of ['btn-archive', 'btn-trash', 'btn-move', 'btn-unread', 'btn-prio-important', 'btn-ai-panel', 'btn-translate', 'btn-reply', 'btn-forward']) {
     const button = $(`#${buttonId}`);
@@ -1808,6 +1812,9 @@ async function openThread(id, { silent = false } = {}) {
     const thread = await api('/mail/thread', { query: { accountId: state.accountId || undefined, id } });
     if (request !== threadRequest || state.activeId !== id) return;
     state.thread = thread;
+    const remoteDraft = [...(thread.messages || [])].reverse().find((message) => message.flags?.draft)
+      || ((thread.folderRole || '').toLowerCase() === 'drafts' ? thread.messages?.at(-1) : null);
+    if (state.folder === 'drafts' && remoteDraft) state.cloudDraftPreview = remoteDraft;
     state.translation = null;
     state.ai = { summary: null, tasks: null, draft: null, loading: false, threadId: id, tab: state.aiTab };
     renderThread();
@@ -1841,6 +1848,7 @@ function isAiConfigured() {
 
 function renderThread() {
   if (state.localDraftPreview) return renderLocalDraftPreview(state.localDraftPreview);
+  if (state.cloudDraftPreview) return renderCloudDraftPreview(state.cloudDraftPreview);
   const t = state.thread;
   if (!t) return;
   // "不是垃圾邮件" only makes sense for a message that sits in 垃圾邮件.
@@ -3730,6 +3738,8 @@ function openCompose({ mode = 'new', thread = null, message = null, restoring = 
 /** Closing keeps the text around: an accidental close should not lose a draft. */
 function closeCompose() {
   clearTimeout(composeDraftTimer);
+  clearTimeout(cloudDraftSaveTimer);
+  const composeRef = state.compose;
   const editor = composeEditor();
   const to = recipientList('to');
   const cc = recipientList('cc');
@@ -3739,7 +3749,15 @@ function closeCompose() {
     to.length || cc.length || bcc.length || subject.trim() || !composeIsEmpty(editor) || state.compose?.files?.length
   );
   const saveOnClose = hasDraftContent
-    ? persistComposeDraft().then((saved) => {
+    ? persistComposeDraft().then(async (saved) => {
+      if (saved && composeRef?.cloudDraft) {
+        clearTimeout(cloudDraftSaveTimer);
+        await saveRemoteDraft(composeRef, saved);
+      }
+      if (saved && state.folder === 'drafts') {
+        const latest = (state.localDrafts || []).find((item) => item.id === saved.id) || saved;
+        openLocalDraft(latest.id);
+      }
       if (saved) toast('已保存到草稿箱', 'ok', 2600);
       return saved;
     }).catch((err) => {
@@ -3756,7 +3774,8 @@ function closeCompose() {
 /** Close after a successful send/discard: nothing left to restore. */
 function resetCompose() {
   clearTimeout(composeDraftTimer);
-  if (state.compose?.draftId) deleteLocalDraft(state.compose.draftId).catch(() => {});
+  clearTimeout(cloudDraftSaveTimer);
+  if (state.compose?.draftId) deleteLocalDraft(state.compose.draftId, { deleteRemote: false }).catch(() => {});
   $('#compose').hidden = true;
   closeComposePops();
   $('#btn-compose-discard').disabled = true;
@@ -3787,8 +3806,64 @@ function currentComposeDraft() {
     to: recipientList('to').join(', '), cc: recipientList('cc').join(', '), bcc: recipientList('bcc').join(', '),
     subject: $('#compose-subject')?.value || '', body: composePlainText(editor), html: editor?.innerHTML || '',
     mode: c.mode || 'new', threadId: c.thread?.id || null, replyMessageId: last?.messageId || null,
-    references: last?.references || [], accountAlias: c.fromAlias || '',
+    inReplyTo: last?.messageId || c.cloudDraft?.inReplyTo || null,
+    references: last?.references || c.cloudDraft?.references || [], accountAlias: c.fromAlias || '',
+    remoteId: c.cloudDraft?.remoteId || '', remoteChangeKey: c.cloudDraft?.changeKey || '',
+    remoteMailbox: c.cloudDraft?.mailbox || '', remoteUid: c.cloudDraft?.uid || 0,
+    remoteMessageId: c.cloudDraft?.messageId || '', messageLocalId: c.cloudDraft?.messageLocalId || c.messageLocalId || '',
   };
+}
+
+let cloudDraftSaveTimer = 0;
+let cloudDraftSaving = Promise.resolve();
+
+function queueCloudDraftSave(composeRef, draft) {
+  if (!composeRef?.cloudDraft) return;
+  clearTimeout(cloudDraftSaveTimer);
+  cloudDraftSaveTimer = setTimeout(() => {
+    void saveRemoteDraft(composeRef, draft).catch((error) => {
+      if (state.compose === composeRef && !$('#compose').hidden) setComposeStatus('云端同步失败，已保存在本机', 'error', error.message);
+    });
+  }, 2400);
+}
+
+function saveRemoteDraft(composeRef, localDraft) {
+  if (!composeRef?.cloudDraft) return Promise.resolve(null);
+  const revision = composeRef.draftRevision || 0;
+  const draft = currentComposeDraftFor(composeRef, localDraft);
+  cloudDraftSaving = cloudDraftSaving.catch(() => {}).then(async () => {
+    const ref = { ...composeRef.cloudDraft };
+    const attachments = await Promise.all((composeRef.files || []).map(async (file) => ({
+      filename: file.name, mime: file.type || 'application/octet-stream', data: await readAsBase64(file),
+    })));
+    const result = await api('/mail/draft/remote', { method: 'POST', body: {
+      accountId: draft.accountId, remoteId: ref.remoteId, changeKey: ref.changeKey,
+      mailbox: ref.mailbox, uid: ref.uid, messageId: ref.messageId,
+      messageLocalId: ref.messageLocalId, to: draft.to ? draft.to.split(/[;,]/).map((s) => s.trim()).filter(Boolean) : [],
+      cc: draft.cc ? draft.cc.split(/[;,]/).map((s) => s.trim()).filter(Boolean) : [],
+      bcc: draft.bcc ? draft.bcc.split(/[;,]/).map((s) => s.trim()).filter(Boolean) : [],
+      from: composeRef.fromAlias || null, subject: draft.subject, body: draft.body, html: draft.html, attachments,
+      inReplyTo: draft.inReplyTo || null, references: draft.references || [],
+    } });
+    composeRef.cloudDraft = { ...ref, remoteId: result.remoteId || '', changeKey: result.changeKey || '', mailbox: result.mailbox || ref.mailbox,
+      uid: Number(result.uid || 0), messageId: result.messageId || ref.messageId, messageLocalId: result.localMessageId || ref.messageLocalId };
+    if (ref.messageLocalId) state.threads = state.threads.filter((thread) => !(thread.messageIds || []).includes(ref.messageLocalId));
+    const saved = { ...localDraft, remoteId: composeRef.cloudDraft.remoteId, remoteChangeKey: composeRef.cloudDraft.changeKey,
+      remoteMailbox: composeRef.cloudDraft.mailbox, remoteUid: composeRef.cloudDraft.uid,
+      remoteMessageId: composeRef.cloudDraft.messageId, messageLocalId: composeRef.cloudDraft.messageLocalId };
+    const persisted = await api('/mail/draft', { method: 'POST', body: saved });
+    state.localDrafts = [persisted, ...(state.localDrafts || []).filter((item) => item.id !== persisted.id)];
+    if (state.localDraftPreview?.id === persisted.id) state.localDraftPreview = persisted;
+    if (state.compose === composeRef && (composeRef.draftRevision || 0) === revision && !$('#compose').hidden) setComposeStatus('已同步到云端', 'saved');
+    if (state.folder === 'drafts') renderList();
+    return result;
+  });
+  return cloudDraftSaving;
+}
+
+function currentComposeDraftFor(composeRef, fallback) {
+  if (state.compose !== composeRef || $('#compose').hidden) return fallback;
+  return currentComposeDraft();
 }
 
 function persistComposeDraft() {
@@ -3821,6 +3896,7 @@ function persistComposeDraft() {
       setComposeStatus('已保存到草稿箱', 'saved');
     }
     if (state.folder === 'drafts') renderList();
+    queueCloudDraftSave(composeRef, saved);
     return saved;
   });
   return composeDraftSaving;
@@ -3833,7 +3909,12 @@ function queueComposeDraftSave() {
   composeDraftTimer = setTimeout(() => persistComposeDraft().catch(() => {}), 700);
 }
 
-async function deleteLocalDraft(id) {
+async function deleteLocalDraft(id, { deleteRemote = true } = {}) {
+  const draft = (state.localDrafts || []).find((item) => item.id === id);
+  if (deleteRemote && (draft?.remoteId || draft?.remoteUid)) {
+    await api('/mail/draft/remote/delete', { method: 'POST', body: { accountId: draft.accountId,
+      remoteId: draft.remoteId || '', changeKey: draft.remoteChangeKey || '', mailbox: draft.remoteMailbox || '', uid: Number(draft.remoteUid || 0), messageId: draft.remoteMessageId || '' } });
+  }
   await api('/mail/draft/delete', { method: 'POST', body: { id } });
   delete state.composeFileCache[id];
   state.localDrafts = (state.localDrafts || []).filter((d) => d.id !== id);
@@ -3853,6 +3934,7 @@ function openLocalDraft(id) {
   threadRequest++;
   state.activeId = `local:${id}`;
   state.thread = null;
+  state.cloudDraftPreview = null;
   state.localDraftPreview = draft;
   $('#mail').classList.add('reading');
   $('#reader').hidden = false;
@@ -3889,6 +3971,84 @@ function renderLocalDraftPreview(draft) {
   openLocalDraft(draft.id);
 }
 
+function renderCloudDraftPreview(message) {
+  const thread = state.thread;
+  if (!thread || !message) return;
+  $('#thread-head').innerHTML = `<div class="thread-title-row"><h1 class="thread-title">${esc(message.subject || '（无主题）')}</h1><span class="tag count">云端草稿</span><button class="btn-secondary" data-edit-cloud-draft>${icon('edit')}继续编辑</button><button class="btn-secondary" data-delete-cloud-draft>${icon('trash')}删除</button></div>`;
+  $('#thread-tools').hidden = true;
+  $('#image-banner').hidden = true;
+  $('#reader-more').hidden = true;
+  for (const id of ['btn-archive', 'btn-trash', 'btn-move', 'btn-purge', 'btn-unread', 'btn-not-junk', 'btn-prio-important', 'btn-ai-panel', 'btn-translate', 'btn-reply', 'btn-forward']) {
+    const button = $(`#${id}`); if (button) button.hidden = true;
+  }
+  if ($('#quick-reply')) $('#quick-reply').hidden = true;
+  const box = $('#thread-messages');
+  box.dataset.threadId = thread.id;
+  box.innerHTML = messageCard(message, true);
+  $('.msg-ai-row', box)?.remove();
+  $('.message-translation-control', box)?.remove();
+  fitEmailFrames($('#reader'));
+}
+
+async function editCloudDraft() {
+  const message = state.cloudDraftPreview;
+  const thread = state.thread;
+  if (!message || !thread || !openCompose({ mode: 'new' })) return;
+  const parent = [...thread.messages].reverse().find((item) => item.id !== message.id);
+  const remoteDraft = {
+    remoteId: message.remoteId || '', changeKey: message.changeKey || '',
+    mailbox: message.mailbox || 'Drafts', uid: Number(message.uid || 0),
+    messageId: message.messageId || '', messageLocalId: message.id,
+    inReplyTo: message.inReplyTo || '', references: message.references || [],
+  };
+  state.compose.mode = message.inReplyTo ? 'reply' : 'new';
+  state.compose.thread = { id: thread.id, accountId: thread.accountId, messages: parent ? [parent] : [] };
+  state.compose.replyMessage = message.inReplyTo ? (parent || message) : null;
+  state.compose.cloudDraft = remoteDraft;
+  state.compose.accountId = thread.accountId;
+  state.compose.draftId = `draft_${crypto.randomUUID?.() || Date.now()}`;
+  state.compose.messageLocalId = message.id;
+  chipsSet('to', (message.to || []).map((a) => a.email).filter(Boolean));
+  chipsSet('cc', (message.cc || []).map((a) => a.email).filter(Boolean));
+  chipsSet('bcc', (message.bcc || []).map((a) => a.email).filter(Boolean));
+  $('#compose-subject').value = message.subject || '';
+  composeEditor().innerHTML = message.html || `<div>${esc(message.text || '')}</div>`;
+  state.compose.fromAlias = message.from?.email || '';
+  renderComposeFrom(thread.accountId);
+  const files = [];
+  for (let index = 0; index < (message.attachments || []).length; index++) {
+    const attachment = message.attachments[index];
+    const data = await api('/attachments', { query: { messageId: message.id, index } });
+    const binary = atob(data.data || '');
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    files.push(new File([bytes], data.filename || attachment.filename, { type: data.mime || attachment.mime || 'application/octet-stream' }));
+  }
+  if (state.compose?.cloudDraft === remoteDraft) state.compose.files = files;
+  renderComposeFiles();
+  composeEditor().dataset.empty = composeIsEmpty(composeEditor()) ? 'true' : 'false';
+  $('#compose-cc-row').hidden = !recipientList('cc').length;
+  $('#compose-bcc-row').hidden = !recipientList('bcc').length;
+  $('#compose-title').textContent = '编辑草稿';
+  syncComposeChrome();
+}
+
+async function deleteCloudDraft() {
+  const message = state.cloudDraftPreview;
+  if (!message || !state.thread) return;
+  const ok = await askConfirm('删除这封云端草稿？', { title: '删除草稿', kind: 'warning' });
+  if (!ok) return;
+  await api('/mail/draft/remote/delete', { method: 'POST', body: { accountId: state.thread.accountId,
+    remoteId: message.remoteId || '', changeKey: message.changeKey || '', mailbox: message.mailbox || '', uid: Number(message.uid || 0), messageId: message.messageId || '' } });
+  const linked = (state.localDrafts || []).filter((draft) => draft.messageLocalId === message.id);
+  for (const draft of linked) await deleteLocalDraft(draft.id, { deleteRemote: false });
+  state.cloudDraftPreview = null;
+  state.thread = null;
+  state.activeId = null;
+  closeReaderPane();
+  await loadThreads();
+  toast('已删除云端草稿', 'ok');
+}
+
 function editLocalDraft(id) {
   const d = state.localDrafts.find((item) => item.id === id);
   if (!d) return;
@@ -3902,6 +4062,10 @@ function editLocalDraft(id) {
   state.compose.files = state.composeFileCache[d.id] || [];
   state.compose.accountId = d.accountId || state.compose.accountId;
   state.compose.fromAlias = d.accountAlias || '';
+  state.compose.cloudDraft = d.remoteId || d.remoteUid ? {
+    remoteId: d.remoteId || '', changeKey: d.remoteChangeKey || '', mailbox: d.remoteMailbox || '',
+    uid: Number(d.remoteUid || 0), messageId: d.remoteMessageId || '', messageLocalId: d.messageLocalId || '',
+  } : null;
   if (d.mode && d.mode !== 'new') {
     state.compose.mode = d.mode;
     state.compose.replyMessage = d.replyMessageId ? { messageId: d.replyMessageId, references: d.references || [] } : null;
@@ -3953,8 +4117,9 @@ function composePayload(account, { to, cc, bcc, attachments }) {
     subject: $('#compose-subject').value,
     body: composePlainText(editor),
     html: composeHtml(editor),
-    inReplyTo: last?.messageId || null,
-    references: last?.references?.length ? [...last.references, last.messageId].filter(Boolean) : last?.messageId ? [last.messageId] : [],
+    inReplyTo: last?.messageId || state.compose?.cloudDraft?.inReplyTo || null,
+    references: last?.references?.length ? [...last.references, last.messageId].filter(Boolean)
+      : last?.messageId ? [last.messageId] : [...(state.compose?.cloudDraft?.references || [])],
     attachments,
   };
 }
@@ -3987,6 +4152,9 @@ function composeSnapshot() {
     files: [...(state.compose?.files || [])],
     quoteHtml: state.compose?.quoteHtml || '',
     signatureHtml: state.compose?.signatureHtml || '',
+    cloudDraft: state.compose?.cloudDraft ? { ...state.compose.cloudDraft } : null,
+    draftId: state.compose?.draftId || null,
+    messageLocalId: state.compose?.messageLocalId || '',
   };
 }
 
@@ -4004,6 +4172,9 @@ function restoreCompose(snap) {
   state.compose.files = snap.files;
   state.compose.quoteHtml = snap.quoteHtml;
   state.compose.signatureHtml = snap.signatureHtml;
+  state.compose.cloudDraft = snap.cloudDraft || null;
+  state.compose.draftId = snap.draftId || null;
+  state.compose.messageLocalId = snap.messageLocalId || '';
   state.compose.accountId = snap.accountId;
   state.compose.fromAlias = snap.fromAlias;
   renderComposeFrom(snap.accountId);
@@ -4090,6 +4261,11 @@ async function deliverUndoSend() {
   $('#undo-toast').hidden = true;
   try {
     await api('/mail/send', { method: 'POST', body: pending.payload });
+    if (pending.snap.cloudDraft) {
+      await api('/mail/draft/remote/delete', { method: 'POST', body: { accountId: pending.snap.accountId,
+        remoteId: pending.snap.cloudDraft.remoteId, changeKey: pending.snap.cloudDraft.changeKey,
+        mailbox: pending.snap.cloudDraft.mailbox, uid: pending.snap.cloudDraft.uid, messageId: pending.snap.cloudDraft.messageId } }).catch((err) => toast(`已发送，但云端旧草稿未清理：${err.message}`, 'error', 6000));
+    }
     toast('已发送');
     if (state.activeId) openThread(state.activeId, { silent: true });
   } catch (err) {
@@ -4152,6 +4328,8 @@ async function sendMail() {
   try {
     setComposeStatus(files.length ? `正在处理 ${files.length} 个附件…` : '正在发送…', 'saving');
     const attachments = await uploadComposeFiles();
+    clearTimeout(cloudDraftSaveTimer);
+    await cloudDraftSaving.catch(() => {});
     const snap = composeSnapshot();
     const payload = composePayload(account, { to, cc, bcc, attachments });
     setComposeStatus('', 'idle');
@@ -4178,10 +4356,13 @@ async function saveComposeDraft() {
     setComposeStatus('正在保存草稿…', 'saving');
     const saved = await persistComposeDraft();
     if (!saved) { toast('草稿内容为空'); return; }
+    clearTimeout(cloudDraftSaveTimer);
+    if (state.compose?.cloudDraft) await saveRemoteDraft(state.compose, saved);
     toast('已存为草稿');
     // Manual save keeps the item in the draft box when the editor closes.
     state.compose.draftId = null;
     resetCompose();
+    if (state.folder === 'drafts') openLocalDraft(saved.id);
   } catch (err) {
     toast(err.message, 'error', 5000);
     setComposeStatus('草稿保存失败', 'error', err.message);
@@ -4251,6 +4432,13 @@ async function discardCompose() {
       kind: 'warning',
     });
     if (!ok) return;
+  }
+  clearTimeout(cloudDraftSaveTimer);
+  if (state.compose?.cloudDraft) {
+    await cloudDraftSaving.catch(() => {});
+    const ref = state.compose.cloudDraft;
+    await api('/mail/draft/remote/delete', { method: 'POST', body: { accountId: state.compose.accountId,
+      remoteId: ref.remoteId, changeKey: ref.changeKey, mailbox: ref.mailbox, uid: ref.uid, messageId: ref.messageId } });
   }
   resetCompose();
   toast('已放弃这封邮件', 'ok', 2400);
@@ -6334,6 +6522,8 @@ function bindEvents() {
   $('#thread-head').addEventListener('click', (event) => {
     const edit = event.target.closest('[data-edit-local-draft]');
     if (edit) editLocalDraft(edit.dataset.editLocalDraft);
+    if (event.target.closest('[data-edit-cloud-draft]')) editCloudDraft().catch((err) => toast(`打开草稿失败：${err.message}`, 'error', 6000));
+    if (event.target.closest('[data-delete-cloud-draft]')) deleteCloudDraft().catch((err) => toast(`删除草稿失败：${err.message}`, 'error', 6000));
   });
 
   // Toolbar select-all: write the exact same ids the rows render from into the

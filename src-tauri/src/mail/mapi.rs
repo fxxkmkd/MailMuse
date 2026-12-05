@@ -584,6 +584,7 @@ mod imp {
             from,
             to,
             cc,
+            bcc: vec![],
             reply_to: None,
             subject: if subject.is_empty() {
                 "(无主题)".to_string()

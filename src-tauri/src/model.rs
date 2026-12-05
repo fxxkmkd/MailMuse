@@ -32,6 +32,8 @@ pub struct Flags {
     pub flagged: bool,
     pub answered: bool,
     pub draft: bool,
+    #[serde(default)]
+    pub deleted: bool,
     pub forwarded: bool,
 }
 
@@ -307,6 +309,11 @@ impl Message {
             "mailbox": self.mailbox,
             "uid": self.uid,
             "messageId": self.message_id,
+            "inReplyTo": self.in_reply_to,
+            "references": self.references,
+            "bcc": self.bcc.iter().map(|a| a.to_value()).collect::<Vec<_>>(),
+            "remoteId": self.remote_id,
+            "changeKey": self.change_key,
             "from": self.from.to_value(),
             "to": self.to.iter().map(|a| a.to_value()).collect::<Vec<_>>(),
             "cc": self.cc.iter().map(|a| a.to_value()).collect::<Vec<_>>(),
@@ -559,6 +566,19 @@ pub struct Draft {
     pub references: Vec<String>,
     #[serde(default)]
     pub updated_at: String,
+    /// Identity of a server-side draft being edited. Local drafts leave these empty.
+    #[serde(default)]
+    pub remote_id: String,
+    #[serde(default)]
+    pub remote_change_key: String,
+    #[serde(default)]
+    pub remote_mailbox: String,
+    #[serde(default)]
+    pub remote_uid: u32,
+    #[serde(default)]
+    pub remote_message_id: String,
+    #[serde(default)]
+    pub message_local_id: String,
 }
 
 /* ---------------------------------------------------------- scheduled mail */
