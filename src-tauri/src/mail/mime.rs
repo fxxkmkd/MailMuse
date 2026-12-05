@@ -568,6 +568,8 @@ pub struct Outgoing {
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
     pub attachments: Vec<OutAttachment>,
+    /// Stable RFC 5322 identity shared by the transport and the local Sent row.
+    pub message_id: Option<String>,
 }
 
 impl Outgoing {
@@ -589,7 +591,18 @@ impl Outgoing {
 /// Bcc is deliberately absent: SMTP carries it in the envelope (`RCPT TO`), and
 /// putting it in the message would leak the blind recipients to everyone else.
 pub fn render(outgoing: &Outgoing) -> Vec<u8> {
-    render_inner(outgoing, false, None)
+    render_inner(outgoing, false, outgoing.message_id.as_deref())
+}
+
+/// Create a syntactically safe, account-domain Message-ID before sending so
+/// locally filed Sent rows can be folded with the copy fetched from the server.
+pub fn new_message_id(from_email: &str) -> String {
+    let domain = from_email
+        .split('@')
+        .nth(1)
+        .filter(|domain| !domain.is_empty())
+        .unwrap_or("mailmuse.local");
+    format!("{}@{}", crate::util::new_id("m"), domain)
 }
 
 /// Render a draft with a stable caller-supplied Message-ID so an IMAP server
@@ -605,7 +618,7 @@ pub fn render_draft(outgoing: &Outgoing, message_id: &str) -> Vec<u8> {
 /// header is what makes Bcc delivery work there; Exchange expands it and strips
 /// it for the delivered copies, exactly as a relay would.
 pub fn render_for_ews(outgoing: &Outgoing) -> Vec<u8> {
-    render_inner(outgoing, true, None)
+    render_inner(outgoing, true, outgoing.message_id.as_deref())
 }
 
 fn render_inner(outgoing: &Outgoing, include_bcc: bool, message_id: Option<&str>) -> Vec<u8> {
@@ -845,6 +858,7 @@ mod tests {
             in_reply_to: Some("<abc@x>".into()),
             references: vec!["<abc@x>".into()],
             attachments: vec![],
+            message_id: None,
         };
         let raw = String::from_utf8(render(&outgoing)).unwrap();
         assert!(raw.contains("In-Reply-To: <abc@x>"));
@@ -878,6 +892,7 @@ mod tests {
             in_reply_to: None,
             references: vec![],
             attachments: vec![],
+            message_id: None,
         };
         let smtp = String::from_utf8(render(&outgoing)).unwrap();
         assert!(!smtp.contains("Bcc:"), "an SMTP message must not carry Bcc");
@@ -891,7 +906,7 @@ mod tests {
 
     #[test]
     fn parses_what_it_renders() {
-        let outgoing = Outgoing {
+        let mut outgoing = Outgoing {
             from: Address {
                 name: "Me".into(),
                 email: "me@example.com".into(),
@@ -908,6 +923,7 @@ mod tests {
             in_reply_to: None,
             references: vec![],
             attachments: vec![],
+            message_id: None,
         };
         let parsed = parse(&render(&outgoing));
         assert_eq!(parsed.subject, "Hello");
@@ -916,6 +932,13 @@ mod tests {
         let stable =
             String::from_utf8(render_draft(&outgoing, "stable-draft@example.com")).unwrap();
         assert!(stable.contains("Message-ID: <stable-draft@example.com>"));
+        outgoing.message_id = Some("shared@example.com".into());
+        assert!(String::from_utf8(render(&outgoing))
+            .unwrap()
+            .contains("Message-ID: <shared@example.com>"));
+        assert!(String::from_utf8(render_for_ews(&outgoing))
+            .unwrap()
+            .contains("Message-ID: <shared@example.com>"));
     }
 
     #[test]
@@ -948,6 +971,7 @@ mod tests {
                     data: b"hello attachment".to_vec(),
                 },
             ],
+            message_id: None,
         };
         let raw = render(&outgoing);
         let text = String::from_utf8_lossy(&raw);

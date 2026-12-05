@@ -219,6 +219,15 @@ fn probe_mode(_insecure: bool, stream: &mut std::net::TcpStream) -> Mode {
 /// Dial (through the proxy when one is published), negotiate encryption, and
 /// return an unauthenticated client with the greeting consumed.
 fn connect(acc: &Account) -> Result<imap::Client<imap::Connection>, String> {
+    connect_inner(acc).map(|(client, _)| client)
+}
+
+/// `shutdown` is a duplicate handle to the same TCP socket. IDLE keeps it so
+/// deleting an account can interrupt the blocking read without waiting for the
+/// server's four-minute keepalive timeout.
+fn connect_inner(
+    acc: &Account,
+) -> Result<(imap::Client<imap::Connection>, std::net::TcpStream), String> {
     if acc.imap.host.is_empty() {
         return Err("该账号没有配置 IMAP 服务器地址".into());
     }
@@ -255,6 +264,9 @@ fn connect(acc: &Account) -> Result<imap::Client<imap::Connection>, String> {
     };
 
     let mut stream = transport::dial(host, port, proxy.as_ref()).map_err(dial_err)?;
+    let shutdown = stream
+        .try_clone()
+        .map_err(|e| format!("复制 IMAP 取消句柄失败: {e}"))?;
 
     let client = match mode {
         Mode::Tls => {
@@ -307,7 +319,7 @@ fn connect(acc: &Account) -> Result<imap::Client<imap::Connection>, String> {
             }
         }
     };
-    Ok(client)
+    Ok((client, shutdown))
 }
 
 /// Read one CRLF-terminated protocol line (greeting, tagged replies).
@@ -381,6 +393,36 @@ pub(crate) fn open(acc: &Account, cred: &Credential) -> Result<Session, String> 
     };
 
     Ok(session)
+}
+
+/// Open an authenticated session together with a socket clone that can abort
+/// its blocking IDLE read from the account-removal path.
+pub(crate) fn open_cancellable(
+    acc: &Account,
+    cred: &Credential,
+) -> Result<(Session, std::net::TcpStream), String> {
+    let user = auth_username(
+        &acc.email,
+        &acc.username,
+        matches!(cred, Credential::OAuth(_)),
+    )
+    .to_string();
+    let (client, shutdown) = connect_inner(acc)?;
+    let session = match cred {
+        Credential::Password(password) => client
+            .login(user, password)
+            .map_err(|(e, _)| format!("登录被拒绝（163/QQ 等需使用授权码）: {e}"))?,
+        Credential::OAuth(token) => client
+            .authenticate(
+                "XOAUTH2",
+                &XOauth2 {
+                    user,
+                    token: token.clone(),
+                },
+            )
+            .map_err(|(e, _)| format_xoauth2_error(&e))?,
+    };
+    Ok((session, shutdown))
 }
 
 fn format_xoauth2_error(err: &imap::Error) -> String {

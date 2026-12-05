@@ -38,6 +38,9 @@ pub struct AppState {
     pub events: tokio::sync::broadcast::Sender<serde_json::Value>,
     /// Accounts that already have an IDLE watcher running.
     pub idle_accounts: Mutex<HashSet<String>>,
+    /// Cancellation handles for IMAP IDLE watchers, including the live socket
+    /// clone so account removal can close a blocked read immediately.
+    pub idle_stops: Mutex<HashMap<String, Arc<crate::mail::idle::IdleStop>>>,
     /// EWS streaming watchers, one per account, holding the cancel signal.
     /// Separate from `idle_accounts` because a watcher also has to be *stopped*
     /// on delete / transport change, which a `HashSet` cannot express.
@@ -204,6 +207,12 @@ impl AppState {
     pub fn new(data_dir: PathBuf) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&data_dir)?;
         crate::trace::init(&data_dir);
+        let migrated_blobs = crate::blob::migrate(&data_dir);
+        if migrated_blobs > 0 {
+            crate::trace::log(&format!(
+                "startup | protected {migrated_blobs} legacy mail blob(s)"
+            ));
+        }
         let settings = SettingsStore::load(&data_dir);
         // Publish the OAuth client ids saved in settings before anything can
         // start a sign-in or refresh a token.
@@ -240,6 +249,7 @@ impl AppState {
             started_at: Instant::now(),
             events,
             idle_accounts: Mutex::new(HashSet::new()),
+            idle_stops: Mutex::new(HashMap::new()),
             ews_push: Mutex::new(HashMap::new()),
             streaming_live: Mutex::new(HashSet::new()),
             refresh_locks: Mutex::new(HashMap::new()),

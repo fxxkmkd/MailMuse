@@ -99,6 +99,18 @@ pub mod option {
 
 #[cfg(windows)]
 fn protect(value: &str) -> Result<String, String> {
+    let bytes = protect_bytes(value.as_bytes())?;
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+    Ok(format!("{PREFIX}{encoded}"))
+}
+
+#[cfg(not(windows))]
+fn protect(value: &str) -> Result<String, String> {
+    Ok(value.to_string())
+}
+
+#[cfg(windows)]
+pub fn protect_bytes(value: &[u8]) -> Result<Vec<u8>, String> {
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
@@ -106,7 +118,7 @@ fn protect(value: &str) -> Result<String, String> {
     };
 
     let input = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(value.len()).map_err(|_| "secret is too large")?,
+        cbData: u32::try_from(value.len()).map_err(|_| "data is too large")?,
         pbData: value.as_ptr() as *mut u8,
     };
     let mut output = CRYPT_INTEGER_BLOB::default();
@@ -122,32 +134,38 @@ fn protect(value: &str) -> Result<String, String> {
         )
     };
     if ok == 0 {
-        return Err("Windows could not protect a stored secret".into());
+        return Err("Windows could not protect local mail data".into());
     }
     let bytes = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) };
-    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+    let encrypted = bytes.to_vec();
     unsafe { LocalFree(output.pbData.cast()) };
-    Ok(format!("{PREFIX}{encoded}"))
+    Ok(encrypted)
 }
 
 #[cfg(not(windows))]
-fn protect(value: &str) -> Result<String, String> {
-    Ok(value.to_string())
+pub fn protect_bytes(value: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(value.to_vec())
 }
 
 #[cfg(windows)]
 fn unprotect(ciphertext: &str) -> Result<String, String> {
+    let encrypted = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, ciphertext)
+        .map_err(|_| "stored secret is malformed")?;
+    String::from_utf8(unprotect_bytes(&encrypted)?)
+        .map_err(|_| "stored secret is not UTF-8".to_string())
+}
+
+#[cfg(windows)]
+pub fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
-    let encrypted = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, ciphertext)
-        .map_err(|_| "stored secret is malformed")?;
     let input = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(encrypted.len()).map_err(|_| "stored secret is too large")?,
-        pbData: encrypted.as_ptr() as *mut u8,
+        cbData: u32::try_from(ciphertext.len()).map_err(|_| "stored data is too large")?,
+        pbData: ciphertext.as_ptr() as *mut u8,
     };
     let mut output = CRYPT_INTEGER_BLOB::default();
     let ok = unsafe {
@@ -162,13 +180,18 @@ fn unprotect(ciphertext: &str) -> Result<String, String> {
         )
     };
     if ok == 0 {
-        return Err("Windows could not unprotect a stored secret".into());
+        return Err("Windows could not unprotect local mail data".into());
     }
     let bytes = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) };
-    let decoded =
-        String::from_utf8(bytes.to_vec()).map_err(|_| "stored secret is not UTF-8".to_string());
+    let decoded = bytes.to_vec();
     unsafe { LocalFree(output.pbData.cast()) };
-    decoded
+    Ok(decoded)
+}
+
+#[cfg(not(windows))]
+pub fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    let _ = ciphertext;
+    Err("DPAPI-protected local data can only be read on Windows".into())
 }
 
 #[cfg(not(windows))]

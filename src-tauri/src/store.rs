@@ -25,6 +25,48 @@ pub trait HasId {
     fn id(&self) -> &str;
 }
 
+const PROTECTED_RECORD: &str = "__protected";
+
+/// Protect every persisted record on Windows. The stable id stays outside the
+/// ciphertext for append-log tombstones; message content and all other fields
+/// are sealed as one authenticated DPAPI payload.
+fn encode_row<T: HasId + Serialize>(item: &T) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        use base64::Engine;
+        let plain = serde_json::to_vec(item).map_err(|error| error.to_string())?;
+        let encrypted = crate::secret::protect_bytes(&plain)?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(encrypted);
+        serde_json::to_string(&serde_json::json!({ "id": item.id(), "__protected": encoded }))
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        serde_json::to_string(item).map_err(|error| error.to_string())
+    }
+}
+
+fn decode_row(value: Value) -> Result<Value, String> {
+    let Some(encoded) = value.get(PROTECTED_RECORD).and_then(Value::as_str) else {
+        return Ok(value);
+    };
+    #[cfg(windows)]
+    {
+        use base64::Engine;
+        let encrypted = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| "protected record is malformed".to_string())?;
+        let plain = crate::secret::unprotect_bytes(&encrypted)?;
+        serde_json::from_slice(&plain)
+            .map_err(|error| format!("protected record is invalid: {error}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = encoded;
+        Err("DPAPI-protected records can only be read on Windows".into())
+    }
+}
+
 impl HasId for Account {
     fn id(&self) -> &str {
         &self.id
@@ -99,22 +141,27 @@ where
 {
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let (rows, lines, load_errors) = Self::load(&path);
-        Self {
+        let (rows, lines, load_errors, needs_migration) = Self::load(&path);
+        let store = Self {
             path,
             rows: RwLock::new(rows),
             lines: AtomicUsize::new(lines),
             load_errors,
             file_lock: Mutex::new(()),
+        };
+        if needs_migration && store.load_errors.is_empty() {
+            store.compact_now();
         }
+        store
     }
 
-    fn load(path: &Path) -> (HashMap<String, T>, usize, Vec<String>) {
+    fn load(path: &Path) -> (HashMap<String, T>, usize, Vec<String>, bool) {
         let mut out: HashMap<String, T> = HashMap::new();
         let mut lines = 0usize;
         let mut load_errors = Vec::new();
+        let mut needs_migration = false;
         let Ok(file) = fs::File::open(path) else {
-            return (out, 0, load_errors);
+            return (out, 0, load_errors, needs_migration);
         };
         for line in BufReader::new(file).lines().map_while(Result::ok) {
             let trimmed = line.trim();
@@ -125,6 +172,15 @@ where
             let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
                 continue; // truncated tail after a crash
             };
+            #[cfg(windows)]
+            if !value.get(PROTECTED_RECORD).is_some()
+                && !value
+                    .get("__deleted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                needs_migration = true;
+            }
             let Some(id) = value
                 .get("id")
                 .or_else(|| value.get("jobId"))
@@ -141,9 +197,20 @@ where
                 out.remove(&id);
                 continue;
             }
-            match serde_json::from_value::<T>(value) {
-                Ok(row) => {
+            let decoded = decode_row(value);
+            match decoded
+                .and_then(|value| serde_json::from_value::<T>(value).map_err(|e| e.to_string()))
+            {
+                Ok(row) if row.id() == id => {
                     out.insert(id, row);
+                }
+                Ok(_) => {
+                    let detail = format!(
+                        "{}: record {id} has a mismatched protected id",
+                        path.display()
+                    );
+                    crate::trace::log(&format!("store | {detail}"));
+                    load_errors.push(detail);
                 }
                 Err(error) => {
                     let detail = format!(
@@ -155,7 +222,7 @@ where
                 }
             }
         }
-        (out, lines, load_errors)
+        (out, lines, load_errors, needs_migration)
     }
 
     pub fn load_errors(&self) -> &[String] {
@@ -195,7 +262,7 @@ where
     }
 
     pub fn put(&self, item: T) -> std::io::Result<()> {
-        let line = serde_json::to_string(&item)?;
+        let line = encode_row(&item).map_err(std::io::Error::other)?;
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -231,8 +298,9 @@ where
         // concurrent compaction rename.
         let serialized: Vec<String> = items
             .iter()
-            .map(|item| serde_json::to_string(item))
-            .collect::<Result<_, _>>()?;
+            .map(encode_row)
+            .collect::<Result<_, _>>()
+            .map_err(std::io::Error::other)?;
         let _file_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut file = OpenOptions::new()
@@ -337,8 +405,13 @@ where
                 return;
             };
             for row in &rows {
-                if let Ok(line) = serde_json::to_string(row) {
-                    let _ = writeln!(file, "{line}");
+                let Ok(line) = encode_row(row) else {
+                    let _ = fs::remove_file(&tmp);
+                    return;
+                };
+                if writeln!(file, "{line}").is_err() {
+                    let _ = fs::remove_file(&tmp);
+                    return;
                 }
             }
             let _ = file.flush();
@@ -411,9 +484,37 @@ mod secret_migration_tests {
             "legacy-secret"
         );
         let persisted = fs::read_to_string(&path).unwrap();
-        assert!(persisted.contains("dpapi:v1:"));
+        assert!(persisted.contains("__protected"));
         assert!(!persisted.contains("legacy-secret"));
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_draft_records_are_encrypted_and_can_be_reopened() {
+        let dir = std::env::temp_dir().join(format!(
+            "mailmuse-draft-protection-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drafts.jsonl");
+        let drafts = Jsonl::<Draft>::open(&path);
+        drafts
+            .put(Draft {
+                id: "draft-1".into(),
+                body: "confidential draft body".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let persisted = fs::read_to_string(&path).unwrap();
+        assert!(persisted.contains("__protected"));
+        assert!(!persisted.contains("confidential draft body"));
+        let reopened = Jsonl::<Draft>::open(&path);
+        assert_eq!(
+            reopened.get("draft-1").unwrap().body,
+            "confidential draft body"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -586,10 +687,10 @@ fn keep_score(role: &str, has_body: bool, has_attachments: bool) -> i32 {
 /// to fold. Thread counts are derived from the rows at query time, so nothing
 /// else needs refreshing.
 pub fn dedupe_messages(store: &Store, data_dir: &Path) -> usize {
-    let mut groups: HashMap<(String, String), Vec<(String, i32)>> = HashMap::new();
+    let mut rows = Vec::new();
     store.messages.for_each(|m| {
         let mid = crate::extract::normalize_message_id(&m.message_id);
-        if mid.is_empty() {
+        if mid.is_empty() && m.remote_id.is_empty() {
             return;
         }
         let score = keep_score(
@@ -597,14 +698,45 @@ pub fn dedupe_messages(store: &Store, data_dir: &Path) -> usize {
             !m.text.trim().is_empty(),
             !m.attachments.is_empty(),
         );
-        groups
-            .entry((m.account_id.clone(), mid))
-            .or_default()
-            .push((m.id.clone(), score));
+        rows.push((
+            m.id.clone(),
+            m.account_id.clone(),
+            mid,
+            m.remote_id.clone(),
+            score,
+        ));
     });
 
+    // A remote Exchange ItemId is a second identity key. This folds the local
+    // Sent stub with the copy fetched from Exchange even when a restricted EWS
+    // server rejected MimeContent and generated a different Message-ID.
+    let mut parent = (0..rows.len()).collect::<Vec<_>>();
+    let mut representative: HashMap<(String, String), usize> = HashMap::new();
+    for index in 0..rows.len() {
+        let (id, account, mid, remote_id, _) = &rows[index];
+        let _ = id;
+        let keys = [
+            (!mid.is_empty()).then(|| (account.clone(), format!("mid:{mid}"))),
+            (!remote_id.is_empty()).then(|| (account.clone(), format!("remote:{remote_id}"))),
+        ];
+        for key in keys.into_iter().flatten() {
+            if let Some(previous) = representative.insert(key, index) {
+                let left = find_root(&mut parent, previous);
+                let right = find_root(&mut parent, index);
+                if left != right {
+                    parent[right] = left;
+                }
+            }
+        }
+    }
+
+    let mut groups: HashMap<usize, Vec<(String, i32)>> = HashMap::new();
+    for (index, (id, _, _, _, score)) in rows.into_iter().enumerate() {
+        let root = find_root(&mut parent, index);
+        groups.entry(root).or_default().push((id, score));
+    }
     let mut doomed: Vec<String> = Vec::new();
-    for (_, rows) in groups {
+    for rows in groups.into_values() {
         if rows.len() < 2 {
             continue;
         }
@@ -630,4 +762,17 @@ pub fn dedupe_messages(store: &Store, data_dir: &Path) -> usize {
         crate::blob::remove(data_dir, id);
     }
     doomed.len()
+}
+
+fn find_root(parent: &mut [usize], mut index: usize) -> usize {
+    let mut root = index;
+    while parent[root] != root {
+        root = parent[root];
+    }
+    while parent[index] != index {
+        let next = parent[index];
+        parent[index] = root;
+        index = next;
+    }
+    root
 }

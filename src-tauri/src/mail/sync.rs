@@ -1173,6 +1173,7 @@ fn persist_rows(
     // Gmail hands the same mail out through INBOX, one folder per label and
     // All Mail; keying identity on folder + UID stores it once per folder.
     let mut mid_index: HashMap<String, String> = HashMap::new();
+    let mut remote_index: HashMap<String, String> = HashMap::new();
     if remote.iter().any(|row| row.parsed.is_some()) {
         store.messages.for_each(|m| {
             if m.account_id != account_id {
@@ -1181,6 +1182,11 @@ fn persist_rows(
             let mid = crate::extract::normalize_message_id(&m.message_id);
             if !mid.is_empty() {
                 mid_index.entry(mid).or_insert_with(|| m.id.clone());
+            }
+            if !m.remote_id.is_empty() {
+                remote_index
+                    .entry(m.remote_id.clone())
+                    .or_insert_with(|| m.id.clone());
             }
         });
     }
@@ -1305,49 +1311,56 @@ fn persist_rows(
         // flags the user already set on the other copy follow it over.
         let mid = crate::extract::normalize_message_id(&parsed.message_id);
         let mut is_new = existing.is_none();
-        if !mid.is_empty() {
-            match mid_index.get(&mid).cloned() {
-                Some(dup_id) if dup_id != id => {
-                    is_new = false;
-                    let dup = store.messages.get(&dup_id);
-                    let fresh = duplicate_score(
-                        role,
-                        !parsed.text.trim().is_empty(),
-                        !parsed.attachments.is_empty(),
-                    );
-                    // A row still sitting in `batch` is not visible through the
-                    // store: count it as an equal, which keeps the first one.
-                    let held = dup
-                        .as_ref()
-                        .map(|m| {
-                            duplicate_score(
-                                &m.folder_role,
-                                !m.text.trim().is_empty(),
-                                !m.attachments.is_empty(),
-                            )
-                        })
-                        .unwrap_or(fresh);
-                    if fresh <= held {
-                        // The stored copy wins; this fetch only confirmed it.
-                        continue;
-                    }
-                    if let Some(old) = &dup {
-                        merged_flags.seen |= old.flags.seen;
-                        merged_flags.flagged |= old.flags.flagged;
-                        if old.priority_source == "manual" {
-                            priority = old.priority;
-                            priority_source = "manual".to_string();
-                        }
-                    }
-                    let _ = store.messages.delete(&dup_id);
-                    crate::blob::remove(data_dir, &dup_id);
-                    mid_index.insert(mid, id.clone());
-                }
-                Some(_) => {}
-                None => {
-                    mid_index.insert(mid, id.clone());
+        let duplicate_id = mid_index
+            .get(&mid)
+            .cloned()
+            .filter(|dup_id| !mid.is_empty() && dup_id != &id)
+            .or_else(|| {
+                (!remote_id.is_empty())
+                    .then(|| remote_index.get(&remote_id).cloned())
+                    .flatten()
+                    .filter(|dup_id| dup_id != &id)
+            });
+        if let Some(dup_id) = duplicate_id {
+            is_new = false;
+            let dup = store.messages.get(&dup_id);
+            let fresh = duplicate_score(
+                role,
+                !parsed.text.trim().is_empty(),
+                !parsed.attachments.is_empty(),
+            );
+            // A row still sitting in `batch` is not visible through the
+            // store: count it as an equal, which keeps the first one.
+            let held = dup
+                .as_ref()
+                .map(|m| {
+                    duplicate_score(
+                        &m.folder_role,
+                        !m.text.trim().is_empty(),
+                        !m.attachments.is_empty(),
+                    )
+                })
+                .unwrap_or(fresh);
+            if fresh <= held {
+                // The stored copy wins; this fetch only confirmed it.
+                continue;
+            }
+            if let Some(old) = &dup {
+                merged_flags.seen |= old.flags.seen;
+                merged_flags.flagged |= old.flags.flagged;
+                if old.priority_source == "manual" {
+                    priority = old.priority;
+                    priority_source = "manual".to_string();
                 }
             }
+            let _ = store.messages.delete(&dup_id);
+            crate::blob::remove(data_dir, &dup_id);
+        }
+        if !mid.is_empty() {
+            mid_index.insert(mid, id.clone());
+        }
+        if !remote_id.is_empty() {
+            remote_index.insert(remote_id.clone(), id.clone());
         }
 
         // One-time codes are read once, here: the list shows a copy chip on
@@ -1540,6 +1553,60 @@ mod tests {
             let saved = store.messages.get(&format!("{account}::INBOX::1")).unwrap();
             assert!(saved.flags.seen);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ews_sent_copy_matches_local_row_by_remote_item_id_when_message_id_differs() {
+        let dir = std::env::temp_dir().join(format!(
+            "mailmuse-ews-sent-dedupe-{}",
+            rand::random::<u64>()
+        ));
+        let store = Store::open(&dir);
+        let account: crate::model::Account = serde_json::from_value(serde_json::json!({
+            "id": "ews-account", "email": "me@example.test", "providerId": "", "transport": "ews"
+        }))
+        .unwrap();
+        store.accounts.put(account).unwrap();
+        let mut local = row(true, None);
+        local.id = "ews-account::Sent::local".into();
+        local.account_id = "ews-account".into();
+        local.mailbox = "Sent".into();
+        local.folder_role = "sent".into();
+        local.message_id = "local-stub@example.test".into();
+        local.remote_id = "ews-item-123".into();
+        local.text = "sent body".into();
+        store.messages.put(local).unwrap();
+
+        let parsed = mime::parse(
+            b"Subject: Sent\r\nMessage-ID: <server-generated@example.test>\r\n\r\nSent body",
+        );
+        let report = persist_rows(
+            &store,
+            &dir,
+            "ews-account",
+            "Sent Items",
+            "sent",
+            vec![RemoteRow::body(
+                1,
+                Flags {
+                    seen: true,
+                    ..Default::default()
+                },
+                parsed,
+            )
+            .with_remote("ews-item-123", "change-2")],
+        );
+        assert_eq!(report.new_messages, 0);
+        assert_eq!(store.messages_for_account("ews-account").len(), 1);
+        assert_eq!(
+            store
+                .messages
+                .get("ews-account::Sent::local")
+                .unwrap()
+                .remote_id,
+            "ews-item-123"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

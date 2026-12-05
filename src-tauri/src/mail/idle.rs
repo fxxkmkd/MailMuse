@@ -17,6 +17,7 @@
 //! immediately, and a bounded background sync follows to catch flag/move
 //! changes without ever re-notifying.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +36,59 @@ const KEEPALIVE: Duration = Duration::from_secs(240);
 /// Reconnect backoff ladder, seconds. Capped at 15: after a network blip the
 /// watcher must be listening again well inside a minute.
 const BACKOFF_STEPS: [u64; 4] = [1, 2, 5, 15];
+
+/// Shared stop signal and duplicate TCP handle for one IDLE watcher.
+pub struct IdleStop {
+    cancelled: AtomicBool,
+    socket: std::sync::Mutex<Option<std::net::TcpStream>>,
+    wake: tokio::sync::Notify,
+}
+
+impl IdleStop {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            socket: std::sync::Mutex::new(None),
+            wake: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(socket) = self.socket.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+        self.wake.notify_one();
+    }
+
+    fn set_socket(&self, socket: std::net::TcpStream) -> bool {
+        let mut slot = self.socket.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_cancelled() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+            return false;
+        }
+        *slot = Some(socket);
+        true
+    }
+
+    fn clear_socket(&self) {
+        self.socket.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    async fn sleep_or_cancel(&self, duration: Duration) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(duration) => !self.is_cancelled(),
+            _ = self.wake.notified() => false,
+        }
+    }
+}
 
 fn backoff(step: usize) -> Duration {
     Duration::from_secs(BACKOFF_STEPS[step.min(BACKOFF_STEPS.len() - 1)])
@@ -56,28 +110,55 @@ pub(crate) fn newest_inbox_uid(state: &Arc<AppState>, account_id: &str) -> u32 {
 }
 
 /// Blocking: returns once the selected mailbox changes.
-fn wait_for_change(acc: &Account, cred: &imap::Credential) -> Result<(), String> {
-    let mut session = imap::open(acc, cred)?;
-    imap::send_id(&mut session);
-    session
-        .select("INBOX")
-        .map_err(|e| format!("IDLE 打开收件箱失败: {e}"))?;
+fn wait_for_change(
+    acc: &Account,
+    cred: &imap::Credential,
+    stop: &Arc<IdleStop>,
+) -> Result<(), String> {
+    if stop.is_cancelled() {
+        return Ok(());
+    }
+    let (mut session, socket) = imap::open_cancellable(acc, cred)?;
+    if !stop.set_socket(socket) {
+        return Ok(());
+    }
+    let result = (|| {
+        imap::send_id(&mut session);
+        session
+            .select("INBOX")
+            .map_err(|e| format!("IDLE 打开收件箱失败: {e}"))?;
 
-    // Return on timeout too: a server may omit a flag notification, or send
-    // it while the previous IDLE session was disconnected.
-    // The handle borrows the session mutably, hence the scoped block.
-    let outcome = {
-        let mut handle = session.idle();
-        handle.timeout(KEEPALIVE).keepalive(false);
-        handle.wait_while(::imap::extensions::idle::stop_on_any)
-    };
+        // Return on timeout too: a server may omit a flag notification, or send
+        // it while the previous IDLE session was disconnected.
+        // The handle borrows the session mutably, hence the scoped block.
+        let outcome = {
+            let mut handle = session.idle();
+            handle.timeout(KEEPALIVE).keepalive(false);
+            handle.wait_while(::imap::extensions::idle::stop_on_any)
+        };
 
-    match outcome {
-        Ok(WaitOutcome::MailboxChanged) | Ok(WaitOutcome::TimedOut) => {
-            let _ = session.logout();
-            Ok(())
+        match outcome {
+            Ok(WaitOutcome::MailboxChanged) | Ok(WaitOutcome::TimedOut) => {
+                let _ = session.logout();
+                Ok(())
+            }
+            Err(e) => Err(format!("IDLE 连接中断: {e}")),
         }
-        Err(e) => Err(format!("IDLE 连接中断: {e}")),
+    })();
+    stop.clear_socket();
+    result
+}
+
+/// Stop a running watcher and shut down its blocked socket read immediately.
+pub(crate) fn stop(state: &Arc<AppState>, account_id: &str) {
+    let stop = state
+        .idle_stops
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(account_id)
+        .cloned();
+    if let Some(stop) = stop {
+        stop.cancel();
     }
 }
 
@@ -97,6 +178,16 @@ pub fn ensure(state: &Arc<AppState>) {
         .sync
         .idle;
     if !idle_enabled {
+        let ids = state
+            .idle_stops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        for id in ids {
+            stop(state, &id);
+        }
         return;
     }
     for account in state.store.accounts.all() {
@@ -113,18 +204,44 @@ pub fn ensure(state: &Arc<AppState>) {
         drop(running);
         let state = state.clone();
         let account_id = account.id.clone();
+        let stop = Arc::new(IdleStop::new());
+        state
+            .idle_stops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(account_id.clone(), stop.clone());
         tauri::async_runtime::spawn(async move {
-            watch(state.clone(), account_id.clone()).await;
+            watch(state.clone(), account_id.clone(), stop.clone()).await;
             state
                 .idle_accounts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&account_id);
+            let mut stops = state.idle_stops.lock().unwrap_or_else(|e| e.into_inner());
+            if stops
+                .get(&account_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &stop))
+            {
+                stops.remove(&account_id);
+            }
+            // A user can turn IDLE off and back on while the old socket is
+            // still unwinding. Restart after removing its running marker so
+            // the brief overlap never leaves the account without a watcher.
+            if state
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get()
+                .sync
+                .idle
+            {
+                ensure(&state);
+            }
         });
     }
 }
 
-async fn watch(state: Arc<AppState>, account_id: String) {
+async fn watch(state: Arc<AppState>, account_id: String, stop: Arc<IdleStop>) {
     let mut step = 0usize;
     // Highest UID already persisted for this mailbox. Seeded from the store so
     // a restart does not re-download the whole window, and so the first IDLE
@@ -132,6 +249,9 @@ async fn watch(state: Arc<AppState>, account_id: String) {
     let mut last_uid: u32 = newest_inbox_uid(&state, &account_id);
     let mut first_round = true;
     loop {
+        if stop.is_cancelled() {
+            return;
+        }
         let account = match accounts::get(&state, &account_id) {
             Ok(account) => account,
             // Account deleted: stop watching.
@@ -146,7 +266,9 @@ async fn watch(state: Arc<AppState>, account_id: String) {
             Err(_) => {
                 // Expired token, bad password, or offline. Retry later; the
                 // inbox listing still works through manual sync.
-                tokio::time::sleep(backoff(step)).await;
+                if !stop.sleep_or_cancel(backoff(step)).await {
+                    return;
+                }
                 step += 1;
                 continue;
             }
@@ -186,7 +308,9 @@ async fn watch(state: Arc<AppState>, account_id: String) {
                         sync::emit_sync(&state, &report);
                         last_uid = newest_inbox_uid(&state, &account_id);
                         if last_uid == 0 {
-                            tokio::time::sleep(backoff(step)).await;
+                            if !stop.sleep_or_cancel(backoff(step)).await {
+                                return;
+                            }
                             step += 1;
                             continue;
                         }
@@ -196,7 +320,9 @@ async fn watch(state: Arc<AppState>, account_id: String) {
                             "idle | {account_id} 首次同步失败: {}",
                             err.message
                         ));
-                        tokio::time::sleep(backoff(step)).await;
+                        if !stop.sleep_or_cancel(backoff(step)).await {
+                            return;
+                        }
                         step += 1;
                         continue;
                     }
@@ -208,11 +334,17 @@ async fn watch(state: Arc<AppState>, account_id: String) {
         // A clone of the credential goes into the blocking wait; the original
         // stays available for the incremental fetch after the wake-up.
         let cred_for_wait = cred.clone();
-        let outcome =
-            tokio::task::spawn_blocking(move || wait_for_change(&acc, &cred_for_wait)).await;
+        let outcome = tokio::task::spawn_blocking({
+            let stop = stop.clone();
+            move || wait_for_change(&acc, &cred_for_wait, &stop)
+        })
+        .await;
 
         match outcome {
             Ok(Ok(())) => {
+                if stop.is_cancelled() {
+                    return;
+                }
                 step = 0;
                 // Both phases run under the per-account sync lock, the same
                 // one a manual "立即同步" takes — a poll and a click can never
@@ -288,12 +420,19 @@ async fn watch(state: Arc<AppState>, account_id: String) {
                 }
             }
             Ok(Err(err)) => {
+                if stop.is_cancelled() {
+                    return;
+                }
                 crate::trace::log(&format!("idle | {account_id}: {err}"));
-                tokio::time::sleep(backoff(step)).await;
+                if !stop.sleep_or_cancel(backoff(step)).await {
+                    return;
+                }
                 step += 1;
             }
             Err(_) => {
-                tokio::time::sleep(backoff(step)).await;
+                if !stop.sleep_or_cancel(backoff(step)).await {
+                    return;
+                }
                 step += 1;
             }
         }

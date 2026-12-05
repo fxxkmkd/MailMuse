@@ -7,6 +7,7 @@
  */
 
 import { api, boot, runtime } from './api.js';
+import { blockedEmailPolicyTag, findRemoteCssImage, sanitizeEmailCss } from './email-security.js';
 import { bindStaticLabels, currentLanguage, languages, setLanguage, t } from './i18n.js';
 import { replyRecipients } from './reply.js';
 import { reservedShortcut, shortcutBindings, shortcutConflict, shortcutKey, shortcuts } from './shortcuts.js';
@@ -105,18 +106,7 @@ function relativeTime(iso) {
  * `blockRemoteContent` beforehand when it appears inline; stylesheet urls are
  * cosmetic enough to simply drop.
  */
-function sanitizeCss(css, { stripRemoteUrls = false } = {}) {
-  let out = String(css || '')
-    .replace(/@import[^;]*;?/gi, '')
-    .replace(/expression\s*\(/gi, 'none(')
-    .replace(/url\(\s*['"]?\s*(javascript|vbscript|data:text\/html)[^)]*\)/gi, 'none')
-    .replace(/(behavior|-moz-binding)\s*:[^;}]*;?/gi, '')
-    .replace(/position\s*:\s*fixed/gi, 'position:static');
-  if (stripRemoteUrls) {
-    out = out.replace(/url\(\s*['"]?\s*(https?:)?\/\//gi, 'none(').replace(/none\([^)]*\)/g, 'none');
-  }
-  return out;
-}
+const sanitizeCss = sanitizeEmailCss;
 
 /** Attributes that are always removed: scripts, inline handlers, form targets. */
 const DANGEROUS_ATTR = /^(on[a-z-]+|srcdoc|formaction|ping|xlink:href|http-equiv)$/i;
@@ -223,7 +213,7 @@ function emailDocument(html, { blockRemote = false } = {}) {
   // implicitly. `link` would pull remote stylesheets, `meta` could redirect,
   // `base` would rewrite every relative URL.
   doc
-    .querySelectorAll('script,iframe,frame,frameset,object,embed,applet,link,meta,base,form,input,button,textarea,select,option')
+    .querySelectorAll('script,iframe,frame,frameset,object,embed,applet,link,meta,base,form,input,button,textarea,select,option,video,audio,track,svg image,svg feImage,svg use')
     .forEach((node) => node.remove());
 
   const styleBlocks = [];
@@ -244,9 +234,12 @@ function emailDocument(html, { blockRemote = false } = {}) {
         node.removeAttribute(attr.name);
         continue;
       }
-      // Inline `style="..."` gets the same scrub as the stylesheet.
-      if (name === 'style' && /expression\s*\(|javascript:/i.test(attr.value)) {
-        node.setAttribute('style', sanitizeCss(attr.value));
+      // Inline email styles are always scrubbed. In blocked mode, park the
+      // original remote background URL for the explicit click-to-load action.
+      if (name === 'style') {
+        const remoteBackground = blockRemote ? findRemoteCssImage(attr.value) : '';
+        if (remoteBackground) node.setAttribute('data-blocked-bg', remoteBackground);
+        node.setAttribute('style', sanitizeCss(attr.value, { stripRemoteUrls: blockRemote }));
       }
     }
     if (node.tagName === 'A') {
@@ -291,6 +284,7 @@ function emailDocument(html, { blockRemote = false } = {}) {
 
   return [
     '<!doctype html><html><head><meta charset="utf-8">',
+    blockedEmailPolicyTag(blockRemote),
     `<style>${base}</style>`,
     styleBlocks.length ? `<style>${styleBlocks.join('\n')}</style>` : '',
     bodyBackground ? `<style>${bodyBackground}</style>` : '',
@@ -328,12 +322,6 @@ function blockRemoteContent(doc) {
     if (!REMOTE_URL.test(background)) return;
     node.setAttribute('data-blocked-background', background);
     node.removeAttribute('background');
-  });
-  doc.querySelectorAll('[style*="url("]').forEach((node) => {
-    const url = extractStyleUrl(node.getAttribute('style'));
-    if (!REMOTE_URL.test(url)) return;
-    node.setAttribute('data-blocked-bg', url);
-    node.setAttribute('style', sanitizeCss(node.getAttribute('style'), { stripRemoteUrls: true }));
   });
 }
 

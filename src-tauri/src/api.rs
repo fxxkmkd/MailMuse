@@ -1457,6 +1457,10 @@ pub async fn delete_account(
     id: String,
 ) -> ApiResult<Value> {
     state.begin_account_removal(&id);
+    // The IMAP watcher blocks in a socket read while it is idle. Signal it
+    // before waiting for any in-flight sync so account deletion is immediate.
+    crate::mail::idle::stop(state.inner(), &id);
+    crate::mail::ews_push::stop(state.inner(), &id);
     // Serialize deletion with in-flight syncs. Otherwise a sync that captured
     // the account before this command can finish later and put the stale
     // account row back after remove() has tombstoned it.
@@ -1465,7 +1469,6 @@ pub async fn delete_account(
     // Stop the watcher first: it holds a credential and would otherwise keep
     // its subscription (and its socket) alive for up to 30 minutes after the
     // account is gone.
-    crate::mail::ews_push::stop(state.inner(), &id);
     // Pending folder writes for this account have no mailbox to land in.
     state.moves.clear(&id);
     let removal = accounts::remove(&state, &id);
@@ -2329,7 +2332,36 @@ fn canonical_role(folder: &str) -> String {
 /// second click used to produce 「找不到该邮件」 because the first click had
 /// already deleted the row (IMAP path) — now the row stays put, so the second
 /// click finds it and is idempotent.
-fn commit_move(state: &Arc<AppState>, ids: &[String], role: &str) -> ApiResult<(usize, usize)> {
+async fn lock_message_accounts(
+    state: &Arc<AppState>,
+    ids: &[String],
+) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+    let account_ids = ids
+        .iter()
+        .filter_map(|id| {
+            state
+                .store
+                .messages
+                .get(id)
+                .map(|message| message.account_id)
+                .or_else(|| id.split("::").next().map(str::to_string))
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut guards = Vec::with_capacity(account_ids.len());
+    for account_id in account_ids {
+        guards.push(state.sync_lock(&account_id).lock_owned().await);
+    }
+    guards
+}
+
+async fn commit_move(
+    state: &Arc<AppState>,
+    ids: &[String],
+    role: &str,
+) -> ApiResult<(usize, usize)> {
+    // Acquire account locks in sorted order: multi-account selections cannot
+    // deadlock, and a sync cannot later restore the pre-move folder snapshot.
+    let _sync_guards = lock_message_accounts(state, ids).await;
     let now = crate::util::now_ms();
     let junk = role.eq_ignore_ascii_case("spam");
     let mut moved: Vec<Message> = Vec::with_capacity(ids.len());
@@ -2382,7 +2414,7 @@ pub async fn move_messages(
     if role.is_empty() {
         return Err(ApiError::bad("没有指定目标文件夹"));
     }
-    let (updated, missing) = commit_move(state.inner(), &body.ids, &role)?;
+    let (updated, missing) = commit_move(state.inner(), &body.ids, &role).await?;
     Ok(json!({
         "ok": true,
         "updated": updated,
@@ -2403,7 +2435,7 @@ pub async fn delete_messages(
     body: DeleteBatch,
 ) -> ApiResult<Value> {
     if !body.permanent {
-        let (updated, missing) = commit_move(state.inner(), &body.ids, "trash")?;
+        let (updated, missing) = commit_move(state.inner(), &body.ids, "trash").await?;
         return Ok(json!({
             "ok": true,
             "updated": updated,
@@ -2411,6 +2443,8 @@ pub async fn delete_messages(
             "folder": "trash",
         }));
     }
+
+    let _sync_guards = lock_message_accounts(state.inner(), &body.ids).await;
 
     // Treat the UI as untrusted input. A conversation may contain messages in
     // several folders, and checking only its last message would allow a
@@ -2701,7 +2735,7 @@ pub async fn update_message_priority(
     };
     let mut moved = String::new();
     if let Some(role) = target {
-        commit_move(state.inner(), std::slice::from_ref(&message.id), role)?;
+        commit_move(state.inner(), std::slice::from_ref(&message.id), role).await?;
         moved = role.to_string();
     } else if spam {
         push_seen(state.inner(), &account, &message).await;
@@ -2877,7 +2911,7 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
         .map(|a| crate::contacts::normalize_email(a))
         .find(|a| !a.is_empty() && *a == requested);
     let from_email = alias.unwrap_or_else(|| account.email.clone());
-    let outgoing = mime::Outgoing {
+    let mut outgoing = mime::Outgoing {
         from: Address {
             name: if account.display_name.is_empty() {
                 from_email.clone()
@@ -2895,7 +2929,10 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
         in_reply_to: body.in_reply_to.clone(),
         references: body.references.clone(),
         attachments: attachments.clone(),
+        message_id: None,
     };
+    let sent_message_id = mime::new_message_id(&outgoing.from.email);
+    outgoing.message_id = Some(sent_message_id.clone());
 
     let transport = account.usable_transport().to_string();
     let cred = if transport == "mapi" {
@@ -2961,7 +2998,7 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
         // IMAP and prevents later flag/move commands from targeting an
         // unrelated message that happens to have a colliding numeric UID.
         uid: 0,
-        message_id: new_id("mid"),
+        message_id: sent_message_id,
         in_reply_to: body.in_reply_to.clone(),
         references: body.references.clone(),
         from: outgoing.from.clone(),
@@ -3242,14 +3279,62 @@ fn temp_path_for(filename: &str) -> Result<std::path::PathBuf, String> {
     let mut dir = std::env::temp_dir();
     dir.push("mailmuse");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
-    let name = crate::util::slug(filename);
-    let safe = if name.is_empty() {
-        "attachment".to_string()
-    } else {
-        name
-    };
-    dir.push(safe);
+    cleanup_opened_attachment_temps(&dir);
+    let safe = crate::util::slug(filename);
+    dir.push(format!("open-{}-{safe}", crate::util::new_id("")));
     Ok(dir)
+}
+
+/// Keep files available to the external viewer, then remove only this feature's
+/// abandoned files after a week. A unique name prevents concurrent opens of
+/// same-named attachments from overwriting each other.
+fn cleanup_opened_attachment_temps(dir: &std::path::Path) {
+    const RETAIN: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_name().to_string_lossy().starts_with("open-") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age >= RETAIN) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod opened_attachment_tests {
+    use super::temp_path_for;
+
+    #[test]
+    fn opening_same_named_attachments_uses_distinct_temp_files() {
+        let first = temp_path_for("quarterly/report.pdf").unwrap();
+        let second = temp_path_for("quarterly/report.pdf").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), second.parent());
+        assert!(first
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("report.pdf"));
+        assert!(second
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("report.pdf"));
+    }
 }
 
 /// Pop the system "save" dialog and write the attachment to the chosen path.
@@ -3566,6 +3651,10 @@ pub async fn save_remote_draft(
         })
         .cloned()
         .unwrap_or_else(|| account.email.clone());
+    let mut message_id = body.message_id.trim().trim_matches(['<', '>']).to_string();
+    if message_id.is_empty() {
+        message_id = format!("{}@draft.mailmuse", new_id("draft"));
+    }
     let outgoing = mime::Outgoing {
         from: crate::model::Address {
             name: if account.display_name.is_empty() {
@@ -3584,11 +3673,8 @@ pub async fn save_remote_draft(
         in_reply_to: body.in_reply_to,
         references: body.references,
         attachments,
+        message_id: Some(message_id.clone()),
     };
-    let mut message_id = body.message_id.trim().trim_matches(['<', '>']).to_string();
-    if message_id.is_empty() {
-        message_id = format!("{}@draft.mailmuse", new_id("draft"));
-    }
     match transport {
         "ews" => {
             let new_ref = ews::save_draft(&state.http_send(), &account, &cred, &outgoing)
