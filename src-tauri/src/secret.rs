@@ -63,7 +63,7 @@ where
 {
     let stored = String::deserialize(deserializer)?;
     if let Some(ciphertext) = stored.strip_prefix(PREFIX) {
-        return Ok(unprotect(ciphertext).unwrap_or_default());
+        return unprotect(ciphertext).map_err(serde::de::Error::custom);
     }
     Ok(stored)
 }
@@ -88,7 +88,7 @@ pub mod option {
         Option::<String>::deserialize(deserializer)?
             .map(|stored| {
                 if let Some(ciphertext) = stored.strip_prefix(PREFIX) {
-                    Ok(unprotect(ciphertext).unwrap_or_default())
+                    unprotect(ciphertext).map_err(serde::de::Error::custom)
                 } else {
                     Ok(stored)
                 }

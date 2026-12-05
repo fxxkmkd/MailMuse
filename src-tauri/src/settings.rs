@@ -344,22 +344,54 @@ pub struct Settings {
 pub struct SettingsStore {
     path: PathBuf,
     current: Settings,
+    /// Present when the existing settings file could not be read safely. Keep
+    /// the application usable, but refuse writes so defaults cannot overwrite
+    /// the user's encrypted values after a DPAPI failure or corrupt file.
+    load_error: Option<String>,
 }
 
 impl SettingsStore {
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("settings.json");
-        let loaded = fs::read_to_string(&path).ok().and_then(|raw| {
-            let has_plaintext_secrets = serde_json::from_str::<Value>(&raw)
-                .is_ok_and(|value| crate::secret::has_plaintext_secrets(&value));
-            serde_json::from_str::<Settings>(&raw)
-                .ok()
-                .map(|settings| (settings, has_plaintext_secrets))
-        });
-        let (current, migrate_secrets) = loaded.unwrap_or_default();
+        let (current, migrate_secrets, load_error) = match fs::read_to_string(&path) {
+            Ok(raw) => {
+                let has_plaintext_secrets = serde_json::from_str::<Value>(&raw)
+                    .is_ok_and(|value| crate::secret::has_plaintext_secrets(&value));
+                match serde_json::from_str::<Settings>(&raw) {
+                    Ok(settings) => (settings, has_plaintext_secrets, None),
+                    Err(error) => {
+                        crate::trace::log(&format!(
+                            "settings | 读取失败，保留原文件且禁止覆盖: {error}"
+                        ));
+                        let message = if raw.contains("dpapi:v1:") {
+                            "加密凭据解密失败；设置保存已锁定，以免覆盖原数据。请使用原 Windows 用户配置文件重新启动。"
+                        } else {
+                            "设置文件无法安全读取；设置保存已锁定，以免覆盖原数据。请查看日志。"
+                        };
+                        (Settings::default(), false, Some(message.to_string()))
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (Settings::default(), false, None)
+            }
+            Err(error) => {
+                crate::trace::log(&format!(
+                    "settings | 读取失败，保留原文件且禁止覆盖: {error}"
+                ));
+                (
+                    Settings::default(),
+                    false,
+                    Some(
+                        "设置文件无法读取；设置保存已锁定，以免覆盖原数据。请检查文件权限。".into(),
+                    ),
+                )
+            }
+        };
         let mut store = Self {
             path,
             current: migrate_network(current),
+            load_error,
         };
         if migrate_secrets {
             let _ = store.save(store.current.clone());
@@ -372,6 +404,12 @@ impl SettingsStore {
     }
 
     pub fn save(&mut self, incoming: Settings) -> std::io::Result<&Settings> {
+        if let Some(error) = &self.load_error {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                error.clone(),
+            ));
+        }
         self.current = self.merged(incoming);
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
@@ -480,6 +518,7 @@ impl SettingsStore {
                 .collect();
 
         json!({
+            "loadError": self.load_error.as_deref(),
             "startWithSystem": s.start_with_system,
             "appearance": s.appearance,
             "ai": {
@@ -614,6 +653,7 @@ mod tests {
         let store = SettingsStore {
             path: PathBuf::from("unused.json"),
             current: Settings::default(),
+            load_error: None,
         };
         assert!(!store.current.start_with_system);
         assert_eq!(store.public_view()["startWithSystem"], false);
@@ -687,6 +727,7 @@ mod tests {
         let mut store = SettingsStore {
             path: std::path::PathBuf::from("unused.json"),
             current: Settings::default(),
+            load_error: None,
         };
         store.current.network = NetworkSettings {
             mode: "custom".into(),
@@ -736,6 +777,7 @@ mod tests {
         let store = SettingsStore {
             path: PathBuf::from("unused.json"),
             current: previous,
+            load_error: None,
         };
         let incoming: Settings = serde_json::from_value(json!({
             "ai": {
@@ -789,6 +831,27 @@ mod tests {
     }
 
     #[test]
+    fn failed_secret_decryption_does_not_overwrite_settings_with_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "mailmuse-settings-decrypt-error-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let original = r#"{"network":{"mode":"custom","host":"proxy.example","password":"dpapi:v1:not-valid"}}"#;
+        fs::write(&path, original).unwrap();
+
+        let mut loaded = SettingsStore::load(&dir);
+        assert!(loaded.load_error.is_some());
+        assert!(loaded.public_view()["loadError"].as_str().is_some());
+        assert!(loaded.save(Settings::default()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn new_mail_sound_defaults_on_and_preserves_an_explicit_off_setting() {
         let previous: Settings =
             serde_json::from_value(json!({ "sync": { "idle": false } })).unwrap();
@@ -800,6 +863,7 @@ mod tests {
         let store = SettingsStore {
             path: std::path::PathBuf::from("unused.json"),
             current,
+            load_error: None,
         };
         assert_eq!(store.public_view()["sync"]["newMailSound"], false);
     }

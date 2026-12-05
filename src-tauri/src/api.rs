@@ -58,6 +58,14 @@ pub async fn bootstrap(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Valu
     Ok(json!({
         "version": version(),
         "accounts": accounts::list(&state),
+        "accountLoadWarning": if state.store.account_load_errors.is_empty() {
+            Value::Null
+        } else {
+            Value::String(format!(
+                "有 {} 个邮箱账号记录无法解密或读取；原数据已保留，请查看日志。",
+                state.store.account_load_errors.len()
+            ))
+        },
         "settings": settings,
         "providers": providers::all().iter().map(|p| p.to_value()).collect::<Vec<_>>(),
         "aiProviders": ai_providers::providers_json(),
@@ -2037,6 +2045,9 @@ pub async fn set_flags(
                         let mut by_mailbox: std::collections::BTreeMap<String, Vec<u32>> =
                             std::collections::BTreeMap::new();
                         for message in &messages {
+                            if message.uid == 0 {
+                                continue;
+                            }
                             by_mailbox
                                 .entry(message.mailbox.clone())
                                 .or_default()
@@ -2399,6 +2410,20 @@ pub async fn delete_messages(
             "missing": missing,
             "folder": "trash",
         }));
+    }
+
+    // Treat the UI as untrusted input. A conversation may contain messages in
+    // several folders, and checking only its last message would allow a
+    // crafted request (or stale mixed-folder selection) to permanently remove
+    // inbox mail. Validate the entire batch before deleting anything.
+    for id in &body.ids {
+        if let Some(message) = state.store.messages.get(id) {
+            if !message.folder_role.eq_ignore_ascii_case("trash") {
+                return Err(ApiError::bad(
+                    "只能彻底删除已在回收站中的邮件；请先将整封邮件移入回收站",
+                ));
+            }
+        }
     }
 
     let mut removed = 0usize;
@@ -2921,11 +2946,21 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
     crate::contacts::remember_recipients(&state.store, &recipients);
 
     let sent_id = format!("{}::Sent::{}", account.id, new_id("s"));
+    // Keep the exact RFC 822 payload locally so locally-created Sent rows can
+    // still download or forward their attachments after a restart.
+    let raw_sent = mime::render(&outgoing);
+    let _ = crate::blob::save(&state.data_dir, &sent_id, &raw_sent);
+    for (index, attachment) in attachments.iter().enumerate() {
+        let _ = crate::blob::save_attachment(&state.data_dir, &sent_id, index, &attachment.data);
+    }
     let sent = Message {
         id: sent_id,
         account_id: account.id.clone(),
         mailbox: "Sent".into(),
-        uid: (crate::util::now_ms() % 1_000_000) as u32,
+        // This is a synthetic local row, not a server UID. Zero is invalid in
+        // IMAP and prevents later flag/move commands from targeting an
+        // unrelated message that happens to have a colliding numeric UID.
+        uid: 0,
         message_id: new_id("mid"),
         in_reply_to: body.in_reply_to.clone(),
         references: body.references.clone(),
@@ -3055,6 +3090,56 @@ pub async fn schedule_mail(
         .map_err(ApiError::from)?;
 
     Ok(json!({ "scheduled": true, "id": job.id, "sendAt": job.send_at }))
+}
+
+#[tauri::command]
+pub async fn list_scheduled(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Value> {
+    let mut jobs = state.store.scheduled.all();
+    jobs.sort_by(|a, b| a.send_at.cmp(&b.send_at));
+    Ok(Value::Array(
+        jobs.into_iter()
+            .map(|job| {
+                json!({
+                    "id": job.id,
+                    "accountId": job.account_id,
+                    "sendAt": job.send_at,
+                    "subject": job.payload.get("subject").and_then(Value::as_str).unwrap_or(""),
+                    "to": job.payload.get("to").cloned().unwrap_or_else(|| json!([])),
+                    "status": job.status,
+                    "lastError": job.last_error,
+                })
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelScheduledRequest {
+    pub id: String,
+}
+
+#[tauri::command]
+pub async fn cancel_scheduled(
+    state: tauri::State<'_, Arc<AppState>>,
+    body: CancelScheduledRequest,
+) -> ApiResult<Value> {
+    let _guard = state.scheduled_lock.lock().await;
+    let Some(job) = state.store.scheduled.get(&body.id) else {
+        return Ok(json!({ "ok": true, "cancelled": false }));
+    };
+    if job.status == "sending" {
+        return Err(ApiError::bad("邮件正在提交服务器，暂时无法取消"));
+    }
+    let deleted = state
+        .store
+        .scheduled
+        .delete(&body.id)
+        .map_err(ApiError::from)?;
+    if deleted {
+        state.store.scheduled.compact_now();
+    }
+    Ok(json!({ "ok": true, "cancelled": deleted }))
 }
 
 /// Probe a domain for its mail servers (autoconfig → SRV → Exchange → guesses).
@@ -3296,6 +3381,7 @@ pub async fn save_draft(
     state: tauri::State<'_, Arc<AppState>>,
     mut body: crate::model::Draft,
 ) -> ApiResult<Value> {
+    validate_local_draft_attachments(&body)?;
     if body.id.is_empty() {
         body.id = new_id("draft_");
     }
@@ -3306,6 +3392,64 @@ pub async fn save_draft(
         .put(body.clone())
         .map_err(ApiError::from)?;
     Ok(json!(body))
+}
+
+/// Validate draft attachment payloads before they reach the append-only store.
+/// A renderer is not a trust boundary: callers can invoke this command with a
+/// hand-built payload and otherwise grow the JSONL file without limit.
+fn validate_local_draft_attachments(draft: &crate::model::Draft) -> ApiResult<()> {
+    validate_local_draft_attachments_with_limit(draft, MAX_ATTACHMENT_TOTAL)
+}
+
+fn validate_local_draft_attachments_with_limit(
+    draft: &crate::model::Draft,
+    max_total: usize,
+) -> ApiResult<()> {
+    let mut encoded_total = 0usize;
+    let mut decoded_total = 0usize;
+    for attachment in &draft.attachments {
+        encoded_total = encoded_total.saturating_add(attachment.data.len());
+        // Base64 expands by at most 4/3, so this bound rejects obviously
+        // oversized input before allocating decoded buffers while leaving
+        // headroom for data-URL prefixes and whitespace accepted by unb64.
+        if encoded_total > max_total.saturating_mul(2) {
+            return Err(ApiError::bad("草稿附件总大小超过 50 MB"));
+        }
+        let bytes = crate::util::unb64(&attachment.data)
+            .map_err(|error| ApiError::bad(format!("附件「{}」{error}", attachment.filename)))?;
+        decoded_total = decoded_total.saturating_add(bytes.len());
+        if decoded_total > max_total {
+            return Err(ApiError::bad("草稿附件总大小超过 50 MB"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod local_draft_attachment_tests {
+    use super::*;
+    use crate::model::DraftAttachment;
+
+    fn draft(data: &[&str]) -> crate::model::Draft {
+        crate::model::Draft {
+            attachments: data
+                .iter()
+                .map(|data| DraftAttachment {
+                    filename: "file.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    data: (*data).into(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn local_draft_attachment_payloads_are_decoded_and_capped_in_total() {
+        assert!(validate_local_draft_attachments_with_limit(&draft(&["AQID", "BA=="]), 4).is_ok());
+        assert!(validate_local_draft_attachments_with_limit(&draft(&["AQID", "BAUG"]), 4).is_err());
+        assert!(validate_local_draft_attachments_with_limit(&draft(&["not-base64!"]), 32).is_err());
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -3324,6 +3468,11 @@ pub async fn delete_draft(
         .drafts
         .delete(&body.id)
         .map_err(ApiError::from)?;
+    if deleted {
+        // Draft content and attachment bytes can be sensitive; remove the old
+        // JSONL versions now instead of leaving them behind a tombstone.
+        state.store.drafts.compact_now();
+    }
     Ok(json!({ "ok": true, "deleted": deleted }))
 }
 
@@ -3563,16 +3712,23 @@ pub async fn get_settings(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<V
         .public_view())
 }
 
-/// Read native file-drop paths for the composer. Paths come from Tauri's
-/// trusted OS drag-and-drop event; the aggregate cap matches the compose UI.
+/// Read paths from a recent native OS drag-drop event. The event handler grants
+/// a short-lived, one-use capability; arbitrary invoke payloads cannot read
+/// local files. The aggregate cap matches the compose UI.
 #[tauri::command]
-pub async fn read_dropped_files(paths: Vec<String>) -> ApiResult<Value> {
+pub async fn read_dropped_files(
+    state: tauri::State<'_, Arc<AppState>>,
+    paths: Vec<String>,
+) -> ApiResult<Value> {
     use base64::Engine;
     const MAX_BYTES: u64 = 50 * 1024 * 1024;
     let mut total = 0_u64;
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
         let path = std::path::PathBuf::from(path);
+        if !state.consume_dropped_file(&path) {
+            return Err(ApiError::bad("只能读取刚刚通过系统拖入的文件，请重新拖放"));
+        }
         let metadata = std::fs::metadata(&path).map_err(ApiError::from)?;
         if !metadata.is_file() {
             continue;
@@ -4839,6 +4995,7 @@ mod wire_args {
                 );
                 Ok(())
             }
+            "cancel_scheduled" => parse::<CancelScheduledRequest>(wrapped("body")?, command),
             "discover_mail_config" => parse::<WithEmail>(args.clone(), command),
             "get_attachment" => parse::<AttachmentQuery>(wrapped("query")?, command),
             "save_draft" => parse::<crate::model::Draft>(wrapped("body")?, command),

@@ -157,6 +157,8 @@ export function toCommand(path, { method = 'GET', body, query } = {}) {
 
     // drafts
     drafts: ['list_drafts', {}],
+    'mail/scheduled': ['list_scheduled', {}],
+    'mail/scheduled/cancel': ['cancel_scheduled', { body: body || {} }],
     'mail/draft': ['save_draft', { body: body || {} }],
     'mail/draft/delete': ['delete_draft', { body: body || {} }],
     'mail/draft/remote': ['save_remote_draft', { body: body || {} }],

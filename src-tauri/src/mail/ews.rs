@@ -76,7 +76,22 @@ fn endpoint(acc: &Account) -> Result<String, String> {
             "该账号没有配置 EWS 地址（形如 https://mail.corp.com/EWS/Exchange.asmx）".into(),
         );
     }
-    Ok(url.to_string())
+    let parsed = url::Url::parse(url).map_err(|_| "EWS 地址不是有效的 HTTPS URL".to_string())?;
+    let test_loopback_http = cfg!(test)
+        && parsed.scheme() == "http"
+        && parsed.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        });
+    if parsed.scheme() != "https" && !test_loopback_http {
+        return Err("EWS 地址必须使用 HTTPS，以免邮箱凭据通过明文网络发送".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("EWS 地址中不能嵌入用户名或密码".into());
+    }
+    Ok(parsed.to_string())
 }
 
 fn envelope(body: &str) -> String {
@@ -1676,6 +1691,20 @@ pub fn flags_for(item: &EwsItem) -> Flags {
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn ews_endpoint_requires_tls_and_rejects_embedded_credentials() {
+        let mut account: Account = serde_json::from_value(serde_json::json!({
+            "id": "ews-test", "providerId": "custom", "email": "person@example.com",
+            "ews": { "url": "http://mail.example.com/EWS/Exchange.asmx" }
+        }))
+        .unwrap();
+        assert!(endpoint(&account).unwrap_err().contains("HTTPS"));
+        account.ews.url = "https://user:pass@mail.example.com/EWS/Exchange.asmx".into();
+        assert!(endpoint(&account).unwrap_err().contains("不能嵌入"));
+        account.ews.url = "https://mail.example.com/EWS/Exchange.asmx".into();
+        assert!(endpoint(&account).is_ok());
+    }
 
     async fn probe_responses(
         responses: &[(&'static str, &'static str, String)],

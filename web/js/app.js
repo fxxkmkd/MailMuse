@@ -181,8 +181,13 @@ function shouldBlockRemoteImages(fromEmail) {
 function countRemoteImages(html) {
   if (!html) return 0;
   const doc = new DOMParser().parseFromString(html, 'text/html');
-  let count = doc.querySelectorAll('img[src]').length
-    + doc.querySelectorAll('source[srcset]').length;
+  let count = 0;
+  doc.querySelectorAll('img[src],img[srcset],source[srcset],[background]').forEach((node) => {
+    const values = ['src', 'srcset', 'background']
+      .map((name) => node.getAttribute(name) || '')
+      .filter(Boolean);
+    if (values.some((value) => /(?:^|[\s,])(?:https?:)?\/\/[^\s,]+/i.test(value))) count += 1;
+  });
   doc.querySelectorAll('[style*="url("]').forEach((node) => {
     if (REMOTE_URL.test(extractStyleUrl(node.getAttribute('style')))) count += 1;
   });
@@ -312,6 +317,18 @@ function blockRemoteContent(doc) {
     source.setAttribute('data-blocked-srcset', srcset);
     source.removeAttribute('srcset');
   });
+  doc.querySelectorAll('img[srcset]').forEach((img) => {
+    const srcset = img.getAttribute('srcset') || '';
+    if (!/(?:^|[\s,])(?:https?:)?\/\/[^\s,]+/i.test(srcset)) return;
+    img.setAttribute('data-blocked-srcset', srcset);
+    img.removeAttribute('srcset');
+  });
+  doc.querySelectorAll('[background]').forEach((node) => {
+    const background = node.getAttribute('background') || '';
+    if (!REMOTE_URL.test(background)) return;
+    node.setAttribute('data-blocked-background', background);
+    node.removeAttribute('background');
+  });
   doc.querySelectorAll('[style*="url("]').forEach((node) => {
     const url = extractStyleUrl(node.getAttribute('style'));
     if (!REMOTE_URL.test(url)) return;
@@ -399,6 +416,14 @@ function restoreAllBlockedImages() {
     doc.querySelectorAll('source[data-blocked-srcset]').forEach((source) => {
       source.setAttribute('srcset', source.getAttribute('data-blocked-srcset'));
       source.removeAttribute('data-blocked-srcset');
+    });
+    doc.querySelectorAll('img[data-blocked-srcset]').forEach((img) => {
+      img.setAttribute('srcset', img.getAttribute('data-blocked-srcset'));
+      img.removeAttribute('data-blocked-srcset');
+    });
+    doc.querySelectorAll('[data-blocked-background]').forEach((node) => {
+      node.setAttribute('background', node.getAttribute('data-blocked-background'));
+      node.removeAttribute('data-blocked-background');
     });
     fitEmailFrame(frame);
   });
@@ -577,6 +602,7 @@ const state = {
   translation: null,
   compose: { mode: 'new', thread: null, minimized: false, files: [] },
   localDrafts: [],
+  scheduled: [],
   composeFileCache: {},
   settingsTab: 'accounts',
   /** Auto-discovery: last result, which address it belongs to, and the run in
@@ -659,6 +685,8 @@ async function init() {
   state.capabilities = bootstrapData.capabilities || {};
   state.oauth = bootstrapData.oauth || null;
   state.version = bootstrapData.version;
+  const loadWarnings = [state.settings?.loadError, bootstrapData.accountLoadWarning].filter(Boolean);
+  if (loadWarnings.length) toast(loadWarnings.join(' '), 'error', 10000);
 
   applyTheme(state.settings?.appearance?.theme || 'system');
   applyFontScale(state.settings?.appearance?.fontScale || 1);
@@ -752,6 +780,7 @@ function startEvents() {
         if (payload?.type === 'scheduled') {
           if (payload.ok) toast(`定时邮件已发送${payload.subject ? `：${payload.subject}` : ''}`, 'ok', 5200);
           else toast(`定时邮件发送失败：${payload.error || '未知错误'}`, 'error', 8000);
+          if (state.folder === 'drafts') loadThreads({ silent: true });
           return;
         }
 
@@ -1415,6 +1444,8 @@ async function loadThreads({ silent = false, more = false } = {}) {
       const drafts = await api('/drafts');
       if (seq !== state.listSeq) return;
       state.localDrafts = drafts || [];
+      state.scheduled = await api('/mail/scheduled');
+      if (seq !== state.listSeq) return;
     }
     // The 未读 / 重要 favorites are virtual views: they filter unread or
     // starred mail across every normal folder. Sending an empty `folder`
@@ -1550,9 +1581,10 @@ function renderList() {
 
   if (state.folder === 'drafts' && !state.query) {
     const drafts = state.localDrafts || [];
+    const scheduled = state.scheduled || [];
     const visibleDrafts = drafts.filter((draft) => !(draft.remoteId || draft.remoteUid)
       || !state.threads.some((thread) => thread.lastMessageId === draft.messageLocalId));
-    if (!visibleDrafts.length && !state.threads.length) {
+    if (!visibleDrafts.length && !state.threads.length && !scheduled.length) {
       list.innerHTML = '';
       empty.hidden = false;
       $('#empty-title').textContent = '草稿箱是空的';
@@ -1562,6 +1594,17 @@ function renderList() {
       return;
     }
     empty.hidden = true;
+    const scheduledRows = scheduled.map((job) => {
+      const statuses = { pending: '待发送', failed: '发送失败', uncertain: '结果待确认', sending: '正在发送' };
+      const parsedDate = new Date(job.sendAt);
+      const when = Number.isNaN(parsedDate.getTime()) ? '' : parsedDate.toLocaleString(currentLanguage(), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+      const to = Array.isArray(job.to) ? job.to.map((value) => typeof value === 'string' ? value : value?.email).filter(Boolean).join(', ') : '';
+      return `<div class="thread-row scheduled-row" data-scheduled="${esc(job.id)}">
+        <span class="row-avatar">${icon('clock')}</span><div class="row-main"><div class="row-line1"><span class="sender">${esc(statuses[job.status] || '定时发送')}</span><span class="date">${esc(when)}</span></div>
+        <span class="subject">${esc(job.subject || '（无主题）')}</span><span class="preview">${esc(to)}${job.lastError ? ` · ${esc(job.lastError)}` : ''}</span></div>
+        <div class="row-side"><button class="icon-btn sm" data-cancel-scheduled="${esc(job.id)}" ${job.status === 'sending' ? 'disabled' : ''} title="${job.status === 'uncertain' ? '移除结果待确认记录' : '取消定时发送'}">${icon('close')}</button></div>
+      </div>`;
+    }).join('');
     list.innerHTML = visibleDrafts.map((d) => `<div class="thread-row ${state.localDraftPreview?.id === d.id ? 'active' : ''}" data-local-draft="${esc(d.id)}">
       <span class="row-avatar">${icon('draft')}</span><div class="row-main">
         <div class="row-line1"><span class="sender">${esc((d.to || '').trim() || '未填写收件人')}</span><span class="date">${esc(fmtDate(d.updatedAt))}</span></div>
@@ -1570,8 +1613,8 @@ function renderList() {
     </div>`).join('') + state.threads.map((t) => `<div class="thread-row ${state.activeId === t.id ? 'active' : ''}" data-thread="${esc(t.id)}">
       <span class="row-avatar">${icon('draft')}</span><div class="row-main"><div class="row-line1"><span class="sender">${esc(t.participants?.[0]?.email || '服务器草稿')}</span></div>
       <span class="subject">${esc(t.subject || '（无主题）')}</span><span class="preview">${esc(t.snippet || '')}</span></div>
-      <span class="date">${esc(fmtDate(t.lastDate))}</span></div>`).join('');
-    $('#list-meta').textContent = `${visibleDrafts.length + state.threads.length} 封草稿`;
+      <span class="date">${esc(fmtDate(t.lastDate))}</span></div>`).join('') + scheduledRows;
+    $('#list-meta').textContent = `${visibleDrafts.length + state.threads.length} 封草稿${scheduled.length ? ` · ${scheduled.length} 封待发送` : ''}`;
     return;
   }
 
@@ -1758,10 +1801,13 @@ async function runBulkAction(action, anchor = null) {
   } else {
     const threadIds = picked.map((t) => t.id);
     const messageIds = [...new Set(picked.flatMap((t) => threadMessageIds(t.id)))];
+    if (action === 'purge') {
+      await purgeThreads(threadIds, { confirmed: true });
+      clearSelection({ rerender: false });
+      return;
+    }
     const call = () =>
-      action === 'purge'
-        ? api('/mail/delete', { method: 'POST', body: { ids: messageIds, permanent: true } })
-        : api('/mail/move', { method: 'POST', body: { ids: messageIds, folder: action } });
+      api('/mail/move', { method: 'POST', body: { ids: messageIds, folder: action } });
     // Rows vanish in one paint, then one request re-files the whole selection.
     const ok = await runOptimisticMove({
       threadIds,
@@ -1857,7 +1903,7 @@ function renderThread() {
   const notJunk = $('#btn-not-junk');
   if (notJunk) notJunk.hidden = !inSpam;
   // 彻底删除 likewise only for mail already in the trash.
-  const inTrash = (lastMsg?.folderRole || '').toLowerCase() === 'trash';
+  const inTrash = t.messages.length > 0 && t.messages.every((message) => String(message.folderRole || '').toLowerCase() === 'trash');
   const purgeBtn = $('#btn-purge');
   if (purgeBtn) purgeBtn.hidden = !inTrash;
   const count = t.messages.length;
@@ -2118,7 +2164,7 @@ function messageCard(m, expanded, { blockRemote = false } = {}) {
   }).join(', ') || '—';
   const detailRows = [
     ['发件人', addressList([m.from])],
-    m.reply_to?.email ? ['回复地址', addressList([m.reply_to])] : '',
+    (m.replyTo || m.reply_to)?.email ? ['回复地址', addressList([m.replyTo || m.reply_to])] : '',
     ['收件人', addressList(m.to)],
     m.cc?.length ? ['抄送', addressList(m.cc)] : '',
     fromMe && m.bcc?.length ? ['密送', addressList(m.bcc)] : '',
@@ -2782,11 +2828,24 @@ function threadFolderRole(threadId) {
  *
  *  Only mail that is already in 回收站 can be purged. That guard is what keeps
  *  Shift+Delete (or a stale context menu) from skipping the trash entirely. */
-async function purgeThreads(threadIds) {
-  const eligible = threadIds.filter((id) => threadFolderRole(id) === 'trash');
+async function purgeThreads(threadIds, { confirmed = false } = {}) {
+  const eligible = threadIds.filter((id) => {
+    const open = state.thread?.id === id ? state.thread : null;
+    const row = state.threads.find((thread) => thread.id === id);
+    const ids = open?.messages?.length ? open.messages.map((message) => message.id) : row?.messageIds || [];
+    const trashIds = open?.messages?.length
+      ? open.messages.filter((message) => String(message.folderRole || '').toLowerCase() === 'trash').map((message) => message.id)
+      : row?.trashMessageIds || [];
+    return ids.length > 0 && trashIds.length === ids.length;
+  });
   if (!eligible.length) {
-    toast('只能彻底删除回收站里的邮件', 'error');
+    toast('会话中包含不在回收站的邮件；请先将整封会话移入回收站', 'error');
     return false;
+  }
+  if (eligible.length !== threadIds.length) toast('已跳过包含非回收站邮件的会话', 'error');
+  if (!confirmed) {
+    const ok = await askConfirm(`彻底删除 ${eligible.length} 个会话？此操作不可恢复。`, { title: '彻底删除' });
+    if (!ok) return false;
   }
   const messageIds = eligible.flatMap((id) => threadMessageIds(id));
   if (!messageIds.length) return false;
@@ -3392,6 +3451,47 @@ function composeTitleFor(mode) {
   return t('新邮件');
 }
 
+/**
+ * Make server-provided draft markup safe to edit in the application DOM.
+ * Incoming mail is isolated in a sandboxed iframe; a draft editor is not, so
+ * active elements, remote resources, app-targeting classes and layout CSS are
+ * removed before markup reaches contenteditable.
+ */
+function sanitizeComposeHtml(html) {
+  const doc = new DOMParser().parseFromString(String(html || ''), 'text/html');
+  doc.querySelectorAll('script,style,link,meta,base,iframe,frame,object,embed,applet,form,input,button,textarea,select,option,video,audio,source,track').forEach((node) => node.remove());
+  const allowedStyle = new Set(['color', 'background-color', 'font-family', 'font-size', 'font-style', 'font-weight', 'text-align', 'text-decoration', 'vertical-align', 'white-space', 'border', 'border-color', 'border-width', 'border-style', 'margin', 'margin-left', 'margin-right', 'padding', 'padding-left', 'padding-right', 'width', 'height']);
+  const allowedClasses = new Set(['mm-quote', 'mm-sign', 'mm-quote-head', 'mm-quote-body', 'mm-sig-sep']);
+  doc.querySelectorAll('*').forEach((node) => {
+    for (const attr of [...node.attributes]) {
+      const name = attr.name.toLowerCase();
+      if (DANGEROUS_ATTR.test(name) || name === 'id' || name === 'srcset' || name.startsWith('data-')) {
+        node.removeAttribute(attr.name);
+      } else if (name === 'class') {
+        const safe = attr.value.split(/\s+/).filter((value) => allowedClasses.has(value));
+        if (safe.length) node.setAttribute('class', safe.join(' ')); else node.removeAttribute('class');
+      } else if (name === 'style') {
+        const declarations = sanitizeCss(attr.value, { stripRemoteUrls: true }).split(';').map((part) => part.trim());
+        const safe = declarations.filter((part) => {
+          const colon = part.indexOf(':');
+          if (colon < 1) return false;
+          const property = part.slice(0, colon).trim().toLowerCase();
+          const value = part.slice(colon + 1).trim();
+          return allowedStyle.has(property) && value && !/url\s*\(|expression|javascript:/i.test(value);
+        });
+        if (safe.length) node.setAttribute('style', safe.join('; ')); else node.removeAttribute('style');
+      } else if (name === 'href') {
+        if (node.tagName !== 'A' || !/^(https?:|mailto:|tel:)/i.test(attr.value.trim())) node.removeAttribute('href');
+      } else if (name === 'src') {
+        if (node.tagName !== 'IMG' || !/^(cid:|data:image\/(?:png|jpeg|gif|webp);base64,)/i.test(attr.value.trim())) node.removeAttribute('src');
+      } else if (!['alt', 'title', 'width', 'height', 'colspan', 'rowspan', 'align', 'valign', 'bgcolor', 'dir', 'lang'].includes(name)) {
+        node.removeAttribute(attr.name);
+      }
+    }
+  });
+  return doc.body.innerHTML;
+}
+
 function placeCaretAtStart() {
   const editor = composeEditor();
   if (!editor) return;
@@ -3731,8 +3831,40 @@ function openCompose({ mode = 'new', thread = null, message = null, restoring = 
   $('#btn-compose-discard').disabled = !composeHasAnyContent(editor);
   renderComposeFiles();
   syncComposeChrome();
+  if (mode === 'forward' && last?.attachments?.length) {
+    const composeRef = state.compose;
+    const button = $('#btn-send');
+    button.disabled = true;
+    setComposeStatus('正在载入原邮件附件…', 'saving');
+    composeRef.forwardAttachmentPromise = fetchMessageFiles(last).then((files) => {
+      if (state.compose !== composeRef) return;
+      composeRef.files = files;
+      renderComposeFiles();
+      setComposeStatus('', 'idle');
+    }).catch((error) => {
+      if (state.compose === composeRef) {
+        composeRef.forwardAttachmentError = error;
+        setComposeStatus('原邮件附件载入失败', 'error', error.message);
+        toast(`转发附件载入失败：${error.message}`, 'error', 6000);
+      }
+    }).finally(() => {
+      if (state.compose === composeRef) button.disabled = false;
+    });
+  }
   setTimeout(placeCaretAtStart, 60);
   return true;
+}
+
+async function fetchMessageFiles(message) {
+  const attachments = message?.attachments || [];
+  return Promise.all(attachments.map(async (attachment, index) => {
+    const data = await api('/attachments', { query: { messageId: message.id, index } });
+    const binary = atob(data.data || '');
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    return new File([bytes], data.filename || attachment.filename || 'attachment', {
+      type: data.mime || attachment.mime || 'application/octet-stream',
+    });
+  }));
 }
 
 /** Closing keeps the text around: an accidental close should not lose a draft. */
@@ -3804,7 +3936,7 @@ function currentComposeDraft() {
   return {
     id: c.draftId || '', accountId: c.accountId || account?.id || '',
     to: recipientList('to').join(', '), cc: recipientList('cc').join(', '), bcc: recipientList('bcc').join(', '),
-    subject: $('#compose-subject')?.value || '', body: composePlainText(editor), html: editor?.innerHTML || '',
+    subject: $('#compose-subject')?.value || '', body: composePlainText(editor), html: editor?.innerHTML || '', attachments: [],
     mode: c.mode || 'new', threadId: c.thread?.id || null, replyMessageId: last?.messageId || null,
     inReplyTo: last?.messageId || c.cloudDraft?.inReplyTo || null,
     references: last?.references || c.cloudDraft?.references || [], accountAlias: c.fromAlias || '',
@@ -3870,10 +4002,11 @@ function persistComposeDraft() {
   if ($('#compose')?.hidden || !state.compose) return Promise.resolve(null);
   const draft = currentComposeDraft();
   const composeRef = state.compose;
+  const files = [...(composeRef.files || [])];
   const revision = composeRef.draftRevision || 0;
   if (!draft.id) draft.id = `draft_${crypto.randomUUID?.() || `${Date.now()}_${Math.random().toString(16).slice(2)}`}`;
   composeRef.draftId = draft.id;
-  state.composeFileCache[draft.id] = [...(composeRef.files || [])];
+  state.composeFileCache[draft.id] = files;
   if (!draft.to && !draft.cc && !draft.bcc && !draft.subject.trim() && !draft.body.trim() && !composeRef.files?.length) {
     if (state.compose === composeRef && !$('#compose').hidden) setComposeStatus('', 'idle');
     return Promise.resolve(null);
@@ -3882,6 +4015,9 @@ function persistComposeDraft() {
   composeDraftSaving = composeDraftSaving.catch(() => {}).then(async () => {
     let saved;
     try {
+      draft.attachments = await Promise.all(files.map(async (file) => ({
+        filename: file.name, mime: file.type || 'application/octet-stream', data: await readAsBase64(file),
+      })));
       saved = await api('/mail/draft', { method: 'POST', body: draft });
     } catch (error) {
       if (state.compose === composeRef && (composeRef.draftRevision || 0) === revision && !$('#compose').hidden) {
@@ -3959,6 +4095,13 @@ function openLocalDraft(id) {
   };
   $('#thread-messages').dataset.threadId = message.id;
   $('#thread-messages').innerHTML = messageCard(message, true);
+  if (draft.attachments?.length) {
+    const files = draft.attachments.map((attachment) => {
+      const size = Math.floor((attachment.data || '').length * 3 / 4);
+      return `<span class="attachment" title="${esc(attachment.mime || 'application/octet-stream')}">${icon('attach')}<span class="att-name">${esc(attachment.filename)}</span><span class="size">${esc(fmtSize(size))}</span></span>`;
+    }).join('');
+    $('#thread-messages').insertAdjacentHTML('beforeend', `<div class="attachments">${files}</div>`);
+  }
   $('.msg-ai-row', $('#thread-messages'))?.remove();
   fitEmailFrames($('#reader'));
   $('#reader-scroll').scrollTop = 0;
@@ -4012,17 +4155,10 @@ async function editCloudDraft() {
   chipsSet('cc', (message.cc || []).map((a) => a.email).filter(Boolean));
   chipsSet('bcc', (message.bcc || []).map((a) => a.email).filter(Boolean));
   $('#compose-subject').value = message.subject || '';
-  composeEditor().innerHTML = message.html || `<div>${esc(message.text || '')}</div>`;
+  composeEditor().innerHTML = sanitizeComposeHtml(message.html || `<div>${esc(message.text || '')}</div>`);
   state.compose.fromAlias = message.from?.email || '';
   renderComposeFrom(thread.accountId);
-  const files = [];
-  for (let index = 0; index < (message.attachments || []).length; index++) {
-    const attachment = message.attachments[index];
-    const data = await api('/attachments', { query: { messageId: message.id, index } });
-    const binary = atob(data.data || '');
-    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
-    files.push(new File([bytes], data.filename || attachment.filename, { type: data.mime || attachment.mime || 'application/octet-stream' }));
-  }
+  const files = await fetchMessageFiles(message);
   if (state.compose?.cloudDraft === remoteDraft) state.compose.files = files;
   renderComposeFiles();
   composeEditor().dataset.empty = composeIsEmpty(composeEditor()) ? 'true' : 'false';
@@ -4057,9 +4193,13 @@ function editLocalDraft(id) {
   chipsSet('cc', (d.cc || '').split(/[;,]/).map((s) => s.trim()).filter(Boolean));
   chipsSet('bcc', (d.bcc || '').split(/[;,]/).map((s) => s.trim()).filter(Boolean));
   $('#compose-subject').value = d.subject || '';
-  composeEditor().innerHTML = d.html || `<div>${esc(d.body || '')}</div>`;
+  composeEditor().innerHTML = sanitizeComposeHtml(d.html || `<div>${esc(d.body || '')}</div>`);
   state.compose.draftId = d.id;
-  state.compose.files = state.composeFileCache[d.id] || [];
+  state.compose.files = state.composeFileCache[d.id] || (d.attachments || []).map((attachment) => {
+    const binary = atob(attachment.data || '');
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    return new File([bytes], attachment.filename || 'attachment', { type: attachment.mime || 'application/octet-stream' });
+  });
   state.compose.accountId = d.accountId || state.compose.accountId;
   state.compose.fromAlias = d.accountAlias || '';
   state.compose.cloudDraft = d.remoteId || d.remoteUid ? {
@@ -4074,7 +4214,7 @@ function editLocalDraft(id) {
   }
   renderComposeFrom(state.compose.accountId);
   renderComposeFiles();
-  editor.dataset.empty = composeIsEmpty(composeEditor()) ? 'true' : 'false';
+  composeEditor().dataset.empty = composeIsEmpty(composeEditor()) ? 'true' : 'false';
   $('#compose-cc-row').hidden = !recipientList('cc').length;
   $('#compose-bcc-row').hidden = !recipientList('bcc').length;
   syncComposeChrome();
@@ -4223,42 +4363,53 @@ function composeConfirm(text) {
 /* ---------------------------------------------------------- undo send ---- */
 
 const UNDO_SECONDS = 5;
-/** The queued send: cleared either by the timer or by 撤销. */
-let undoPending = null;
+/** Each send owns its own undo deadline; a later send never replaces an earlier one. */
+const undoPending = new Map();
+let undoSequence = 0;
+
+function updateUndoToast() {
+  const host = $('#undo-toast');
+  const pending = [...undoPending.values()].sort((a, b) => b.id - a.id)[0];
+  if (!host || !pending) {
+    if (host) host.hidden = true;
+    return;
+  }
+  host.hidden = false;
+  $('#undo-label').textContent = undoPending.size > 1
+    ? `${undoPending.size} 封邮件正在等待发送；撤销最新一封`
+    : '邮件正在发送…';
+  const bar = $('#undo-bar');
+  const remaining = Math.max(0, (pending.deadline - Date.now()) / (UNDO_SECONDS * 1000));
+  bar.style.transition = 'none';
+  bar.style.transform = `scaleX(${remaining})`;
+  void bar.offsetWidth;
+  bar.style.transition = `transform ${Math.max(0, pending.deadline - Date.now())}ms linear`;
+  bar.style.transform = 'scaleX(0)';
+}
 
 function startUndoSend(snap, payload) {
   const host = $('#undo-toast');
-  const bar = $('#undo-bar');
-  if (!host || !bar) {
+  if (!host || !$('#undo-bar')) {
     // No toast host: send immediately rather than swallow the mail.
     api('/mail/send', { method: 'POST', body: payload })
       .then(() => toast('已发送'))
       .catch((err) => toast(err.message, 'error', 6000));
     return;
   }
-  $('#undo-label').textContent = '邮件正在发送…';
-  host.hidden = false;
-  // Restart the bar from full width on every send. The reflow (`offsetWidth`)
-  // is what makes the transition run again instead of being ignored as a
-  // no-op change.
-  bar.style.transition = 'none';
-  bar.style.transform = 'scaleX(1)';
-  void bar.offsetWidth;
-  bar.style.transition = `transform ${UNDO_SECONDS}s linear`;
-  bar.style.transform = 'scaleX(0)';
-
+  const id = ++undoSequence;
   const timer = setTimeout(() => {
-    void deliverUndoSend();
+    void deliverUndoSend(id);
   }, UNDO_SECONDS * 1000);
-  undoPending = { timer, snap, payload };
+  undoPending.set(id, { id, timer, deadline: Date.now() + UNDO_SECONDS * 1000, snap, payload });
+  updateUndoToast();
 }
 
-async function deliverUndoSend() {
-  const pending = undoPending;
+async function deliverUndoSend(id) {
+  const pending = undoPending.get(id);
   if (!pending) return;
-  undoPending = null;
+  undoPending.delete(id);
   clearTimeout(pending.timer);
-  $('#undo-toast').hidden = true;
+  updateUndoToast();
   try {
     await api('/mail/send', { method: 'POST', body: pending.payload });
     if (pending.snap.cloudDraft) {
@@ -4276,17 +4427,39 @@ async function deliverUndoSend() {
   }
 }
 
-function cancelUndoSend() {
-  const pending = undoPending;
+async function cancelUndoSend() {
+  const pending = [...undoPending.values()].sort((a, b) => b.id - a.id)[0];
   if (!pending) return;
-  undoPending = null;
+  undoPending.delete(pending.id);
   clearTimeout(pending.timer);
-  $('#undo-toast').hidden = true;
+  updateUndoToast();
+  // If another message is being composed, preserve it as a local draft before
+  // restoring the cancelled send into the editor.
+  if (!$('#compose').hidden && state.compose && !composeIsEmpty(composeEditor())) {
+    await persistComposeDraft().catch(() => {});
+  }
   restoreCompose(pending.snap);
   toast('已撤销，邮件回到编辑中');
 }
 
 async function sendMail() {
+  let composeRef = state.compose;
+  if (composeRef?.forwardAttachmentPromise) {
+    try { await composeRef.forwardAttachmentPromise; }
+    catch (error) { composeRef.forwardAttachmentError ||= error; }
+    if (state.compose !== composeRef) return;
+  }
+  composeRef = state.compose;
+  if (composeRef?.forwardAttachmentError) {
+    const answer = await composeConfirm('原邮件附件载入失败。仍然发送且不包含这些原附件吗？选择“去添加附件”可返回编辑并手动补充。');
+    if (state.compose !== composeRef || answer !== 'send') {
+      if (answer === 'later' && state.compose === composeRef) $('#btn-compose-attach').focus();
+      return;
+    }
+    // The user explicitly chose to continue without the originals. Keep any
+    // attachments they added manually and let the normal send flow proceed.
+    delete composeRef.forwardAttachmentError;
+  }
   const account = composeAccount();
   if (!account) {
     toast('请先添加一个账号', 'error');
@@ -4417,6 +4590,7 @@ async function scheduleCompose() {
     });
     toast(`已排期：${when.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })} 发送`);
     resetCompose();
+    if (state.folder === 'drafts') loadThreads({ silent: true });
   } catch (err) {
     toast(err.message, 'error', 6000);
     setComposeStatus('排期失败', 'error', err.message);
@@ -6332,7 +6506,7 @@ async function runCtxAction(action) {
   if (action === 'purge') {
     // Permanent deletion asks first: there is no undo for this one.
     if (await askConfirm('彻底删除这个会话？此操作不可恢复。', { title: '彻底删除' })) {
-      return purgeThreads([thread.id]);
+      return purgeThreads([thread.id], { confirmed: true });
     }
     return undefined;
   }
@@ -6475,6 +6649,18 @@ function bindEvents() {
   });
 
   $('#thread-list').addEventListener('click', async (event) => {
+    const cancelScheduled = event.target.closest('[data-cancel-scheduled]');
+    if (cancelScheduled) {
+      event.stopPropagation();
+      try {
+        await api('/mail/scheduled/cancel', { method: 'POST', body: { id: cancelScheduled.dataset.cancelScheduled } });
+        await loadThreads({ silent: true });
+        toast('已取消定时发送', 'ok');
+      } catch (error) {
+        toast(`操作失败：${error.message}`, 'error', 6000);
+      }
+      return;
+    }
     const removeDraft = event.target.closest('[data-delete-draft]');
     if (removeDraft) {
       event.stopPropagation();
@@ -6632,7 +6818,7 @@ function bindEvents() {
   $('#btn-purge').addEventListener('click', async () => {
     if (!state.activeId) return;
     const ok = await askConfirm('彻底删除这个会话？此操作不可恢复。', { title: '彻底删除' });
-    if (ok) purgeThreads([state.activeId]);
+    if (ok) purgeThreads([state.activeId], { confirmed: true });
   });
   // Put a misfiled message back in the inbox (shown only inside 垃圾邮件).
   $('#btn-not-junk').addEventListener('click', () => {
@@ -6727,8 +6913,9 @@ function bindEvents() {
       const mime = chip.dataset.mime || '';
       const index = Number(chip.dataset.attIndex) || 0;
       if (!canPreview(mime)) {
-        // Open with the system default program (Tauri) or save (browser).
-        openAttachmentExternal(chip.dataset.att, index, chip.dataset.name, chip.dataset.size, mime);
+        // The attachment chip consistently means download/save. Previewable
+        // types open in the lightbox with an explicit save action.
+        saveAttachmentToDisk(chip.dataset.att, index, chip.dataset.name);
       } else {
         openAttachment(chip.dataset.att, index, chip.dataset.name, chip.dataset.size, mime);
       }
@@ -7102,6 +7289,8 @@ async function runAiSearch() {
 
 /* ------------------------------------------------------- AI panel handlers */
 
+let aiDraftRequest = 0;
+
 async function onAiPanelClick(event) {
   const action = event.target.closest('[data-ai-action]')?.dataset.aiAction;
   if (!action) {
@@ -7143,6 +7332,10 @@ async function onAiPanelClick(event) {
     toast('待办已复制为 Markdown 清单');
   }
   if (action === 'gen-draft') {
+    const requestedThread = state.thread;
+    if (!requestedThread) return;
+    const requestedThreadId = requestedThread.id;
+    const requestId = ++aiDraftRequest;
     const intent = $('#draft-intent')?.value || '';
     const tone = $('#draft-tone')?.value || 'professional';
     const language = $('#draft-lang')?.value || '';
@@ -7150,12 +7343,14 @@ async function onAiPanelClick(event) {
     try {
       const data = await api('/ai/draft', {
         method: 'POST',
-        body: { accountId: state.thread.accountId || currentAccount()?.id, threadId: state.thread.id, intent, tone, language },
+        body: { accountId: requestedThread.accountId || currentAccount()?.id, threadId: requestedThreadId, intent, tone, language },
       });
+      if (requestId !== aiDraftRequest || state.activeId !== requestedThreadId || state.thread?.id !== requestedThreadId || state.ai?.threadId !== requestedThreadId) return;
       state.ai.draft = data;
       renderDraftTab();
       if (intent) $('#draft-intent').value = intent;
     } catch (err) {
+      if (requestId !== aiDraftRequest || state.activeId !== requestedThreadId || state.thread?.id !== requestedThreadId || state.ai?.threadId !== requestedThreadId) return;
       toast(err.message, 'error', 6000);
       renderDraftTab();
     }

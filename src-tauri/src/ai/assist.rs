@@ -60,17 +60,20 @@ fn redact(text: &str) -> String {
     // Cheap PII scrub for users who route mail through a hosted model.
     let mut out = String::with_capacity(text.len());
     for token in text.split(' ') {
+        let email_core =
+            token.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || "@._+-".contains(c)));
+        let phone_core = token.trim_matches(|c: char| !(c.is_ascii_digit() || "+-()".contains(c)));
         let looks_like_email =
-            token.contains('@') && token.contains('.') && !token.starts_with('@');
-        let digits = token.chars().filter(|c| c.is_ascii_digit()).count();
+            email_core.contains('@') && email_core.contains('.') && !email_core.starts_with('@');
+        let digits = phone_core.chars().filter(|c| c.is_ascii_digit()).count();
         if looks_like_email {
-            out.push_str("[email]");
+            out.push_str(&token.replacen(email_core, "[email]", 1));
         } else if digits >= 9
-            && token
+            && phone_core
                 .chars()
                 .all(|c| c.is_ascii_digit() || "+-() ".contains(c))
         {
-            out.push_str("[phone]");
+            out.push_str(&token.replacen(phone_core, "[phone]", 1));
         } else {
             out.push_str(token);
         }
@@ -85,18 +88,29 @@ pub fn build_thread_context(thread: &Thread, max_messages: usize, redact_pii: bo
     let mut budget = MAX_CONTEXT_CHARS;
     let mut chunks: Vec<String> = Vec::new();
 
-    for (offset, message) in thread.messages[start..].iter().enumerate() {
-        let index = start + offset + 1;
-        let body = message.text.trim();
-        let take = budget.clamp(400, 2400);
-        let slice = truncate_chars(body, take);
-        if budget <= 400 {
+    // Reserve the budget from newest to oldest. Earlier mail must never crowd
+    // out a recent correction or answer when a long thread exceeds the limit.
+    for index in (start..total).rev() {
+        if budget < 120 {
             break;
         }
-        budget = budget.saturating_sub(slice.chars().count());
-        let body = if redact_pii { redact(&slice) } else { slice };
-        chunks.push(format!("{}\n{}", message.prompt_header(index), body));
+        let message = &thread.messages[index];
+        let header = message.prompt_header(index + 1);
+        let header = if redact_pii { redact(&header) } else { header };
+        let overhead = header.chars().count() + 2;
+        if budget <= overhead {
+            break;
+        }
+        let take = budget.saturating_sub(overhead).min(2400);
+        // Keep the start of each message, where the new content normally is;
+        // quoted history is already trimmed during sync and a suffix would
+        // often discard the actual request or correction.
+        let body: String = message.text.trim().chars().take(take).collect();
+        let body = if redact_pii { redact(&body) } else { body };
+        budget = budget.saturating_sub(overhead + body.chars().count());
+        chunks.push(format!("{header}\n{body}"));
     }
+    chunks.reverse();
 
     let participants = thread
         .participants
@@ -110,6 +124,11 @@ pub fn build_thread_context(thread: &Thread, max_messages: usize, redact_pii: bo
         })
         .collect::<Vec<_>>()
         .join(", ");
+    let participants = if redact_pii {
+        redact(&participants)
+    } else {
+        participants
+    };
 
     format!(
         "THREAD ({total} messages, oldest→newest, showing last {})\nParticipants: {participants}\n\n{}",
@@ -445,6 +464,14 @@ pub async fn semantic_search(
     query: &str,
     candidates: &[Message],
 ) -> ApiResult<Value> {
+    let redact_pii = state
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get()
+        .ai
+        .features
+        .redact_pii;
     let compact = candidates
         .iter()
         .map(|m| {
@@ -452,9 +479,21 @@ pub async fn semantic_search(
                 "id={} | {} | {} | {} | {}",
                 m.id,
                 &m.date[..10.min(m.date.len())],
-                m.from.email,
-                truncate_chars(&m.subject, 110),
-                truncate_chars(&m.preview(180), 180)
+                if redact_pii {
+                    redact(&m.from.email)
+                } else {
+                    m.from.email.clone()
+                },
+                if redact_pii {
+                    redact(&truncate_chars(&m.subject, 110))
+                } else {
+                    truncate_chars(&m.subject, 110)
+                },
+                if redact_pii {
+                    redact(&truncate_chars(&m.preview(180), 180))
+                } else {
+                    truncate_chars(&m.preview(180), 180)
+                }
             )
         })
         .collect::<Vec<_>>()
@@ -464,7 +503,12 @@ pub async fn semantic_search(
         state,
         SEARCH_SYSTEM,
         &format!(
-            "Request: {query}\n\nCandidates ({}):\n{compact}",
+            "Request: {}\n\nCandidates ({}):\n{compact}",
+            if redact_pii {
+                redact(query)
+            } else {
+                query.to_string()
+            },
             candidates.len()
         ),
         900,
@@ -540,6 +584,91 @@ pub async fn ping(state: &AppState) -> ApiResult<Value> {
         "latencyMs": started.elapsed().as_millis(),
         "reply": truncate_chars(reply.trim(), 80),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Address, Flags};
+
+    fn message(index: usize, text: String) -> Message {
+        Message {
+            id: format!("m{index}"),
+            account_id: "account-a".into(),
+            mailbox: "INBOX".into(),
+            uid: index as u32 + 1,
+            message_id: format!("<m{index}@example.org>"),
+            in_reply_to: None,
+            references: vec![],
+            from: Address {
+                name: "Sender".into(),
+                email: "private.sender@example.org".into(),
+            },
+            to: vec![Address {
+                name: String::new(),
+                email: "owner@example.org".into(),
+            }],
+            cc: vec![],
+            bcc: vec![],
+            reply_to: None,
+            subject: "Call 1234567890".into(),
+            date: format!("2026-12-{day:02}T00:00:00Z", day = index + 1),
+            snippet: String::new(),
+            text,
+            html: None,
+            flags: Flags::default(),
+            size: 0,
+            attachments: vec![],
+            labels: vec![],
+            snooze_until: None,
+            folder_role: "inbox".into(),
+            local_move_at: None,
+            flags_updated_at: None,
+            flagged_updated_at: None,
+            remote_id: String::new(),
+            change_key: String::new(),
+            priority: crate::classifier::NORMAL,
+            priority_source: "auto".into(),
+            bulk_hint: false,
+            otp: String::new(),
+            list_unsubscribe: String::new(),
+            list_unsubscribe_post: false,
+        }
+    }
+
+    fn thread(messages: Vec<Message>) -> Thread {
+        Thread {
+            id: "thread".into(),
+            account_id: "account-a".into(),
+            subject: "topic".into(),
+            messages,
+            participants: vec![Address {
+                name: "Sender".into(),
+                email: "private.sender@example.org".into(),
+            }],
+            last_date: String::new(),
+            unread: false,
+            starred: false,
+            has_attachments: false,
+            labels: vec![],
+            folder_role: "inbox".into(),
+        }
+    }
+
+    #[test]
+    fn context_budget_keeps_the_newest_correction_and_redacts_headers() {
+        let messages = (0..20)
+            .map(|i| message(i, format!("message-{i} {}", "x".repeat(2200))))
+            .collect();
+        let context = build_thread_context(&thread(messages), 30, true);
+        assert!(context.contains("#20 |"));
+        assert!(context.contains("message-19"));
+        assert!(!context.contains("private.sender@example.org"));
+        assert!(!context.contains("owner@example.org"));
+        assert!(!context.contains("1234567890"));
+        assert!(context.contains("[email]"));
+        assert!(context.contains("[phone]"));
+    }
 }
 
 /* ---------------------------------------------------------------- tiny utils */

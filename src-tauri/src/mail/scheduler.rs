@@ -45,6 +45,25 @@ async fn tick(state: &Arc<AppState>) -> Option<Duration> {
     let now = Utc::now();
     let mut next: Option<DateTime<Utc>> = None;
 
+    // A prior process may have exited after marking a message as sending but
+    // before recording the SMTP/EWS result. Never resend it automatically: the
+    // provider may already have accepted it, so an automatic retry could
+    // duplicate mail. Surface the uncertain outcome for the user to inspect.
+    {
+        let _guard = state.scheduled_lock.lock().await;
+        for mut job in state
+            .store
+            .scheduled
+            .all()
+            .into_iter()
+            .filter(|job| job.status == "sending")
+        {
+            job.status = "uncertain".into();
+            job.last_error = "应用关闭时发送结果未知；请检查已发送邮件后再决定是否重发".into();
+            let _ = state.store.scheduled.put(job);
+        }
+    }
+
     let mut jobs = state.store.scheduled.all();
     jobs.sort_by(|a, b| a.send_at.cmp(&b.send_at));
 
@@ -65,37 +84,74 @@ async fn tick(state: &Arc<AppState>) -> Option<Duration> {
             continue;
         }
 
-        let subject = job
+        let sending = {
+            // Cancellation and the pending→sending transition must be atomic
+            // with respect to each other. Otherwise a click can delete a job
+            // after this loop has selected it but before it sends.
+            let _guard = state.scheduled_lock.lock().await;
+            let Some(mut current) = state.store.scheduled.get(&job.id) else {
+                continue;
+            };
+            if current.status != "pending" {
+                continue;
+            }
+            let current_at = match DateTime::parse_from_rfc3339(&current.send_at) {
+                Ok(at) => at.with_timezone(&Utc),
+                Err(_) => {
+                    let _ = state.store.scheduled.delete(&current.id);
+                    continue;
+                }
+            };
+            if current_at > Utc::now() {
+                next = Some(next.map_or(current_at, |old: DateTime<Utc>| old.min(current_at)));
+                continue;
+            }
+            current.status = "sending".into();
+            current.last_error.clear();
+            if let Err(error) = state.store.scheduled.put(current.clone()) {
+                crate::trace::log(&format!(
+                    "schedule | 无法记录发送状态 {}，已跳过发送: {error}",
+                    current.id
+                ));
+                continue;
+            }
+            current
+        };
+        let subject = sending
             .payload
             .get("subject")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        match serde_json::from_value::<SendRequest>(job.payload.clone()) {
+        match serde_json::from_value::<SendRequest>(sending.payload.clone()) {
             Ok(mail) => match deliver(state, mail).await {
                 Ok(_) => {
-                    let _ = state.store.scheduled.delete(&job.id);
+                    if state.store.scheduled.delete(&sending.id).unwrap_or(false) {
+                        state.store.scheduled.compact_now();
+                    }
                     let _ = state.events.send(json!({
                         "type": "scheduled",
                         "ok": true,
+                        "id": sending.id,
                         "subject": subject,
                     }));
                 }
                 Err(err) => {
-                    let mut failed = job.clone();
+                    let mut failed = sending.clone();
                     failed.status = "failed".into();
                     failed.last_error = err.message.clone();
                     let _ = state.store.scheduled.put(failed);
                     let _ = state.events.send(json!({
                         "type": "scheduled",
                         "ok": false,
+                        "id": sending.id,
                         "subject": subject,
                         "error": err.message,
                     }));
                 }
             },
             Err(err) => {
-                let mut failed = job.clone();
+                let mut failed = sending.clone();
                 failed.status = "failed".into();
                 failed.last_error = format!("排期数据损坏: {err}");
                 let _ = state.store.scheduled.put(failed);

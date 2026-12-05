@@ -289,6 +289,36 @@ pub fn remove(state: &AppState, id: &str) -> ApiResult<()> {
     for message in &messages {
         crate::blob::remove(&state.data_dir, &message.id);
     }
+    let draft_ids: Vec<String> = state
+        .store
+        .drafts
+        .all()
+        .into_iter()
+        .filter(|draft| draft.account_id == id)
+        .map(|draft| draft.id)
+        .collect();
+    let _ = state.store.drafts.delete_many(&draft_ids);
+    state.store.drafts.compact_now();
+    let scheduled_ids: Vec<String> = state
+        .store
+        .scheduled
+        .all()
+        .into_iter()
+        .filter(|job| job.account_id == id)
+        .map(|job| job.id)
+        .collect();
+    let _ = state.store.scheduled.delete_many(&scheduled_ids);
+    state.store.scheduled.compact_now();
+    let move_ids: Vec<String> = state
+        .store
+        .move_jobs
+        .all()
+        .into_iter()
+        .filter(|job| job.account_id == id)
+        .map(|job| job.job_id)
+        .collect();
+    let _ = state.store.move_jobs.delete_many(&move_ids);
+    state.store.move_jobs.compact_now();
     // Drop the sync cursors too, so re-adding the same address starts from a
     // clean window instead of resuming another mailbox's UID numbering.
     let cursors: Vec<String> = state

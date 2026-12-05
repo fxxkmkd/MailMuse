@@ -1079,11 +1079,11 @@ pub fn save_draft(
             && old_uid != new_uid
             && matches.as_ref().is_some_and(|uids| uids.contains(&old_uid))
         {
-            session
-                .uid_store(old_uid.to_string(), "+FLAGS (\\Deleted)")
-                .map_err(|e| format!("新草稿已保存，但旧草稿未能标记清理: {e}"))?;
-            // UID EXPUNGE is safe; a plain EXPUNGE could remove other messages.
-            let _ = session.uid_expunge(old_uid.to_string());
+            // UID EXPUNGE is safe; if UIDPLUS is unavailable, expunge_one
+            // clears the Deleted flag again and leaves the previous draft.
+            if let Err(error) = expunge_one(session, old_uid) {
+                crate::trace::log(&format!("draft | 新草稿已保存，旧草稿清理失败: {error}"));
+            }
         }
         Ok((mailbox.clone(), new_uid))
     })
@@ -1116,15 +1116,9 @@ pub fn delete_draft(
             // changed. Never trust the stale numeric UID alone for deletion.
             return Ok(());
         };
-        session
-            .uid_store(found_uid.to_string(), "+FLAGS (\\Deleted)")
-            .map_err(|e| format!("标记草稿删除失败: {e}"))?;
         // Never issue unscoped EXPUNGE here: it could remove another client's
         // messages that happen to be marked deleted.
-        session
-            .uid_expunge(found_uid.to_string())
-            .map(|_| ())
-            .map_err(|e| format!("草稿已标记删除，服务器暂不支持安全清理: {e}"))
+        expunge_one(session, found_uid)
     })
 }
 
@@ -1139,6 +1133,7 @@ pub fn store_flags_many(
     add: &[&str],
     remove: &[&str],
 ) -> Result<(), String> {
+    let uids: Vec<u32> = uids.iter().copied().filter(|uid| *uid > 0).collect();
     if uids.is_empty() {
         return Ok(());
     }
@@ -1184,12 +1179,18 @@ pub fn move_message(
     cred: &Credential,
     mailbox: &str,
     uid: u32,
+    message_id: &str,
     target: &str,
 ) -> Result<(), String> {
     with_session(acc, cred, |session| {
         session
             .select(mailbox)
             .map_err(|e| format!("打开文件夹失败: {e}"))?;
+        let Some(uid) = live_uid(session, uid, message_id)? else {
+            // A successful Message-ID search with no result means the prior
+            // attempt or another client already moved/deleted this message.
+            return Ok(());
+        };
 
         // Try MOVE first; servers without the extension fall back to
         // COPY + \Deleted.
@@ -1197,10 +1198,10 @@ pub fn move_message(
             session
                 .uid_copy(uid.to_string(), target)
                 .map_err(|e| format!("复制到 {target} 失败: {e}"))?;
-            session
-                .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
-                .map_err(|e| format!("标记删除失败: {e}"))?;
-            let _ = session.expunge();
+            // COPY + `\\Deleted` is only safe when the server supports
+            // UIDPLUS. A bare EXPUNGE applies to every deleted message in the
+            // mailbox, including another client's pending deletions.
+            expunge_one(session, uid)?;
         }
         Ok(())
     })
@@ -1260,7 +1261,7 @@ pub fn archive_message(
             .map_err(|e| format!("打开文件夹失败: {e}"))?;
         let entities = folder_entries(session)?;
         let plan = plan_from_entries(&entities, mailbox);
-        let Some(uid) = live_uid(session, uid, message_id) else {
+        let Some(uid) = live_uid(session, uid, message_id)? else {
             // Already gone from this mailbox: the goal state is reached.
             return Ok(plan);
         };
@@ -1285,7 +1286,7 @@ pub fn purge_message(
         session
             .select(mailbox)
             .map_err(|e| format!("打开文件夹失败: {e}"))?;
-        match live_uid(session, uid, message_id) {
+        match live_uid(session, uid, message_id)? {
             Some(uid) => expunge_one(session, uid),
             // Not there any more — the message is already gone.
             None => Ok(()),
@@ -1295,26 +1296,25 @@ pub fn purge_message(
 
 /// The UID this message still has in the selected mailbox, if any.
 ///
-/// Prefers a `HEADER Message-ID` search (survives re-filing by another client
-/// and `UIDVALIDITY` churn); falls back to the UID we stored when the search
-/// finds nothing, because a server that does not index `Message-ID` would
-/// otherwise make every move look like "already gone".
-fn live_uid(session: &mut Session, stored: u32, message_id: &str) -> Option<u32> {
+/// Uses `HEADER Message-ID` when available, which survives re-filing by another
+/// client and `UIDVALIDITY` churn. A successful empty search means the message
+/// is already gone from this mailbox. If the search itself fails, return an
+/// error for retry rather than risk applying a stale UID to unrelated mail.
+fn live_uid(session: &mut Session, stored: u32, message_id: &str) -> Result<Option<u32>, String> {
     let wanted = message_id.trim().trim_matches(|c| c == '<' || c == '>');
     if !wanted.is_empty() {
         // Quotes and backslashes would break the search string; a Message-ID
         // never legitimately contains them.
         let needle = wanted.replace(['"', '\\'], "");
-        if let Ok(found) = session.uid_search(format!("HEADER Message-ID \"<{needle}>\"")) {
-            if let Some(uid) = found.into_iter().min() {
-                return Some(uid);
-            }
-        }
+        let found = session
+            .uid_search(format!("HEADER Message-ID \"<{needle}>\""))
+            .map_err(|error| format!("按 Message-ID 定位邮件失败: {error}"))?;
+        return Ok(found.into_iter().min());
     }
     if stored == 0 {
-        None
+        Ok(None)
     } else {
-        Some(stored)
+        Ok(Some(stored))
     }
 }
 
@@ -1331,17 +1331,28 @@ fn move_in_session(session: &mut Session, uid: u32, target: &str) -> Result<(), 
 /// `\Deleted` + `UID EXPUNGE` for exactly one message.
 ///
 /// A bare `EXPUNGE` would also drop every other message somebody else flagged
-/// in this mailbox, which is why `UIDPLUS` is tried first.
+/// in this mailbox. If UIDPLUS is unavailable, leave the copied source in
+/// place and report that cleanup could not be completed.
 fn expunge_one(session: &mut Session, uid: u32) -> Result<(), String> {
     session
         .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
         .map_err(|e| format!("标记删除失败: {e}"))?;
-    if session.uid_expunge(uid.to_string()).is_err() {
-        session
-            .expunge()
-            .map_err(|e| format!("清除邮件失败: {e}"))?;
+    match session.uid_expunge(uid.to_string()) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            // Keep the source visible if UIDPLUS is unavailable. Never fall
+            // back to unscoped EXPUNGE, which could delete another client's
+            // pending messages in this mailbox.
+            let rollback = session.uid_store(uid.to_string(), "-FLAGS (\\Deleted)");
+            let detail = rollback
+                .err()
+                .map(|rollback| format!("；撤销删除标记也失败: {rollback}"))
+                .unwrap_or_default();
+            Err(format!(
+                "服务器不支持安全 UID EXPUNGE；未执行普通 EXPUNGE: {error}{detail}"
+            ))
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]

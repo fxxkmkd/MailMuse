@@ -30,7 +30,9 @@ export function replyRecipients(message, replyAll, account) {
     add(to, message.to);
     if (replyAll) add(cc, message.cc);
   } else {
-    const author = [message.reply_to, message.from].find((address) => {
+    // The Rust wire model serializes Message.reply_to as `replyTo`; accept the
+    // snake_case form too for older cached/demo payloads.
+    const author = [message.replyTo || message.reply_to, message.from].find((address) => {
       const email = normalizeEmail(address?.email);
       return email && !owned.has(email);
     });

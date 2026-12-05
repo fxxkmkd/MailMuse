@@ -311,6 +311,7 @@ impl Message {
             "messageId": self.message_id,
             "inReplyTo": self.in_reply_to,
             "references": self.references,
+            "replyTo": self.reply_to.as_ref().map(|a| a.to_value()),
             "bcc": self.bcc.iter().map(|a| a.to_value()).collect::<Vec<_>>(),
             "remoteId": self.remote_id,
             "changeKey": self.change_key,
@@ -552,6 +553,9 @@ pub struct Draft {
     pub body: String,
     #[serde(default)]
     pub html: String,
+    /// Local attachment bytes so drafts survive process restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<DraftAttachment>,
     #[serde(default)]
     pub mode: String,
     #[serde(default)]
@@ -579,6 +583,17 @@ pub struct Draft {
     pub remote_message_id: String,
     #[serde(default)]
     pub message_local_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftAttachment {
+    pub filename: String,
+    #[serde(default)]
+    pub mime: String,
+    /// Base64-encoded bytes; the composer caps their decoded total at 50 MB.
+    #[serde(default)]
+    pub data: String,
 }
 
 /* ---------------------------------------------------------- scheduled mail */
@@ -660,6 +675,9 @@ impl Thread {
             // the older replies in the inbox, so the conversation reappeared in
             // the list it was just removed from.
             "messageIds": self.messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            "trashMessageIds": self.messages.iter()
+                .filter(|m| m.folder_role.eq_ignore_ascii_case("trash"))
+                .map(|m| m.id.clone()).collect::<Vec<_>>(),
             "unread": !unread_ids.is_empty(),
             "unreadCount": unread_ids.len(),
             // Exact ids of the unread children: opening the thread (or 全选 →

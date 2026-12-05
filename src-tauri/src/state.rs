@@ -78,12 +78,17 @@ pub struct AppState {
     /// and the timestamp keeps a burst of list queries (search keystrokes,
     /// badge refreshes) down to one IMAP round-trip per window.
     folder_sync: Mutex<HashMap<String, Instant>>,
+    /// One-time capability set populated only by native OS drag-drop events.
+    /// The file-read command rejects arbitrary paths supplied by webview JS.
+    dropped_files: Mutex<HashMap<PathBuf, Instant>>,
     /// The sign-in currently waiting for a code — at most one.
     pending_oauth: Mutex<Option<Arc<PendingOauth>>>,
     /// Cloud half of folder moves. A 删除 / 归档 / 移动 command commits the new
     /// folder locally and returns; this queue drains the IMAP/EWS write behind
     /// it, per account and in order. See [`crate::move_queue`].
     pub moves: crate::move_queue::MoveQueue,
+    /// Serializes scheduled-mail state transitions with user cancellation.
+    pub scheduled_lock: tokio::sync::Mutex<()>,
 }
 
 /// Which door a code came through.
@@ -244,9 +249,32 @@ impl AppState {
             foreground: std::sync::atomic::AtomicBool::new(true),
             last_send_at: Mutex::new(None),
             folder_sync: Mutex::new(HashMap::new()),
+            dropped_files: Mutex::new(HashMap::new()),
             pending_oauth: Mutex::new(None),
             moves: crate::move_queue::MoveQueue::new(),
+            scheduled_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    pub fn register_dropped_files(&self, paths: &[PathBuf]) {
+        let now = Instant::now();
+        let mut allowed = self.dropped_files.lock().unwrap_or_else(|e| e.into_inner());
+        allowed.retain(|_, at| now.duration_since(*at) < Duration::from_secs(120));
+        for path in paths {
+            if let Ok(canonical) = std::fs::canonicalize(path) {
+                allowed.insert(canonical, now);
+            }
+        }
+    }
+
+    pub fn consume_dropped_file(&self, path: &PathBuf) -> bool {
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut allowed = self.dropped_files.lock().unwrap_or_else(|e| e.into_inner());
+        allowed.retain(|_, at| now.duration_since(*at) < Duration::from_secs(120));
+        allowed.remove(&canonical).is_some()
     }
 
     /// The HTTP client to issue requests with.

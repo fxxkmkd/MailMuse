@@ -18,6 +18,19 @@ test('reply to an incoming message prefers Reply-To and omits every own address'
   assert.deepEqual(recipients, { to: ['replies@example.net'], cc: [] });
 });
 
+test('reply recipient resolution accepts the Rust camelCase wire field', () => {
+  const recipients = replyRecipients(
+    {
+      from: { email: 'sender@example.net' },
+      replyTo: { email: 'replies@example.net' },
+    },
+    false,
+    account,
+  );
+
+  assert.deepEqual(recipients, { to: ['replies@example.net'], cc: [] });
+});
+
 test('reply all removes primary and alias addresses and de-duplicates recipients', () => {
   const recipients = replyRecipients(
     {

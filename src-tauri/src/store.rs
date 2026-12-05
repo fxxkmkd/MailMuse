@@ -19,6 +19,7 @@ use serde_json::Value;
 use crate::model::{
     Account, BayesMeta, BayesToken, Contact, Draft, MailboxState, Message, ScheduledMail,
 };
+use crate::move_queue::MoveJob;
 
 pub trait HasId {
     fn id(&self) -> &str;
@@ -42,6 +43,11 @@ impl HasId for Draft {
 impl HasId for ScheduledMail {
     fn id(&self) -> &str {
         &self.id
+    }
+}
+impl HasId for MoveJob {
+    fn id(&self) -> &str {
+        &self.job_id
     }
 }
 
@@ -73,6 +79,10 @@ pub struct Jsonl<T> {
     path: PathBuf,
     rows: RwLock<HashMap<String, T>>,
     lines: AtomicUsize,
+    /// Rows that parsed as JSON but could not be decoded as `T` (for example,
+    /// a DPAPI secret from another Windows profile). Keep the file read-only
+    /// for compaction so those original records are never discarded silently.
+    load_errors: Vec<String>,
     /// Guards every byte written to `path` and the rename in `compact()`.
     ///
     /// Without this, a concurrent `put` opens the file for append exactly while
@@ -89,20 +99,22 @@ where
 {
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let (rows, lines) = Self::load(&path);
+        let (rows, lines, load_errors) = Self::load(&path);
         Self {
             path,
             rows: RwLock::new(rows),
             lines: AtomicUsize::new(lines),
+            load_errors,
             file_lock: Mutex::new(()),
         }
     }
 
-    fn load(path: &Path) -> (HashMap<String, T>, usize) {
+    fn load(path: &Path) -> (HashMap<String, T>, usize, Vec<String>) {
         let mut out: HashMap<String, T> = HashMap::new();
         let mut lines = 0usize;
+        let mut load_errors = Vec::new();
         let Ok(file) = fs::File::open(path) else {
-            return (out, 0);
+            return (out, 0, load_errors);
         };
         for line in BufReader::new(file).lines().map_while(Result::ok) {
             let trimmed = line.trim();
@@ -113,7 +125,12 @@ where
             let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
                 continue; // truncated tail after a crash
             };
-            let Some(id) = value.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
+            let Some(id) = value
+                .get("id")
+                .or_else(|| value.get("jobId"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
                 continue;
             };
             if value
@@ -128,10 +145,21 @@ where
                 Ok(row) => {
                     out.insert(id, row);
                 }
-                Err(_) => continue,
+                Err(error) => {
+                    let detail = format!(
+                        "{}: record {id} could not be decoded: {error}",
+                        path.display()
+                    );
+                    crate::trace::log(&format!("store | {detail}"));
+                    load_errors.push(detail);
+                }
             }
         }
-        (out, lines)
+        (out, lines, load_errors)
+    }
+
+    pub fn load_errors(&self) -> &[String] {
+        &self.load_errors
     }
 
     pub fn all(&self) -> Vec<T> {
@@ -299,6 +327,9 @@ where
     /// The automatic trigger inside `put`/`put_many` calls `compact_locked`
     /// directly, which reuses the caller-held `file_lock` without re-locking.
     fn compact_locked(&self) {
+        if !self.load_errors.is_empty() {
+            return;
+        }
         let rows: Vec<T> = self.all();
         let tmp = self.path.with_extension("compact");
         {
@@ -333,11 +364,16 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
 
 pub struct Store {
     pub accounts: Jsonl<Account>,
+    /// Records that could not be decoded are retained on disk and surfaced at
+    /// startup instead of appearing to have been deleted.
+    pub account_load_errors: Vec<String>,
     pub messages: Jsonl<Message>,
     pub drafts: Jsonl<Draft>,
     /// Queued "send later" messages. Only pending/failed rows live here; a
     /// delivered message is deleted (tombstoned) so the file stays tiny.
     pub scheduled: Jsonl<ScheduledMail>,
+    /// Durable cloud folder operations; failed writes remain queued for retry.
+    pub move_jobs: Jsonl<MoveJob>,
     /// Per-mailbox `UIDVALIDITY` + highest stored UID, one row per mailbox.
     /// Tiny (a handful of rows per account) and only written after a sync, so
     /// it never shows up in the hot path.
@@ -382,12 +418,40 @@ mod secret_migration_tests {
     }
 }
 
+#[cfg(test)]
+mod unreadable_secret_tests {
+    use super::*;
+
+    #[test]
+    fn undecodable_account_secrets_are_reported_and_preserved_on_compaction() {
+        let dir = std::env::temp_dir().join(format!(
+            "mailmuse-account-decrypt-error-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("accounts.jsonl");
+        let original = r#"{"id":"account-1","providerId":"custom","email":"user@example.com","password":"dpapi:v1:not-valid"}"#;
+        fs::write(&path, original).unwrap();
+
+        let store = Jsonl::<Account>::open(&path);
+        assert!(store.get("account-1").is_none());
+        assert_eq!(store.load_errors().len(), 1);
+        store.compact_now();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 impl Store {
     pub fn open(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
         let _ = fs::create_dir_all(&dir);
         let accounts_path = dir.join("accounts.jsonl");
         let accounts = Jsonl::open(&accounts_path);
+        let account_load_errors = accounts.load_errors().to_vec();
         let migrate_secrets = fs::read_to_string(&accounts_path)
             .ok()
             .is_some_and(|contents| {
@@ -396,14 +460,16 @@ impl Store {
                         .is_ok_and(|value| crate::secret::has_plaintext_secrets(&value))
                 })
             });
-        if migrate_secrets {
+        if migrate_secrets && account_load_errors.is_empty() {
             accounts.compact_now();
         }
         Self {
             accounts,
+            account_load_errors,
             messages: Jsonl::open(dir.join("messages.jsonl")),
             drafts: Jsonl::open(dir.join("drafts.jsonl")),
             scheduled: Jsonl::open(dir.join("scheduled.jsonl")),
+            move_jobs: Jsonl::open(dir.join("move_jobs.jsonl")),
             mailbox_state: Jsonl::open(dir.join("mailbox_state.jsonl")),
             contacts: Jsonl::open(dir.join("contacts.jsonl")),
             bayes_tokens: Jsonl::open(dir.join("bayes_tokens.jsonl")),

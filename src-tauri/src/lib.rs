@@ -39,7 +39,7 @@ use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, WindowEvent,
+    AppHandle, DragDropEvent, Emitter, Manager, WindowEvent,
 };
 
 use crate::state::AppState;
@@ -136,6 +136,10 @@ pub fn run() {
             build_tray(app.handle())?;
             let mut rx = state.events.subscribe();
 
+            // Retry cloud folder changes that were still pending when the app
+            // last exited or lost its network connection.
+            crate::move_queue::MoveQueue::restore(&state);
+
             // NOTE: MAPI 探测刻意不在启动时执行——没有 Outlook 配置文件的机器上，
             // `MAPILogon` 会弹出「没有关联的电子邮件程序」系统警告框。改为仅在
             // 用户手动测试 / 添加 MAPI 账号时惰性探测（见 mapi::ensure_probed）。
@@ -172,6 +176,10 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
+                let state = window.app_handle().state::<Arc<AppState>>();
+                state.register_dropped_files(paths);
+            }
             // Closing the window hides it to the tray so background IDLE keeps
             // pulling mail. The tray's "退出" item is the real exit path.
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -219,6 +227,8 @@ pub fn run() {
             api::delete_messages,
             api::send_mail,
             api::schedule_mail,
+            api::list_scheduled,
+            api::cancel_scheduled,
             api::discover_mail_config,
             api::get_attachment,
             api::save_attachment,

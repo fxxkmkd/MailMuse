@@ -15,10 +15,10 @@ pub fn group(messages: Vec<Message>) -> Vec<Thread> {
         return Vec::new();
     }
 
-    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut index: HashMap<(String, String), usize> = HashMap::new();
     for (i, m) in messages.iter().enumerate() {
         if let Some(mid) = clean_id(&m.message_id) {
-            index.entry(mid).or_insert(i);
+            index.entry((m.account_id.clone(), mid)).or_insert(i);
         }
     }
 
@@ -105,7 +105,7 @@ fn build_thread(key: String, msgs: Vec<Message>) -> Thread {
 }
 
 /// Walk up the reply chain to the earliest message we actually have.
-fn root_key(idx: usize, messages: &[Message], index: &HashMap<String, usize>) -> String {
+fn root_key(idx: usize, messages: &[Message], index: &HashMap<(String, String), usize>) -> String {
     let mut current = idx;
     for _ in 0..40 {
         let m = &messages[current];
@@ -114,19 +114,22 @@ fn root_key(idx: usize, messages: &[Message], index: &HashMap<String, usize>) ->
             .as_ref()
             .and_then(|v| clean_id(v))
             .or_else(|| m.references.iter().rev().find_map(|r| clean_id(r)));
-        match parent.and_then(|p| index.get(&p).copied()) {
+        match parent.and_then(|p| index.get(&(m.account_id.clone(), p)).copied()) {
             Some(next) if next != current => current = next,
             _ => break,
         }
     }
     let root = &messages[current];
     if let Some(mid) = clean_id(&root.message_id) {
-        return mid;
+        // Unified inboxes combine accounts. Message-IDs are not guaranteed to
+        // be globally unique, so scope conversation identity to its account.
+        return format!("{}::{mid}", root.account_id);
     }
     // No usable Message-ID: fall back to subject + month bucket so that unrelated
     // one-word subjects ("Hi") from different months do not collapse into one.
     format!(
-        "subj:{}:{}",
+        "{}::subj:{}:{}",
+        root.account_id,
         normalize_subject(&root.subject),
         &root.date[..7.min(root.date.len())]
     )
@@ -209,5 +212,17 @@ mod tests {
             message(2, "<b@x>", None, "Lunch"),
         ];
         assert_eq!(group(msgs).len(), 2);
+    }
+
+    #[test]
+    fn same_message_id_in_two_accounts_never_merges_or_shares_thread_id() {
+        let mut first = message(1, "<same@x>", None, "Invoice");
+        let mut second = message(1, "<same@x>", None, "Invoice");
+        first.account_id = "account-a".into();
+        second.account_id = "account-b".into();
+        let threads = group(vec![first, second]);
+        assert_eq!(threads.len(), 2);
+        assert_ne!(threads[0].id, threads[1].id);
+        assert_eq!(threads.iter().map(|t| t.messages.len()).sum::<usize>(), 2);
     }
 }
