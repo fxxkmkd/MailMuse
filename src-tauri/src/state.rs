@@ -1,4 +1,4 @@
-//! Process-wide state: settings, storage, HTTP client.
+//! Process-wide state: settings, storage, redirect-disabled HTTP client.
 //!
 //! In the Tauri build there is no long-lived HTTP server, so `base_url` and the
 //! static `web_dir` are gone. Real-time push to the UI goes through
@@ -28,10 +28,8 @@ pub struct AppState {
     vault_migration_error: RwLock<Option<String>>,
     pub settings: RwLock<SettingsStore>,
     pub store: Store,
-    /// The shared HTTP client, rebuilt in place when the proxy setting
-    /// changes. `reqwest::Client` is an `Arc` internally, so [`Self::http`]
-    /// hands out cheap clones and every caller sees the current proxy without
-    /// holding a lock across an await.
+    /// General HTTP client for endpoints that explicitly permit redirects.
+    /// Mail content, credentials and API keys must use the sensitive client.
     pub http_client: RwLock<reqwest::Client>,
     /// Mail/API requests carry message text or API keys and must never follow
     /// redirects to an unconsented destination.
@@ -392,11 +390,10 @@ impl AppState {
         allowed.remove(&canonical).is_some()
     }
 
-    /// The HTTP client to issue requests with.
-    ///
-    /// Cloning is the intended access pattern: the client is an `Arc` shell
-    /// around a connection pool, so a clone costs one atomic increment and
-    /// keeps no lock alive.
+    /// General HTTP client. Keep this for public, non-sensitive integrations;
+    /// EWS, message content and requests carrying secrets must use `http_ews`
+    /// or `http_sensitive` so redirects cannot replay them elsewhere.
+    #[allow(dead_code)]
     pub fn http(&self) -> reqwest::Client {
         self.http_client
             .read()
@@ -413,14 +410,20 @@ impl AppState {
             .clone()
     }
 
+    /// HTTP client for EWS requests. SOAP bodies can contain credentials and
+    /// mail content, so EWS must never replay them to a redirect destination.
+    pub fn http_ews(&self) -> reqwest::Client {
+        self.http_sensitive()
+    }
+
     /// A client for the EWS streaming long-poll.
     ///
     /// The shared client times out after 120 s, which would kill every
     /// `GetStreamingEvents` request long before Exchange answers it (the
     /// server holds the connection for 30 minutes). A separate client also
     /// keeps a stalled stream from occupying a shared pool slot. It still
-    /// follows the configured proxy and the same TLS settings — only the read
-    /// timeout differs.
+    /// follows the configured proxy and TLS settings, while refusing redirects
+    /// so SOAP credentials and bodies cannot be replayed to another endpoint.
     pub fn http_streaming(&self) -> reqwest::Client {
         // 35 minutes: the server's own hold is 30, and the answer may only
         // arrive after a full hold plus a slow round trip.
@@ -435,7 +438,8 @@ impl AppState {
         self.http_with_timeout(std::time::Duration::from_secs(10 * 60))
     }
 
-    /// Build a client that differs from the shared one only in its timeout.
+    /// Build an EWS client with the configured proxy, a dedicated timeout and
+    /// redirects disabled for every SOAP request.
     fn http_with_timeout(&self, timeout: std::time::Duration) -> reqwest::Client {
         let proxy = {
             let guard = self.settings.read().unwrap_or_else(|e| e.into_inner());
@@ -447,7 +451,8 @@ impl AppState {
                 env!("CARGO_PKG_VERSION")
             ))
             .timeout(timeout)
-            .connect_timeout(std::time::Duration::from_secs(30));
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none());
         if let Some(spec) = proxy {
             // A malformed proxy URL keeps the fallback below rather than losing
             // the request entirely.
@@ -457,9 +462,9 @@ impl AppState {
         }
         builder.build().unwrap_or_else(|err| {
             crate::trace::log(&format!(
-                "http | 专用客户端构建失败，回退共享客户端（120s 超时）: {err}"
+                "http | 专用 EWS 客户端构建失败，回退禁用重定向的客户端（120s 超时）: {err}"
             ));
-            self.http()
+            self.http_ews()
         })
     }
 
@@ -670,17 +675,9 @@ fn migrate_local_data(
     }
 }
 
-/// Build the shared HTTP client, routing through `proxy` when one was
-/// resolved.
-///
-/// Keep-alive is left at reqwest's defaults (per-host pool, connections stay
-/// warm) on purpose: OAuth refreshes and AI calls arrive in bursts, and reusing
-/// the same exit connection is what keeps providers from seeing the client
-/// "change IP" mid-session behind a load-balanced proxy.
-///
-/// A proxy failure here must not be silent: `Proxy::all` rejects malformed
-/// URLs at build time, which is exactly when `reload_http` can keep the old
-/// client instead of losing every outbound request to a typo.
+/// Build the general HTTP client, routing through `proxy` when one was
+/// resolved. Keep-alive stays at reqwest defaults so bursts reuse the same
+/// exit connection and do not change apparent proxy identity.
 fn build_http(proxy: Option<&crate::proxy::ProxySpec>) -> anyhow::Result<reqwest::Client> {
     build_http_with_redirects(proxy, true)
 }
@@ -712,4 +709,62 @@ fn build_http_with_redirects(
         );
     }
     Ok(builder.build()?)
+}
+
+#[cfg(test)]
+mod ews_http_tests {
+    use super::build_http_sensitive;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn ews_clients_do_not_follow_post_redirects() {
+        let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination_addr = destination.local_addr().unwrap();
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint_addr = endpoint.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = endpoint.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut content_length = 0usize;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                socket.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut body = vec![0; content_length];
+            socket.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, b"sensitive SOAP body");
+            let response = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{destination_addr}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let client = build_http_sensitive(None).unwrap();
+        let response = client
+            .post(format!("http://{endpoint_addr}/ews"))
+            .body("sensitive SOAP body")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        server.await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), destination.accept())
+                .await
+                .is_err()
+        );
+    }
 }

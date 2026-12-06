@@ -1802,6 +1802,15 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
 .field input:focus, .field select:focus, .field textarea:focus {
   border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
 }
+.settings-body select {
+  min-height: 38px; padding: 8px 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background-color: var(--surface); color: var(--text);
+  font-size: 13.5px; outline: 0;
+}
+.settings-body select:focus {
+  border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
 .field .help { font-size: 11.5px; color: var(--muted); margin-top: 5px; line-height: 1.55; }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }

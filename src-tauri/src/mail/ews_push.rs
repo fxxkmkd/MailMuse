@@ -348,7 +348,15 @@ async fn stream_until_closed(
 
         if !response.status().is_success() {
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
+            let text = match ews::read_limited_text(response, ews::MAX_EWS_RESPONSE_BYTES).await {
+                Ok(text) => text,
+                Err(err) => {
+                    crate::trace::log(&format!(
+                        "ews-push | {account_id} 错误响应无法安全读取: {err}"
+                    ));
+                    return StreamEnd::Network;
+                }
+            };
             let batch = ews::parse_stream_batch(&text);
             if batch.subscription_gone {
                 return StreamEnd::Gone;

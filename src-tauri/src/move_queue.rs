@@ -453,7 +453,7 @@ async fn ews_job(
     if job.remote_id.is_empty() {
         return Err("该邮件没有 EWS ItemId，无法回写服务器".into());
     }
-    let http = state.http();
+    let http = state.http_ews();
     match job.kind {
         MoveKind::Purge => {
             ews::delete_item(&http, account, cred, &job.remote_id, &job.change_key, true).await?;

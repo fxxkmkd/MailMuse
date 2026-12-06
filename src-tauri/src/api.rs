@@ -1625,7 +1625,7 @@ async fn check_account_connection(state: &AppState, account: &Account) -> ApiRes
             .await
             .map_err(|e| ApiError::upstream(e.to_string()))?
             .map(|line| vec![line]),
-        "ews" => ews::test(&state.http(), account, &cred)
+        "ews" => ews::test(&state.http_ews(), account, &cred)
             .await
             .map(|_| vec!["EWS: Inbox".to_string()]),
         "pop3" => {
@@ -2296,7 +2296,7 @@ async fn write_ews_flags(
             return false;
         }
     };
-    let http = state.http();
+    let http = state.http_ews();
     let mut all_ok = true;
 
     // Rows stored before `remote_id` existed cannot be addressed by id. The
@@ -2881,7 +2881,7 @@ async fn push_seen(state: &Arc<AppState>, account: &crate::model::Account, messa
                 seen: Some(true),
                 flagged: None,
             };
-            match ews::update_items(&state.http(), account, &cred, &[update]).await {
+            match ews::update_items(&state.http_ews(), account, &cred, &[update]).await {
                 Ok(results) => {
                     for result in results {
                         if !result.ok() {
@@ -3836,7 +3836,7 @@ pub async fn save_remote_draft(
                 .map_err(ApiError::upstream)?;
             if !body.remote_id.is_empty() {
                 if let Err(err) = ews::delete_draft(
-                    &state.http(),
+                    &state.http_ews(),
                     &account,
                     &cred,
                     &body.remote_id,
@@ -3912,7 +3912,7 @@ pub async fn delete_remote_draft(
     let cred = accounts::credential(&state, &account).await?;
     match account.usable_transport() {
         "ews" if !body.remote_id.is_empty() => ews::delete_draft(
-            &state.http(),
+            &state.http_ews(),
             &account,
             &cred,
             &body.remote_id,

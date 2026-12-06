@@ -29,6 +29,10 @@ use crate::util::now_iso;
 const NS_SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 const NS_T: &str = "http://schemas.microsoft.com/exchange/services/2006/types";
 const NS_M: &str = "http://schemas.microsoft.com/exchange/services/2006/messages";
+/// Bound each complete SOAP response before parsing it. This leaves room for
+/// typical EWS batches while preventing an untrusted server from allocating an
+/// unbounded response body in the client.
+pub(super) const MAX_EWS_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 /// One item as EWS describes it.
 #[derive(Debug, Default, Clone)]
@@ -224,10 +228,7 @@ async fn read_soap_response(
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(auth_error(acc, cred, &res));
     }
-    let text = res
-        .text()
-        .await
-        .map_err(|e| format!("读取 EWS 响应失败: {}", e.without_url()))?;
+    let text = read_limited_text(res, MAX_EWS_RESPONSE_BYTES).await?;
     if !status.is_success() {
         let detail = fault_message(&text).unwrap_or_else(|| text.chars().take(300).collect());
         return Err(format!("EWS 返回 {status}: {}", with_code(&text, detail)));
@@ -236,6 +237,36 @@ async fn read_soap_response(
         return Err(format!("EWS 错误: {}", with_code(&text, detail)));
     }
     Ok(text)
+}
+
+pub(super) async fn read_limited_text(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(format!(
+            "EWS 响应超过 {} MiB 限制，已停止读取",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("读取 EWS 响应失败: {}", e.without_url()))?
+    {
+        if chunk.len() > max_bytes.saturating_sub(body.len()) {
+            return Err(format!(
+                "EWS 响应超过 {} MiB 限制，已停止读取",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|_| "EWS 响应不是有效的 UTF-8 XML".into())
 }
 
 /// `ErrorInvalidPropertySet: The property …` — the code is what callers match
@@ -1002,7 +1033,7 @@ pub async fn subscribe(
         .filter_map(|value| value.to_str().ok())
         .filter_map(cookie_pair)
         .collect::<Vec<_>>();
-    let text = res.text().await.unwrap_or_default();
+    let text = read_limited_text(res, MAX_EWS_RESPONSE_BYTES).await?;
     if !status.is_success() {
         let detail = fault_message(&text).unwrap_or_else(|| text.chars().take(300).collect());
         return Err(format!("EWS 订阅失败: {detail}"));
@@ -1723,6 +1754,56 @@ pub fn flags_for(item: &EwsItem) -> Flags {
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    async fn limited_response(response: &'static str, limit: usize) -> Result<String, String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = BufReader::new(&mut socket);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                request.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            drop(request);
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap();
+        let result = read_limited_text(response, limit).await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn ews_response_reader_rejects_oversized_declared_bodies() {
+        let error = limited_response(
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+            8,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("已停止读取"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn ews_response_reader_caps_chunked_bodies_without_content_length() {
+        let error = limited_response(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\n12345\r\n5\r\n67890\r\n0\r\n\r\n",
+            8,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("已停止读取"), "{error}");
+    }
 
     #[test]
     fn ews_endpoint_requires_tls_and_rejects_embedded_credentials() {

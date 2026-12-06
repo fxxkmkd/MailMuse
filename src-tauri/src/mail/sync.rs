@@ -442,7 +442,7 @@ async fn fetch_role(
 ) -> ApiResult<(Vec<RemoteRow>, u32, String)> {
     match account.usable_transport() {
         "ews" => {
-            let items = ews::find_items(&state.http(), account, cred, role, limit).await?;
+            let items = ews::find_items(&state.http_ews(), account, cred, role, limit).await?;
             let name = match role {
                 "spam" => "Junk Email",
                 "sent" => "Sent Items",
@@ -466,7 +466,7 @@ async fn fetch_role(
                 .collect();
             let mut bodies: HashMap<String, ews::EwsItem> = HashMap::new();
             for chunk in ids.chunks(EWS_BODY_BATCH) {
-                if let Ok(full) = ews::get_items(&state.http(), account, cred, chunk).await {
+                if let Ok(full) = ews::get_items(&state.http_ews(), account, cred, chunk).await {
                     for item in full {
                         bodies.insert(item.item_id.clone(), item);
                     }

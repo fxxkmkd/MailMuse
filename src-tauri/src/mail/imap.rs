@@ -222,6 +222,17 @@ fn connect(acc: &Account) -> Result<imap::Client<imap::Connection>, String> {
     connect_inner(acc).map(|(client, _)| client)
 }
 
+fn require_starttls(host: &str, has_starttls: bool) -> Result<(), String> {
+    if has_starttls {
+        Ok(())
+    } else {
+        Err(format!(
+            "{host} 没有提供 STARTTLS。为保护邮箱凭据，MailMuse 不会在明文 IMAP 上继续连接；\
+             请改用 993 端口（隐式 TLS）或联系服务商启用 STARTTLS。"
+        ))
+    }
+}
+
 /// `shutdown` is a duplicate handle to the same TCP socket. IDLE keeps it so
 /// deleting an account can interrupt the blocking read without waiting for the
 /// server's four-minute keepalive timeout.
@@ -293,30 +304,15 @@ fn connect_inner(
                 l.split_whitespace()
                     .any(|t| t.eq_ignore_ascii_case("STARTTLS"))
             });
-            if !has_starttls && !acc.imap.insecure {
-                return Err(format!(
-                    "{host} 没有提供 STARTTLS。若它是内网/本机中继，请在账号里开启「跳过 TLS 验证」；\
-                     否则请改用 993 端口（隐式 TLS）"
-                ));
-            }
+            require_starttls(host, has_starttls)?;
 
-            if has_starttls {
-                imap_exchange(&mut stream, "MM2", "STARTTLS")?;
-                let tls = transport::tls(host, acc.imap.insecure, stream)?;
-                // The greeting and the pre-TLS exchange were consumed above;
-                // the crate must not try to read a (nonexistent) second one.
-                let mut client = imap::Client::new(Box::new(tls) as imap::Connection);
-                client.greeting_read = true;
-                client
-            } else {
-                // Insecure account on a server without STARTTLS: continue in
-                // the clear (Auto mode semantics — the flag skips
-                // verification, not encryption, but there is nothing to
-                // negotiate here).
-                let mut client = imap::Client::new(Box::new(stream) as imap::Connection);
-                client.greeting_read = true;
-                client
-            }
+            imap_exchange(&mut stream, "MM2", "STARTTLS")?;
+            let tls = transport::tls(host, acc.imap.insecure, stream)?;
+            // The greeting and the pre-TLS exchange were consumed above;
+            // the crate must not try to read a (nonexistent) second one.
+            let mut client = imap::Client::new(Box::new(tls) as imap::Connection);
+            client.greeting_read = true;
+            client
         }
     };
     Ok((client, shutdown))
@@ -1483,6 +1479,17 @@ mod tests {
         assert!(!msg.contains("关闭其他同时连接"));
         let generic = format_xoauth2_message("Invalid credentials");
         assert_eq!(generic, "XOAUTH2 认证失败: Invalid credentials");
+    }
+
+    #[test]
+    fn imap_without_starttls_fails_closed_even_when_certificate_checks_are_skipped() {
+        // `insecure` only changes certificate validation for an encrypted
+        // connection; it must never opt an account into sending credentials in
+        // plaintext.
+        assert!(require_starttls("mail.example.com", false)
+            .unwrap_err()
+            .contains("不会在明文 IMAP 上继续连接"));
+        assert!(require_starttls("mail.example.com", true).is_ok());
     }
 
     #[test]
