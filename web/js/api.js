@@ -60,6 +60,14 @@ export function toCommand(path, { method = 'GET', body, query } = {}) {
     'ui/theme': ['set_window_theme', { theme: body?.theme ?? q.theme }],
     'files/read-dropped': ['read_dropped_files', { paths: body?.paths ?? [] }],
 
+    // Local vault setup and unlock. Master passwords are sent only over Tauri
+    // IPC to the local Rust process and are never persisted in the webview.
+    'vault/setup': ['vault_setup', { level: body?.level, password: body?.password || null }],
+    'vault/unlock': ['vault_unlock', { password: body?.password || null }],
+    'vault/change': ['vault_change_level', { level: body?.level, password: body?.password || null }],
+    'vault/lock': ['vault_lock', {}],
+    'vault/touch': ['vault_touch', {}],
+
     // oauth
     'oauth/start': ['oauth_start', { body: { provider: q.provider, loginHint: q.loginHint } }],
     // Fallback for a browser that never follows the redirect: the user pastes

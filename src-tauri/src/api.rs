@@ -44,28 +44,43 @@ pub async fn health(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Value> 
         "dataDir": state.data_dir,
         "accounts": state.store.accounts.count(),
         "messages": state.store.messages.count(),
+        "vault": state.vault.public_view(),
         "mode": if std::env::var("MAILMUSE_DEMO").is_ok() { "demo" } else { "live" },
     }))
 }
 
 #[tauri::command]
 pub async fn bootstrap(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Value> {
+    let vault = state.vault.public_view();
+    if !state.vault.is_unlocked() {
+        return Ok(json!({ "version": version(), "vault": vault }));
+    }
     let settings = state
         .settings
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .public_view();
+    let load_error_count = state.store.data_load_error_count();
     Ok(json!({
         "version": version(),
+        "vault": vault,
         "accounts": accounts::list(&state),
-        "accountLoadWarning": if state.store.account_load_errors.is_empty() {
+        "accountLoadWarning": if state.store.account_load_errors().is_empty() {
             Value::Null
         } else {
             Value::String(format!(
                 "有 {} 个邮箱账号记录无法解密或读取；原数据已保留，请查看日志。",
-                state.store.account_load_errors.len()
+                state.store.account_load_errors().len()
             ))
         },
+        "dataLoadWarning": if load_error_count == 0 {
+            Value::Null
+        } else {
+            Value::String(format!(
+                "有 {load_error_count} 条本地数据记录无法解密或读取；原文件已保留，请查看日志。"
+            ))
+        },
+        "vaultMigrationWarning": state.vault_migration_error(),
         "settings": settings,
         "providers": providers::all().iter().map(|p| p.to_value()).collect::<Vec<_>>(),
         "aiProviders": ai_providers::providers_json(),
@@ -88,6 +103,98 @@ pub async fn bootstrap(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Valu
         "redirectUri": accounts::OAUTH_REDIRECT_PATTERN,
         "redirectUriDynamic": true,
     }))
+}
+
+#[tauri::command]
+pub async fn vault_setup(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+    level: String,
+    password: Option<String>,
+) -> ApiResult<Value> {
+    let initializing = state.vault.status() == crate::vault::VaultStatus::SetupRequired;
+    if !initializing && !state.vault.is_unlocked() {
+        return Err(ApiError::bad("本地保险库已经设置或无法初始化。"));
+    }
+    if initializing {
+        state
+            .store
+            .validate_vault_migration()
+            .map_err(ApiError::bad)?;
+        {
+            let settings = state.settings.read().unwrap_or_else(|e| e.into_inner());
+            if settings.public_view()["loadError"].as_str().is_some() {
+                return Err(ApiError::bad(
+                    "设置文件无法安全读取；已停止初始化以保护原数据。请查看日志。",
+                ));
+            }
+        }
+        state
+            .vault
+            .setup(&level, password.as_deref())
+            .map_err(ApiError::bad)?;
+    }
+    state.migrate_unlocked_data().map_err(ApiError::bad)?;
+    {
+        let settings = state.settings.read().unwrap_or_else(|e| e.into_inner());
+        crate::auth::apply_settings(&settings.get().oauth);
+    }
+    state.reload_http();
+    crate::move_queue::MoveQueue::restore(&state);
+    crate::mail::idle::ensure(&state);
+    crate::mail::ews_push::ensure(&state);
+    crate::mail::poll::ensure(&state);
+    crate::mail::scheduler::spawn(state.inner().clone());
+    let _ = app.emit("vault:unlocked", state.vault.public_view());
+    Ok(state.vault.public_view())
+}
+
+#[tauri::command]
+pub async fn vault_unlock(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+    password: Option<String>,
+) -> ApiResult<Value> {
+    state
+        .unlock_vault(password.as_deref())
+        .map_err(ApiError::bad)?;
+    crate::move_queue::MoveQueue::restore(&state);
+    crate::mail::idle::ensure(&state);
+    crate::mail::ews_push::ensure(&state);
+    crate::mail::poll::ensure(&state);
+    crate::mail::scheduler::spawn(state.inner().clone());
+    let _ = app.emit("vault:unlocked", state.vault.public_view());
+    Ok(state.vault.public_view())
+}
+
+#[tauri::command]
+pub async fn vault_change_level(
+    state: tauri::State<'_, Arc<AppState>>,
+    level: String,
+    password: Option<String>,
+) -> ApiResult<Value> {
+    state
+        .vault
+        .change_level(&level, password.as_deref())
+        .map_err(ApiError::bad)?;
+    Ok(state.vault.public_view())
+}
+
+#[tauri::command]
+pub async fn vault_lock(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> ApiResult<Value> {
+    state.lock_vault();
+    let view = state.vault.public_view();
+    let _ = app.emit("vault:locked", view.clone());
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn vault_touch(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Value> {
+    state.vault.touch();
+    Ok(json!({ "ok": true }))
 }
 
 /* --------------------------------------------------------------- ui / shell */
@@ -245,13 +352,10 @@ pub async fn oauth_start(
     .unwrap_or(false);
 
     crate::trace::log(&format!(
-        "start | provider={} port={} opened={} url={}",
+        "start | provider={} port={} opened={} authorize_url_prepared",
         body.provider,
         port,
         opened,
-        // The authorize URL carries no secret: the client id is public and
-        // the verifier is in `pending`, never in the query string.
-        request.url
     ));
     Ok(json!({ "url": request.url, "opened": opened, "redirectUri": redirect }))
 }
@@ -1137,8 +1241,9 @@ where
             callback = recovered;
         } else {
             crate::trace::log(&format!(
-                "conn | off-route (expected {}), answering 204 and waiting; raw target: {:.120}",
-                expected.path, target
+                "conn | off-route (expected {}), answering 204 and waiting; request target length={}",
+                expected.path,
+                target.len()
             ));
             respond(&mut stream, 204, "").await;
             return Outcome::KeepWaiting;
@@ -1333,7 +1438,7 @@ async fn finish_sign_in(
     redirect_uri: &str,
 ) -> Result<String, String> {
     crate::trace::log(&format!(
-        "exchange | provider={} code={} redirect={redirect_uri}",
+        "exchange | provider={} code={}",
         provider,
         crate::trace::peek(code)
     ));
@@ -1362,7 +1467,7 @@ async fn finish_sign_in(
             crate::trace::log(&format!("account | upsert FAILED: {}", e.message));
             e.message
         })?;
-    crate::trace::log(&format!("account | ok email={}", account.email));
+    crate::trace::log("account | OAuth account stored");
     Ok(account.email)
 }
 
@@ -2850,6 +2955,9 @@ pub async fn send_mail(
 /// Send one message. Shared by the `send_mail` command and the "send later"
 /// scheduler, which has no `tauri::State` of its own to hand over.
 pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Value> {
+    if !state.vault.is_unlocked() {
+        return Err(ApiError::bad("本地保险库已锁定，无法发送邮件"));
+    }
     let account = accounts::get(state, &body.account_id)?;
     if body.to.is_empty() && body.cc.is_empty() && body.bcc.is_empty() {
         return Err(ApiError::bad("至少需要一个收件人"));
@@ -2940,6 +3048,9 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
     } else {
         accounts::credential(state, &account).await?
     };
+    if !state.vault.is_unlocked() {
+        return Err(ApiError::bad("发送期间本地保险库已锁定；邮件未提交"));
+    }
 
     // Exchange accounts send through `CreateItem` by default: the server files
     // its own copy and the item keeps a real `ItemId`, so the Sent row can be
@@ -3077,6 +3188,9 @@ pub async fn schedule_mail(
     state: tauri::State<'_, Arc<AppState>>,
     body: ScheduleRequest,
 ) -> ApiResult<Value> {
+    if !state.vault.is_unlocked() {
+        return Err(ApiError::bad("本地保险库已锁定，无法安排定时邮件"));
+    }
     let when = chrono::DateTime::parse_from_rfc3339(&body.send_at)
         .map_err(|_| ApiError::bad("定时发送的时间格式不正确"))?
         .with_timezone(&chrono::Utc);
@@ -3286,10 +3400,10 @@ fn temp_path_for(filename: &str) -> Result<std::path::PathBuf, String> {
 }
 
 /// Keep files available to the external viewer, then remove only this feature's
-/// abandoned files after a week. A unique name prevents concurrent opens of
+/// abandoned files after a day. A unique name prevents concurrent opens of
 /// same-named attachments from overwriting each other.
 fn cleanup_opened_attachment_temps(dir: &std::path::Path) {
-    const RETAIN: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+    const RETAIN: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -3314,9 +3428,29 @@ fn cleanup_opened_attachment_temps(dir: &std::path::Path) {
     }
 }
 
+/// Remove abandoned plaintext attachment copies when the application starts.
+pub(crate) fn cleanup_attachment_temps_at_startup() {
+    let dir = std::env::temp_dir().join("mailmuse");
+    cleanup_opened_attachment_temps(&dir);
+}
+
+fn write_opened_attachment_temp(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.flush()
+}
+
 #[cfg(test)]
 mod opened_attachment_tests {
-    use super::temp_path_for;
+    use super::{temp_path_for, write_opened_attachment_temp};
 
     #[test]
     fn opening_same_named_attachments_uses_distinct_temp_files() {
@@ -3334,6 +3468,23 @@ mod opened_attachment_tests {
             .unwrap()
             .to_string_lossy()
             .ends_with("report.pdf"));
+    }
+
+    #[test]
+    fn opened_attachment_copy_is_private_and_never_overwrites() {
+        let path = temp_path_for("private.txt").unwrap();
+        write_opened_attachment_temp(&path, b"private attachment").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"private attachment");
+        assert!(write_opened_attachment_temp(&path, b"replacement").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -3389,12 +3540,15 @@ pub async fn open_attachment(
     let opened = tokio::task::spawn_blocking(move || {
         use tauri_plugin_opener::OpenerExt;
         let path = temp_path_for(&filename).map_err(ApiError::internal)?;
-        std::fs::write(&path, &bytes)
-            .map_err(|e| ApiError::internal(format!("写入临时文件失败: {e}")))?;
+        if let Err(error) = write_opened_attachment_temp(&path, &bytes) {
+            let _ = std::fs::remove_file(&path);
+            return Err(ApiError::internal(format!("写入临时文件失败: {error}")));
+        }
         let path_str = path.display().to_string();
-        app.opener()
-            .open_path(&path_str, None::<&str>)
-            .map_err(|e| ApiError::internal(format!("打开文件失败: {e}")))?;
+        if let Err(error) = app.opener().open_path(&path_str, None::<&str>) {
+            let _ = std::fs::remove_file(&path);
+            return Err(ApiError::internal(format!("打开文件失败: {error}")));
+        }
         Ok::<_, ApiError>(path.display().to_string())
     })
     .await
@@ -4949,6 +5103,26 @@ mod wire_args {
         paths: Vec<String>,
     }
 
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct VaultSetupPayload {
+        level: String,
+        password: Option<String>,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct VaultPasswordPayload {
+        password: Option<String>,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct VaultChangePayload {
+        level: String,
+        password: Option<String>,
+    }
+
     /// `suggest_recipients(query, limit)` binds two flat scalars, the second
     /// optional so a caller can take the default result count.
     #[derive(Deserialize, Serialize)]
@@ -5048,6 +5222,9 @@ mod wire_args {
         }
 
         match command {
+            "vault_setup" => parse::<VaultSetupPayload>(args.clone(), command),
+            "vault_unlock" => parse::<VaultPasswordPayload>(args.clone(), command),
+            "vault_change_level" => parse::<VaultChangePayload>(args.clone(), command),
             "oauth_start" => parse::<OauthStart>(wrapped("body")?, command),
             // Flat arguments: `{ callbackUrl: "http://localhost:…" }`.
             "oauth_complete_manual" => parse::<WithCallbackUrl>(args.clone(), command),

@@ -447,7 +447,7 @@ pub fn create_draft_mime_body(raw: &[u8]) -> String {
           <m:SavedItemFolderId><t:DistinguishedFolderId Id="drafts"/></m:SavedItemFolderId>
           <m:Items><t:Message><t:MimeContent CharacterSet="UTF-8">{}</t:MimeContent></t:Message></m:Items>
         </m:CreateItem>"#,
-        crate::util::b64(&raw)
+        crate::util::b64(raw)
     )
 }
 

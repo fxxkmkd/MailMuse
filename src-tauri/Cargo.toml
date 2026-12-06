@@ -35,12 +35,16 @@ tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "rustls-tls", "socks"] }
+keyring = { version = "3.6", default-features = false }
 sysproxy = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
 sha2 = "0.10"
 rand = "0.8"
+zeroize = "1.8"
 url = "2"
 percent-encoding = "2"
 imap = "3.0.0-alpha.15"
@@ -60,7 +64,14 @@ encoding_rs = "0.8"
 quick-xml = "0.31"
 
 [target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Registry"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust", "vendored"] }
 
 # Release: optimise for size with cargo's default parallel codegen. Fat LTO and
 # `codegen-units = 1` were tried first but stalled the build on the local MinGW

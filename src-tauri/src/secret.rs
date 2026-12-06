@@ -53,6 +53,12 @@ where
     if value.is_empty() {
         return serializer.serialize_str(value);
     }
+    // New vault files protect the complete JSON record; keep the nested value
+    // portable so moving an unlocked vault between operating systems does not
+    // leave DPAPI-only ciphertext inside it.
+    if crate::vault::has_key() {
+        return serializer.serialize_str(value);
+    }
     let protected = protect(value).map_err(serde::ser::Error::custom)?;
     serializer.serialize_str(&protected)
 }

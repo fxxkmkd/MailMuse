@@ -586,6 +586,29 @@ pub async fn ping(state: &AppState) -> ApiResult<Value> {
     }))
 }
 
+/* ---------------------------------------------------------------- tiny utils */
+
+fn str_field(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn str_list(value: &Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .filter(|s| !s.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,27 +692,4 @@ mod tests {
         assert!(context.contains("[email]"));
         assert!(context.contains("[phone]"));
     }
-}
-
-/* ---------------------------------------------------------------- tiny utils */
-
-fn str_field(value: &Value, key: &str) -> String {
-    value
-        .get(key)
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string()
-}
-
-fn str_list(value: &Value, key: &str) -> Vec<String> {
-    value
-        .get(key)
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .filter(|s| !s.trim().is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
 }

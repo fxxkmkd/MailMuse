@@ -77,6 +77,8 @@ OpenAI、Anthropic、Gemini、Ollama（`http://127.0.0.1:11434`，先 `ollama pu
 
 ## 架构
 
+本地数据加密、安全等级和恢复限制见 **[安全说明](docs/security.md)**。
+
 ```
 web/          前端：无构建链的 ES 模块，编译期嵌入可执行文件
 src-tauri/    Rust：Tauri 外壳 + 协议实现 + 追加式 JSONL 存储

@@ -6,8 +6,8 @@
 //! is written on the success path too, so a report of failure always has
 //! evidence to compare against instead of a guess.
 //!
-//! Secrets stay out: codes, states and verifiers are reduced to a short peek
-//! by [`peek`], enough to correlate two lines but useless to replay.
+//! Codes, states and verifiers are fingerprinted before logging; their raw
+//! prefixes are never written to disk.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -41,24 +41,35 @@ pub fn log(message: &str) {
             // Rewrite instead of append: the recent sign-ins are what matters.
             std::fs::write(&path, b"--- log rotated ---\n")?;
         }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(line.as_bytes())
     })();
     let _ = result;
 }
 
-/// Short, replay-safe view of a secret-looking parameter.
+/// Short fingerprint for correlating repeated secret-looking parameters.
 pub fn peek(value: &str) -> String {
     let count = value.chars().count();
-    let head: String = value.chars().take(6).collect();
-    if count <= 6 {
-        format!("{head}({count})")
-    } else {
-        format!("{head}…(len {count})")
-    }
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(value.as_bytes());
+    let short = digest
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("sha256:{short} (len {count})")
 }
 
 #[cfg(test)]
@@ -77,7 +88,8 @@ mod tests {
     fn peek_keeps_enough_to_correlate_not_enough_to_replay() {
         let full = "4/0AfJohXkLwNzQr8VmB2cD1eF3gH5iJ7kL9mNoPqRsTu";
         let peeked = peek(full);
-        assert!(peeked.starts_with("4/0AfJ"));
+        assert!(peeked.starts_with("sha256:"));
+        assert!(!peeked.contains("4/0AfJ"));
         assert!(peeked.ends_with(&format!("len {})", full.chars().count())));
         assert!(!peeked.contains("kL9mNo"));
     }

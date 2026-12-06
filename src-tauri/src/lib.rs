@@ -31,6 +31,7 @@ mod threads;
 mod trace;
 mod translate;
 mod util;
+mod vault;
 
 use std::sync::Arc;
 
@@ -89,7 +90,9 @@ fn install_panic_log() {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or_default();
-        let mut text = format!("[{since}] {info}\n");
+        // Panic payloads can contain addresses, message excerpts, or request
+        // values. Keep only the source location in this local crash marker.
+        let mut text = format!("[{since}] panic captured\n");
         if let Some(location) = info.location() {
             text.push_str(&format!(
                 "  at {}:{}:{}\n",
@@ -99,11 +102,21 @@ fn install_panic_log() {
             ));
         }
         // The default hook's backtrace hint is useless without a console.
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("crash.log"))
-            .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()));
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let _ = options.open(dir.join("crash.log")).and_then(|mut file| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            std::io::Write::write_all(&mut file, text.as_bytes())
+        });
         eprintln!("{text}");
     }));
 }
@@ -138,8 +151,6 @@ pub fn run() {
 
             // Retry cloud folder changes that were still pending when the app
             // last exited or lost its network connection.
-            crate::move_queue::MoveQueue::restore(&state);
-
             // NOTE: MAPI 探测刻意不在启动时执行——没有 Outlook 配置文件的机器上，
             // `MAPILogon` 会弹出「没有关联的电子邮件程序」系统警告框。改为仅在
             // 用户手动测试 / 添加 MAPI 账号时惰性探测（见 mapi::ensure_probed）。
@@ -148,13 +159,29 @@ pub fn run() {
             // subscription per EWS account so new mail arrives on its own;
             // poll POP3/EWS accounts on the adaptive schedule (a slow safety
             // tick for EWS while its stream is up).
-            crate::mail::idle::ensure(&state);
-            crate::mail::ews_push::ensure(&state);
-            crate::mail::poll::ensure(&state);
+            if state.vault.is_unlocked() && state.vault_migration_error().is_none() {
+                crate::move_queue::MoveQueue::restore(&state);
+                crate::mail::idle::ensure(&state);
+                crate::mail::ews_push::ensure(&state);
+                crate::mail::poll::ensure(&state);
+                // Deliver queued mail only after the protected store is open.
+                crate::mail::scheduler::spawn(state.clone());
+            }
 
-            // Deliver anything queued with "定时发送", including messages that
-            // were scheduled before the last restart.
-            crate::mail::scheduler::spawn(state.clone());
+            // Strict mode clears cached rows, settings, and the data key after
+            // five idle minutes. The UI receives a lock event and returns to
+            // the password gate.
+            let vault_state = state.clone();
+            let vault_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    if vault_state.vault.strict_idle_expired() {
+                        vault_state.lock_vault();
+                        let _ = vault_app.emit("vault:locked", vault_state.vault.public_view());
+                    }
+                }
+            });
 
             // Forward internal events to the webview and the system tray.
             let app_handle = app.handle().clone();
@@ -209,6 +236,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             api::health,
             api::bootstrap,
+            api::vault_setup,
+            api::vault_unlock,
+            api::vault_change_level,
+            api::vault_lock,
+            api::vault_touch,
             api::set_window_theme,
             api::oauth_start,
             api::oauth_complete_manual,

@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,8 @@ use crate::store::Store;
 
 pub struct AppState {
     pub data_dir: PathBuf,
+    pub vault: crate::vault::VaultController,
+    vault_migration_error: RwLock<Option<String>>,
     pub settings: RwLock<SettingsStore>,
     pub store: Store,
     /// The shared HTTP client, rebuilt in place when the proxy setting
@@ -92,6 +94,7 @@ pub struct AppState {
     pub moves: crate::move_queue::MoveQueue,
     /// Serializes scheduled-mail state transitions with user cancellation.
     pub scheduled_lock: tokio::sync::Mutex<()>,
+    pub scheduler_started: AtomicBool,
 }
 
 /// Which door a code came through.
@@ -207,22 +210,45 @@ impl AppState {
     pub fn new(data_dir: PathBuf) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&data_dir)?;
         crate::trace::init(&data_dir);
-        let migrated_blobs = crate::blob::migrate(&data_dir);
-        if migrated_blobs > 0 {
-            crate::trace::log(&format!(
-                "startup | protected {migrated_blobs} legacy mail blob(s)"
-            ));
-        }
-        let settings = SettingsStore::load(&data_dir);
+        crate::api::cleanup_attachment_temps_at_startup();
+        let vault = crate::vault::VaultController::load(&data_dir);
+        let is_unlocked = vault.is_unlocked();
+        let setup_required = vault.status() == crate::vault::VaultStatus::SetupRequired;
+        let mut settings = if is_unlocked || setup_required {
+            SettingsStore::load(&data_dir)
+        } else {
+            SettingsStore::locked(&data_dir)
+        };
         // Publish the OAuth client ids saved in settings before anything can
         // start a sign-in or refresh a token.
-        crate::auth::apply_settings(&settings.get().oauth);
-        let store = Store::open(data_dir.clone());
+        if is_unlocked || setup_required {
+            crate::auth::apply_settings(&settings.get().oauth);
+        }
+        let store = if is_unlocked || setup_required {
+            Store::open(data_dir.clone())
+        } else {
+            Store::empty(data_dir.clone())
+        };
+        let vault_migration_error = if is_unlocked {
+            match migrate_local_data(&store, &data_dir, &mut settings) {
+                Ok(()) => None,
+                Err(error) => {
+                    crate::trace::log(&format!("vault | migration incomplete: {error}"));
+                    Some(error)
+                }
+            }
+        } else {
+            None
+        };
         // Fold the duplicate rows older builds left behind: Gmail serves one
         // message through INBOX, every label folder and All Mail, and storing
         // folder+UID as identity wrote it once per folder. Idempotent and a
         // no-op on a clean profile.
-        let folded = crate::store::dedupe_messages(&store, &data_dir);
+        let folded = if is_unlocked {
+            crate::store::dedupe_messages(&store, &data_dir)
+        } else {
+            0
+        };
         if folded > 0 {
             crate::trace::log(&format!(
                 "startup | folded {folded} duplicate message row(s)"
@@ -243,6 +269,8 @@ impl AppState {
         let (events, _) = tokio::sync::broadcast::channel(128);
         Ok(Self {
             data_dir,
+            vault,
+            vault_migration_error: RwLock::new(vault_migration_error),
             settings: RwLock::new(settings),
             store,
             http_client: RwLock::new(http),
@@ -263,7 +291,73 @@ impl AppState {
             pending_oauth: Mutex::new(None),
             moves: crate::move_queue::MoveQueue::new(),
             scheduled_lock: tokio::sync::Mutex::new(()),
+            scheduler_started: AtomicBool::new(false),
         })
+    }
+
+    pub fn unlock_vault(self: &Arc<Self>, password: Option<&str>) -> Result<(), String> {
+        self.vault.unlock(password)?;
+        self.store.reload();
+        let migration = {
+            let mut settings = self.settings.write().unwrap_or_else(|e| e.into_inner());
+            settings.reload();
+            crate::auth::apply_settings(&settings.get().oauth);
+            migrate_local_data(&self.store, &self.data_dir, &mut settings)
+        };
+        self.reload_http();
+        *self
+            .vault_migration_error
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = migration.as_ref().err().cloned();
+        migration
+    }
+
+    pub fn migrate_unlocked_data(&self) -> Result<(), String> {
+        let migration = {
+            let mut settings = self.settings.write().unwrap_or_else(|e| e.into_inner());
+            migrate_local_data(&self.store, &self.data_dir, &mut settings)
+        };
+        *self
+            .vault_migration_error
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = migration.as_ref().err().cloned();
+        migration
+    }
+
+    pub fn vault_migration_error(&self) -> Option<String> {
+        self.vault_migration_error
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn lock_vault(self: &Arc<Self>) {
+        // Revoke encryption immediately; gated tasks stop before their next
+        // protected store action, while already-started network calls unwind.
+        self.vault.lock();
+        let ids: Vec<String> = self
+            .idle_stops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        for id in ids {
+            crate::mail::idle::stop(self, &id);
+        }
+        // EWS subscriptions hold credentials in watcher tasks; stop them before
+        // clearing the caches and zeroising the key.
+        crate::mail::ews_push::stop_all(self);
+        self.store.clear_caches();
+        self.settings
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_for_lock();
+        crate::auth::apply_settings(&crate::settings::OauthSettings::default());
+        crate::proxy::publish(None);
+        if let Ok(client) = build_http(None) {
+            *self.http_client.write().unwrap_or_else(|e| e.into_inner()) = client;
+        }
     }
 
     pub fn register_dropped_files(&self, paths: &[PathBuf]) {
@@ -505,6 +599,43 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(key);
+    }
+}
+
+fn migrate_local_data(
+    store: &Store,
+    data_dir: &std::path::Path,
+    settings: &mut SettingsStore,
+) -> Result<(), String> {
+    if !crate::vault::has_key() {
+        return Err("本地保险库尚未解锁，无法迁移本地数据".into());
+    }
+    let mut errors = Vec::new();
+    if let Err(error) = settings.protect_legacy_temp() {
+        errors.push(format!("旧设置临时文件：{error}"));
+    }
+    if let Err(error) = store.migrate_to_vault() {
+        errors.push(format!("邮件记录：{error}"));
+    }
+    if let Some(error) = settings.public_view()["loadError"].as_str() {
+        errors.push(format!("设置文件：{error}"));
+    } else if !settings.is_vault_encrypted_on_disk() {
+        let current = settings.get().clone();
+        if let Err(error) = settings.save(current) {
+            errors.push(format!("设置文件：{error}"));
+        }
+    }
+    match crate::blob::migrate(data_dir) {
+        Ok(migrated_blobs) if migrated_blobs > 0 => crate::trace::log(&format!(
+            "vault | encrypted {migrated_blobs} legacy mail blob(s)"
+        )),
+        Ok(_) => {}
+        Err(error) => errors.push(format!("邮件附件：{error}")),
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("；"))
     }
 }
 

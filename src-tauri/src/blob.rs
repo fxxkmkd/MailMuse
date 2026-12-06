@@ -17,8 +17,19 @@ use sha2::{Digest, Sha256};
 /// A single message is capped so a 2 GB newsletter cannot fill the disk.
 const MAX_BLOB: usize = 48 * 1024 * 1024;
 const PROTECTED_BLOB: &[u8] = b"MM-DPAPI1\0";
+const VAULT_BLOB: &[u8] = b"MM-VAULT1\0";
 
-fn seal(raw: &[u8]) -> Option<Vec<u8>> {
+fn seal(raw: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
+    if crate::vault::has_key() {
+        let protected = crate::vault::encrypt(raw, aad).ok()?;
+        let mut stored = Vec::with_capacity(VAULT_BLOB.len() + protected.len());
+        stored.extend_from_slice(VAULT_BLOB);
+        stored.extend_from_slice(&protected);
+        return Some(stored);
+    }
+    if !crate::vault::writes_allowed() {
+        return None;
+    }
     #[cfg(windows)]
     {
         let protected = crate::secret::protect_bytes(raw).ok()?;
@@ -33,7 +44,10 @@ fn seal(raw: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn unseal(stored: &[u8]) -> Option<Vec<u8>> {
+fn unseal(stored: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
+    if let Some(protected) = stored.strip_prefix(VAULT_BLOB) {
+        return crate::vault::decrypt(protected, aad).ok();
+    }
     if let Some(protected) = stored.strip_prefix(PROTECTED_BLOB) {
         crate::secret::unprotect_bytes(protected).ok()
     } else {
@@ -65,9 +79,8 @@ pub fn save(data_dir: &Path, message_id: &str, raw: &[u8]) -> Option<u64> {
     let target = dir(data_dir);
     std::fs::create_dir_all(&target).ok()?;
     let path = target.join(format!("{}.eml", key(message_id)));
-    let Some(stored) = seal(raw) else {
-        return None;
-    };
+    let aad = format!("MailMuse blob v1:{}.eml", key(message_id));
+    let stored = seal(raw, aad.as_bytes())?;
     // Every message now keeps its raw bytes, so a routine re-sync would rewrite
     // the whole mailbox. The same UID with the same size is the same message.
     if std::fs::metadata(&path)
@@ -81,7 +94,12 @@ pub fn save(data_dir: &Path, message_id: &str, raw: &[u8]) -> Option<u64> {
 }
 
 pub fn load(data_dir: &Path, message_id: &str) -> Option<Vec<u8>> {
-    unseal(&std::fs::read(dir(data_dir).join(format!("{}.eml", key(message_id)))).ok()?)
+    let name = format!("{}.eml", key(message_id));
+    let aad = format!("MailMuse blob v1:{name}");
+    unseal(
+        &std::fs::read(dir(data_dir).join(name)).ok()?,
+        aad.as_bytes(),
+    )
 }
 
 /// Transports that hand us decoded attachment bytes (MAPI) never had a raw
@@ -97,65 +115,72 @@ pub fn save_attachment(
     }
     let target = dir(data_dir);
     std::fs::create_dir_all(&target).ok()?;
-    let stored = seal(bytes)?;
-    write_atomically(
-        &target.join(format!("{}.att-{index}", key(message_id))),
-        &stored,
-    )?;
+    let name = format!("{}.att-{index}", key(message_id));
+    let aad = format!("MailMuse blob v1:{name}");
+    let stored = seal(bytes, aad.as_bytes())?;
+    write_atomically(&target.join(name), &stored)?;
     Some(())
 }
 
 pub fn load_attachment(data_dir: &Path, message_id: &str, index: usize) -> Option<Vec<u8>> {
-    unseal(&std::fs::read(dir(data_dir).join(format!("{}.att-{index}", key(message_id)))).ok()?)
+    let name = format!("{}.att-{index}", key(message_id));
+    let aad = format!("MailMuse blob v1:{name}");
+    unseal(
+        &std::fs::read(dir(data_dir).join(name)).ok()?,
+        aad.as_bytes(),
+    )
 }
 
-/// Encrypt legacy plaintext blobs on Windows during the one-time profile
-/// migration. A failed protection leaves the original file untouched.
-pub fn migrate(data_dir: &Path) -> usize {
-    #[cfg(windows)]
-    {
-        let Ok(entries) = std::fs::read_dir(dir(data_dir)) else {
-            return 0;
+/// Encrypt legacy plaintext and DPAPI blobs into the portable vault format.
+/// A failed conversion leaves the original file untouched.
+pub fn migrate(data_dir: &Path) -> Result<usize, String> {
+    if !crate::vault::has_key() {
+        return if crate::vault::writes_allowed() {
+            Ok(0)
+        } else {
+            Err("本地保险库尚未解锁，无法迁移邮件附件".into())
         };
-        let mut migrated = 0;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !(name.ends_with(".eml") || name.contains(".att-")) {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            if bytes.starts_with(PROTECTED_BLOB) {
-                continue;
-            }
-            let Some(protected) = seal(&bytes) else {
-                crate::trace::log(&format!(
-                    "blob | could not protect legacy file {}",
-                    path.display()
-                ));
-                continue;
-            };
-            if write_atomically(&path, &protected).is_some() {
-                migrated += 1;
-            } else {
-                crate::trace::log(&format!(
-                    "blob | could not migrate legacy file {}",
-                    path.display()
-                ));
-            }
+    }
+    let entries = match std::fs::read_dir(dir(data_dir)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(format!("无法读取邮件附件目录：{error}")),
+    };
+    let mut migrated = 0;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("无法读取邮件附件目录项：{error}"))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
         }
-        migrated
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !(name.ends_with(".eml") || name.contains(".att-")) {
+            continue;
+        }
+        let bytes = std::fs::read(&path)
+            .map_err(|_| format!("无法读取本地邮件附件文件：{}", path.display()))?;
+        if bytes.starts_with(VAULT_BLOB) {
+            if unseal(&bytes, aad_for_blob(&name).as_bytes()).is_none() {
+                return Err(format!("本地加密邮件附件校验失败：{name}"));
+            }
+            continue;
+        }
+        let aad = aad_for_blob(&name);
+        let Some(plain) = unseal(&bytes, aad.as_bytes()) else {
+            return Err(format!("无法解密旧版邮件附件文件：{name}；原文件已保留"));
+        };
+        let Some(protected) = seal(&plain, aad.as_bytes()) else {
+            return Err(format!("无法加密邮件附件文件：{name}；原文件已保留"));
+        };
+        write_atomically(&path, &protected)
+            .ok_or_else(|| format!("无法安全替换邮件附件文件：{name}；原文件已保留"))?;
+        migrated += 1;
     }
-    #[cfg(not(windows))]
-    {
-        let _ = data_dir;
-        0
-    }
+    Ok(migrated)
+}
+
+fn aad_for_blob(name: &str) -> String {
+    format!("MailMuse blob v1:{name}")
 }
 
 pub fn remove(data_dir: &Path, message_id: &str) {
@@ -183,13 +208,32 @@ pub fn key_of(message_id: &str) -> String {
 /// half-written blob that would make `mime::parse` fail on next launch.
 fn write_atomically(path: &Path, bytes: &[u8]) -> Option<()> {
     use std::io::Write;
-    // `.partial` next to the target; same volume so the rename is atomic.
-    let tmp = path.with_extension("partial");
-    let mut file = std::fs::File::create(&tmp).ok()?;
-    file.write_all(bytes).ok()?;
-    file.flush().ok()?;
-    let _ = file.sync_all();
-    drop(file);
+    // A random, create-new file in the same directory prevents a planted
+    // symlink or stale partial from redirecting/truncating another file.
+    let parent = path.parent()?;
+    let tmp = parent.join(format!(".blob-{}.partial", crate::util::new_id("b")));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
     // `fs::rename` on Windows uses MoveFileExW(MOVEFILE_REPLACE_EXISTING),
     // so an existing target is replaced atomically.
     if std::fs::rename(&tmp, path).is_err() {
@@ -249,47 +293,6 @@ mod tests {
         assert!(!on_disk.windows(12).any(|window| window == b"private body"));
         assert_eq!(load(&dir, message_id).unwrap(), b"private body");
 
-        let legacy = super::dir(&dir).join("legacy.att-0");
-        std::fs::write(&legacy, b"old attachment").unwrap();
-        assert_eq!(migrate(&dir), 1);
-        assert!(std::fs::read(&legacy).unwrap().starts_with(PROTECTED_BLOB));
-        assert_eq!(
-            unseal(&std::fs::read(&legacy).unwrap()).unwrap(),
-            b"old attachment"
-        );
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[cfg(test)]
-mod debug_tests {
-    #[test]
-    fn prints_key() {
-        println!("KEY={}", super::key("acc_test::INBOX::4"));
-        let base = std::path::Path::new("C:/Users/TOM/AppData/Local/Temp/mm-test");
-        println!("MSG_EXISTS={}", base.join("messages.jsonl").exists());
-        println!(
-            "BASE_LIST={:?}",
-            std::fs::read_dir(base).map(|it| it
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .collect::<Vec<_>>())
-        );
-        println!("DIR_IS_DIR={:?}", super::dir(base).is_dir());
-        println!(
-            "ENTRIES={:?}",
-            std::fs::read_dir(super::dir(base)).map(|it| it
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .collect::<Vec<_>>())
-        );
-        let p = super::dir(base).join(format!("{}.eml", super::key("acc_test::INBOX::4")));
-        println!("PATH={:?} EXISTS={}", p, p.exists());
-        println!(
-            "READ={:?}",
-            std::fs::read(&p)
-                .map(|b| b.len())
-                .map_err(|e| e.to_string())
-        );
     }
 }

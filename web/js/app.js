@@ -7,7 +7,7 @@
  */
 
 import { api, boot, runtime } from './api.js';
-import { blockedEmailPolicyTag, findRemoteCssImage, sanitizeEmailCss } from './email-security.js';
+import { blockedEmailPolicyTag, findRemoteCssImage, REMOTE_IMAGES_EMAIL_CSP, sanitizeEmailCss } from './email-security.js';
 import { bindStaticLabels, currentLanguage, languages, setLanguage, t } from './i18n.js';
 import { replyRecipients } from './reply.js';
 import { reservedShortcut, shortcutBindings, shortcutConflict, shortcutKey, shortcuts } from './shortcuts.js';
@@ -349,7 +349,7 @@ function wireEmailFrame(frame) {
     if (img) {
       event.preventDefault();
       if (img.classList.contains('remote-img-blocked')) {
-        restoreImage(img);
+        rebuildEmailFrameForRemoteImages(frame, img.getAttribute('data-blocked-src'));
       } else if (img.src) {
         openImageLightbox(img.src);
       }
@@ -392,11 +392,24 @@ function restoreImage(img) {
  *  「显示图片」 button). */
 function restoreAllBlockedImages() {
   $$('#thread-messages iframe.email-frame').forEach((frame) => {
-    const doc = frame.contentDocument;
-    if (!doc) return;
-    doc.querySelectorAll('img.remote-img-blocked').forEach(restoreImage);
-    // Parked background images and <source srcset> come back by re-rendering
-    // with blocking off — simplest correct path for those two shapes.
+    rebuildEmailFrameForRemoteImages(frame);
+  });
+}
+
+/** Recreate one frame with remote-image permission after an explicit click. */
+function rebuildEmailFrameForRemoteImages(frame, requestedSrc = null) {
+  const current = frame.contentDocument;
+  if (!current?.documentElement) return;
+  const doc = new DOMParser().parseFromString(current.documentElement.outerHTML, 'text/html');
+  const policy = doc.querySelector('meta[http-equiv="Content-Security-Policy"]');
+  if (!policy) return;
+  policy.setAttribute('content', REMOTE_IMAGES_EMAIL_CSP);
+  doc.querySelectorAll('img.remote-img-blocked[data-blocked-src]').forEach((img) => {
+    if (requestedSrc === null || img.getAttribute('data-blocked-src') === requestedSrc) {
+      restoreImage(img);
+    }
+  });
+  if (requestedSrc === null) {
     doc.querySelectorAll('[data-blocked-bg]').forEach((node) => {
       node.style.backgroundImage = `url("${node.getAttribute('data-blocked-bg')}")`;
       node.removeAttribute('data-blocked-bg');
@@ -413,8 +426,8 @@ function restoreAllBlockedImages() {
       node.setAttribute('background', node.getAttribute('data-blocked-background'));
       node.removeAttribute('data-blocked-background');
     });
-    fitEmailFrame(frame);
-  });
+  }
+  frame.srcdoc = `<!doctype html>${doc.documentElement.outerHTML}`;
 }
 
 function fitEmailFrames(root = document) {
@@ -531,6 +544,7 @@ function toast(message, type = 'ok', ms = 3600, onClick) {
 const state = {
   accounts: [],
   settings: null,
+  vault: null,
   providers: [],
   aiProviders: [],
   translators: [],
@@ -664,8 +678,15 @@ async function init() {
     return;
   }
 
+  if (runtime.tauri && bootstrapData.vault?.status !== 'unlocked') {
+    state.vault = bootstrapData.vault || { status: 'invalid_metadata' };
+    showVaultGate(state.vault);
+    return;
+  }
+
   state.demo = Boolean(runtime.demo);
   state.accounts = bootstrapData.accounts || [];
+  state.vault = bootstrapData.vault || null;
   state.settings = bootstrapData.settings;
   state.providers = bootstrapData.providers || [];
   state.aiProviders = bootstrapData.aiProviders || [];
@@ -673,7 +694,14 @@ async function init() {
   state.capabilities = bootstrapData.capabilities || {};
   state.oauth = bootstrapData.oauth || null;
   state.version = bootstrapData.version;
-  const loadWarnings = [state.settings?.loadError, bootstrapData.accountLoadWarning].filter(Boolean);
+  const loadWarnings = [
+    state.settings?.loadError,
+    bootstrapData.accountLoadWarning,
+    bootstrapData.dataLoadWarning,
+    bootstrapData.vaultMigrationWarning
+      ? `本地加密迁移尚未完成：${bootstrapData.vaultMigrationWarning}`
+      : null,
+  ].filter(Boolean);
   if (loadWarnings.length) toast(loadWarnings.join(' '), 'error', 10000);
 
   applyTheme(state.settings?.appearance?.theme || 'system');
@@ -706,6 +734,7 @@ async function init() {
     toast('当前是演示数据：启动 Rust 后端即可连接真实邮箱', 'ok', 5200);
   }
   startEvents();
+  bindVaultActivity();
 
   // Deep link: ?ai=1 opens the summary tab, ?ai=tasks / ?ai=draft open that tab.
   const aiParam = new URLSearchParams(location.search).get('ai');
@@ -715,6 +744,106 @@ async function init() {
     await openThread(state.threads[0].id, { silent: true });
   }
   if (aiParam) openAiPanel(['tasks', 'draft'].includes(aiParam) ? aiParam : 'summary');
+}
+
+function showVaultGate(vault) {
+  const gate = $('#vault-gate');
+  const setup = vault?.status === 'setup_required';
+  const level = $('#vault-level');
+  const levelWrap = $('#vault-level-wrap');
+  const passwordWrap = $('#vault-password-wrap');
+  const confirmWrap = $('#vault-confirm-wrap');
+  const password = $('#vault-password');
+  const confirm = $('#vault-confirm');
+  const submit = $('#vault-submit');
+  const error = $('#vault-error');
+  const warning = $('#vault-warning');
+  const help = $('#vault-level-help');
+
+  gate.hidden = false;
+  $('#app').inert = true;
+  levelWrap.hidden = !setup;
+  if (!setup) level.value = vault?.level || 'convenient';
+  $('#vault-title').textContent = setup ? '先加密，再开始使用' : '解锁本地邮件数据';
+  $('#vault-description').textContent = setup
+    ? 'MailMuse 会将本机保存的邮件、账号凭据、草稿和附件加密。选择一种安全等级；旧数据会在初始化时就地迁移。'
+    : vault?.status === 'invalid_metadata'
+      ? '保险库配置无法识别。原始数据文件仍保留，请恢复匹配的 vault.json 备份。'
+      : vault?.status === 'credential_unavailable'
+        ? '系统凭据库目前无法提供 MailMuse 的设备密钥。请检查当前操作系统账户的钥匙串/凭据管理器后重试。'
+        : '此数据目录使用主密码保护。输入主密码后，邮件数据会在本次应用运行期间解锁。';
+  submit.textContent = setup ? '设置并加密' : '解锁';
+  submit.disabled = vault?.status === 'invalid_metadata';
+  warning.hidden = !setup;
+  warning.textContent = '便携/严格等级无法通过 MailMuse 重置主密码。忘记主密码且没有备份时，数据无法恢复。';
+  error.hidden = true;
+
+  const updateLevel = () => {
+    const selected = setup ? level.value : vault?.level;
+    const portable = selected === 'portable' || selected === 'strict';
+    passwordWrap.hidden = !portable;
+    confirmWrap.hidden = !setup || !portable;
+    password.autocomplete = setup ? 'new-password' : 'current-password';
+    help.textContent = selected === 'strict'
+      ? '使用 Argon2id 主密码保护数据密钥；空闲 5 分钟后自动锁定，并停止后续后台同步。'
+      : selected === 'portable'
+        ? '使用 Argon2id 主密码保护数据密钥。输入主密码即可在另一台设备打开加密数据目录。'
+        : '使用操作系统凭据库自动解锁，支持后台收信。密钥与当前操作系统用户账户关联。';
+  };
+  updateLevel();
+  level.onchange = updateLevel;
+
+  $('#vault-form').onsubmit = async (event) => {
+    event.preventDefault();
+    error.hidden = true;
+    const selected = setup ? level.value : vault?.level;
+    const isPortable = selected === 'portable' || selected === 'strict';
+    const passphrase = isPortable ? password.value : '';
+    if (setup && isPortable && [...passphrase].length < 12) {
+      error.textContent = '主密码至少需要 12 个字符。';
+      error.hidden = false;
+      return;
+    }
+    if (setup && isPortable && passphrase !== confirm.value) {
+      error.textContent = '两次输入的主密码不一致。';
+      error.hidden = false;
+      return;
+    }
+    submit.disabled = true;
+    submit.textContent = setup ? '正在加密本地数据…' : '正在解锁…';
+    try {
+      await api(setup ? '/vault/setup' : '/vault/unlock', {
+        method: 'POST',
+        body: setup
+          ? { level: selected, password: passphrase || undefined }
+          : { password: passphrase || undefined },
+      });
+      password.value = '';
+      confirm.value = '';
+      location.reload();
+    } catch (err) {
+      error.textContent = err.message || String(err);
+      error.hidden = false;
+      submit.disabled = false;
+      submit.textContent = setup ? '设置并加密' : '解锁';
+    }
+  };
+}
+
+let lastVaultTouchAt = 0;
+function bindVaultActivity() {
+  if (!runtime.tauri || state.vault?.level !== 'strict') return;
+  const touch = () => {
+    const now = Date.now();
+    if (now - lastVaultTouchAt < 10_000) return;
+    lastVaultTouchAt = now;
+    api('/vault/touch').catch(() => {});
+  };
+  document.addEventListener('pointerdown', touch, { passive: true });
+  document.addEventListener('pointermove', touch, { passive: true });
+  document.addEventListener('keydown', touch);
+  document.addEventListener('wheel', touch, { passive: true });
+  document.addEventListener('touchstart', touch, { passive: true });
 }
 
 /* ------------------------------------------------------------------- events */
@@ -760,6 +889,7 @@ function startEvents() {
   }
 
   if (isTauri && TAU?.event?.listen) {
+    TAU.event.listen('vault:locked', () => location.reload()).catch(() => {});
     TAU.event
       .listen('mail:event', (event) => {
         const payload = event?.payload;
@@ -5049,6 +5179,7 @@ function renderSettings(tab) {
   $$('.settings-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   const body = $('#settings-body');
   if (tab === 'general') return renderGeneralSettings(body);
+  if (tab === 'security') return renderSecuritySettings(body);
   if (tab === 'network') return renderNetworkSettings(body);
   if (tab === 'accounts') return renderAccountSettings(body);
   if (tab === 'notifications') return renderNotificationSettings(body);
@@ -5082,8 +5213,49 @@ function renderGeneralSettings(body) {
     </label>`;
 }
 
+function renderSecuritySettings(body) {
+  const level = state.vault?.level || 'convenient';
+  body.innerHTML = `
+    <h3>安全与加密</h3>
+    <p class="sub" style="margin-top:0">本地邮件、账号令牌、草稿、设置和附件都以加密格式保存。安全等级决定数据密钥如何保管与何时解锁。</p>
+    <label class="field" style="display:grid;gap:7px;max-width:420px">
+      <span>安全等级</span>
+      <select id="security-level">
+        <option value="convenient" ${level === 'convenient' ? 'selected' : ''}>便捷 · 系统凭据库自动解锁</option>
+        <option value="portable" ${level === 'portable' ? 'selected' : ''}>便携 · 主密码，可迁移数据目录</option>
+        <option value="strict" ${level === 'strict' ? 'selected' : ''}>严格 · 主密码与 5 分钟空闲锁定</option>
+      </select>
+    </label>
+    <p class="help" id="security-level-help">${level === 'strict'
+      ? '主密码保护数据密钥；5 分钟没有鼠标或键盘操作后锁定，并暂停后续后台收信。'
+      : level === 'portable'
+        ? '主密码保护数据密钥；启动时需要输入密码。将加密数据目录复制到其他设备后，可用同一主密码解锁。'
+        : '操作系统凭据库保护数据密钥，启动后自动解锁并支持后台收信。密钥与当前操作系统用户账户关联。'}</p>
+    <div id="security-password-fields" ${level === 'convenient' ? 'hidden' : ''} style="gap:10px;max-width:420px;margin-top:14px">
+      <label class="field" style="display:grid;gap:7px">新主密码<input id="security-password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" placeholder="至少 12 个字符"></label>
+      <label class="field" style="display:grid;gap:7px">确认新主密码<input id="security-confirm" type="password" autocomplete="new-password" minlength="12" maxlength="1024"></label>
+    </div>
+    <p class="vault-warning" id="security-warning" style="max-width:520px">忘记便携/严格模式的主密码后，MailMuse 无法重置或恢复数据。请安全保存主密码和数据目录备份。</p>
+    <div class="row-flex" style="gap:8px;margin-top:14px">
+      <button class="btn-secondary" data-acc-action="save-security">保存安全等级</button>
+      <button class="btn-secondary" data-acc-action="lock-vault">立即锁定</button>
+    </div>`;
+  $('#security-level')?.addEventListener('change', () => {
+    const selected = $('#security-level').value;
+    $('#security-password-fields').hidden = selected === 'convenient';
+    const help = $('#security-level-help');
+    if (help) help.textContent = selected === 'strict'
+      ? '主密码保护数据密钥；5 分钟没有鼠标或键盘操作后锁定，并暂停后续后台收信。'
+      : selected === 'portable'
+        ? '主密码保护数据密钥；启动时需要输入密码。将加密数据目录复制到其他设备后，可用同一主密码解锁。'
+        : '操作系统凭据库保护数据密钥，启动后自动解锁并支持后台收信。密钥与当前操作系统用户账户关联。';
+  });
+}
+
 function renderNetworkSettings(body) {
   const net = state.settings?.network || { mode: 'system', protocol: 'http', host: '', port: 0, username: '', password: '' };
+  const proxyPasswordConfigured = Boolean(net.password?.configured);
+  const proxyPasswordHint = net.password?.hint || '';
   body.innerHTML = `
     <h4>${t('网络代理')}</h4>
     <p class="sub" style="margin-top:0">应用发出的全部连接（OAuth 换令牌、IMAP/POP3/SMTP 收发、AI、翻译）共用这里的代理。<strong>浏览器能打开授权页但应用一直失败</strong>，多半是代理没有跟上。保存立即生效，无需重启。</p>
@@ -5106,8 +5278,9 @@ function renderNetworkSettings(body) {
       </div>
       <div class="row-flex" style="gap:8px;margin:4px 0">
         <input id="network-user" placeholder="账号（可选）" autocomplete="off" spellcheck="false" value="${esc(net.username)}">
-        <input id="network-pass" type="password" placeholder="密码（可选）" autocomplete="off" value="${esc(net.password)}">
+        <input id="network-pass" type="password" placeholder="${proxyPasswordConfigured ? `已配置（${proxyPasswordHint}），留空保持` : '密码（可选）'}" autocomplete="new-password" value="">
       </div>
+      <label class="check-line"><input id="network-clear-pass" type="checkbox"> 清除已保存的代理密码</label>
       <div class="help">socks5h 表示由代理服务器远程解析域名（推荐）；http 模式通过 CONNECT 建立隧道。收发邮件走同一代理隧道，TLS 证书始终按原始域名校验。</div>
     </div>
   `;
@@ -5924,6 +6097,7 @@ function writableSettings(settings) {
   for (const key of ['googleClientSecret', 'microsoftClientSecret']) {
     if (out.oauth?.[key] && typeof out.oauth[key] === 'object') delete out.oauth[key];
   }
+  if (out.network?.password && typeof out.network.password === 'object') delete out.network.password;
   return out;
 }
 
@@ -7216,6 +7390,7 @@ async function refreshBootstrap({ dropAccountId = null } = {}) {
     // bootstrap answer was produced from a snapshot taken before the delete.
     state.accounts = (data.accounts || state.accounts).filter((a) => a.id !== dropAccountId);
     state.settings = data.settings || state.settings;
+    state.vault = data.vault || state.vault;
     state.capabilities = data.capabilities || state.capabilities;
     state.oauth = data.oauth || state.oauth;
     renderAccountTree();
@@ -7663,19 +7838,63 @@ async function completeManualOauth() {
 }
 
 async function handleAccountAction(action, id) {
+  if (action === 'save-security') {
+    const level = $('#security-level')?.value || state.vault?.level || 'convenient';
+    const current = state.vault?.level || 'convenient';
+    const password = $('#security-password')?.value || '';
+    const confirm = $('#security-confirm')?.value || '';
+    const needsPassword = level === 'portable' || level === 'strict';
+    if (needsPassword && [...password].length < 12) {
+      if (level !== current || password) {
+        toast('新主密码至少需要 12 个字符', 'error');
+        return;
+      }
+    }
+    if (needsPassword && password && password !== confirm) {
+      toast('两次输入的新主密码不一致', 'error');
+      return;
+    }
+    if (level === current && !password) {
+      toast('当前已经使用此安全等级');
+      return;
+    }
+    try {
+      state.vault = await api('/vault/change', {
+        method: 'POST',
+        body: { level, password: password || undefined },
+      });
+      $('#security-password').value = '';
+      $('#security-confirm').value = '';
+      toast('安全等级已更新');
+      setTimeout(() => location.reload(), 450);
+    } catch (err) {
+      toast(err.message || String(err), 'error', 6000);
+    }
+    return;
+  }
+  if (action === 'lock-vault') {
+    try {
+      await api('/vault/lock', { method: 'POST' });
+      location.reload();
+    } catch (err) {
+      toast(err.message || String(err), 'error');
+    }
+    return;
+  }
   if (action === 'oauth-manual') {
     completeManualOauth();
     return;
   }
   if (action === 'save-network') {
     const mode = $('#network-mode')?.value || 'system';
-    const network = { mode, protocol: 'http', host: '', port: 0, username: '', password: '' };
+    const network = { mode, protocol: 'http', host: '', port: 0, username: '', password: '', clearPassword: false };
     if (mode === 'custom') {
       network.protocol = $('#network-protocol')?.value || 'http';
       network.host = $('#network-host')?.value.trim() || '';
       network.port = parseInt($('#network-port')?.value, 10) || 0;
       network.username = $('#network-user')?.value.trim() || '';
       network.password = $('#network-pass')?.value || '';
+      network.clearPassword = Boolean($('#network-clear-pass')?.checked);
       if (!network.host || !network.port) {
         toast('自定义代理需要填写主机和端口', 'error');
         return;

@@ -451,8 +451,10 @@ mod tests {
 
     #[tokio::test]
     async fn list_models_reports_connection_errors_instead_of_using_presets() {
-        let mut config = ModelConfig::default();
-        config.base_url = "http://127.0.0.1:1".into();
+        let config = ModelConfig {
+            base_url: "http://127.0.0.1:1".into(),
+            ..ModelConfig::default()
+        };
 
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let error = list_models(&http, &config, "ollama").await.unwrap_err();

@@ -32,12 +32,11 @@ export function sanitizeEmailCss(css, { stripRemoteUrls = false } = {}) {
   return out;
 }
 
-// Kept inside blocked-message frames, so escaped CSS functions and any future
-// resource-bearing CSS syntax still cannot issue a network request.
-// HTTP(S) is allowed only so a user-initiated "show images" action can restore
-// parked image URLs. Remote HTML/CSS image references are removed before load;
-// every other network-capable resource class stays denied by default-src.
-export const BLOCKED_EMAIL_CSP = "default-src 'none'; img-src data: cid: http: https:; style-src 'unsafe-inline'; font-src data:;";
+// Every message frame is isolated by CSP. The blocked policy permits only
+// local images; an explicit user action rebuilds the frame with remote images.
+const EMAIL_CSP_BASE = "default-src 'none'; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'; object-src 'none'; frame-src 'none';";
+export const BLOCKED_EMAIL_CSP = `${EMAIL_CSP_BASE} img-src data: cid:;`;
+export const REMOTE_IMAGES_EMAIL_CSP = `${EMAIL_CSP_BASE} img-src data: cid: http: https:;`;
 
 export function findRemoteCssImage(css) {
   const decoded = decodeCssEscapes(css).replace(/\/\*[\s\S]*?\*\//g, '');
@@ -46,7 +45,6 @@ export function findRemoteCssImage(css) {
 }
 
 export function blockedEmailPolicyTag(blockRemote) {
-  return blockRemote
-    ? `<meta http-equiv="Content-Security-Policy" content="${BLOCKED_EMAIL_CSP}">`
-    : '';
+  const policy = blockRemote ? BLOCKED_EMAIL_CSP : REMOTE_IMAGES_EMAIL_CSP;
+  return `<meta http-equiv="Content-Security-Policy" content="${policy}">`;
 }

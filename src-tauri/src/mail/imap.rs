@@ -1105,10 +1105,12 @@ pub fn save_draft(
         let new_uid = appended
             .uids
             .and_then(|set| {
-                set.into_iter().find_map(|member| match member {
-                    UidSetMember::Uid(uid) => Some(uid),
-                    UidSetMember::UidRange(range) => Some(*range.start()),
-                })
+                set.into_iter()
+                    .map(|member| match member {
+                        UidSetMember::Uid(uid) => uid,
+                        UidSetMember::UidRange(range) => *range.start(),
+                    })
+                    .next()
             })
             .or_else(|| matches.as_ref().and_then(|uids| uids.iter().max().copied()));
         let Some(new_uid) = new_uid else {

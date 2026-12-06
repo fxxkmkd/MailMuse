@@ -99,6 +99,7 @@ impl MoveJob {
 #[derive(Default)]
 struct AccountQueue {
     jobs: VecDeque<MoveJob>,
+    in_flight: Option<String>,
     /// A worker task is draining this account right now.
     running: bool,
     retry_waiting: bool,
@@ -181,12 +182,19 @@ impl MoveQueue {
             for job in jobs {
                 let account_id = job.account_id.clone();
                 let queue = guard.entry(account_id).or_default();
-                queue.jobs.push_back(job);
+                if queue.in_flight.as_deref() != Some(job.job_id.as_str())
+                    && !queue
+                        .jobs
+                        .iter()
+                        .any(|pending| pending.job_id == job.job_id)
+                {
+                    queue.jobs.push_back(job);
+                }
             }
             guard
                 .iter_mut()
                 .filter_map(|(id, queue)| {
-                    if queue.jobs.is_empty() {
+                    if queue.jobs.is_empty() || queue.running {
                         return None;
                     }
                     queue.running = true;
@@ -260,7 +268,10 @@ async fn drain(state: Arc<AppState>, account_id: String) {
                 return;
             };
             match queue.jobs.pop_front() {
-                Some(job) => Some(job),
+                Some(job) => {
+                    queue.in_flight = Some(job.job_id.clone());
+                    Some(job)
+                }
                 None => {
                     queue.running = false;
                     return;
@@ -268,7 +279,24 @@ async fn drain(state: Arc<AppState>, account_id: String) {
             }
         };
         let Some(job) = job else { return };
-        if run(&state, &job).await {
+        let completed = run(&state, &job).await;
+        {
+            let mut guard = state.moves.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(queue) = guard.get_mut(&account_id) {
+                if queue.in_flight.as_deref() == Some(job.job_id.as_str()) {
+                    queue.in_flight = None;
+                }
+            }
+        }
+        if !state.vault.is_unlocked() {
+            let mut guard = state.moves.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(queue) = guard.get_mut(&account_id) {
+                queue.jobs.push_front(job);
+                queue.running = false;
+            }
+            return;
+        }
+        if completed {
             if let Err(error) = state.store.move_jobs.delete(&job.job_id) {
                 crate::trace::log(&format!(
                     "move | 清理已完成队列失败 {}: {error}",
@@ -322,6 +350,9 @@ async fn drain(state: Arc<AppState>, account_id: String) {
 /// Push one job to the server. Every failure is logged and swallowed: the local
 /// store already holds the user's intent, and the next sync reconciles.
 async fn run(state: &Arc<AppState>, job: &MoveJob) -> bool {
+    if !state.vault.is_unlocked() {
+        return false;
+    }
     let Some(account) = state.store.accounts.get(&job.account_id) else {
         // Account deleted between the click and the worker: nothing to push.
         return true;
@@ -348,6 +379,9 @@ async fn run(state: &Arc<AppState>, job: &MoveJob) -> bool {
             return false;
         }
     };
+    if !state.vault.is_unlocked() {
+        return false;
+    }
     let outcome = if transport == "imap" {
         imap_job(&account, &cred, job).await
     } else {

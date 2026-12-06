@@ -251,6 +251,33 @@
   </main>
 </div>
 
+<div class="vault-gate" id="vault-gate" hidden>
+  <section class="vault-card" role="dialog" aria-modal="true" aria-labelledby="vault-title">
+    <div class="vault-mark">M</div>
+    <h1 id="vault-title">保护本地邮件数据</h1>
+    <p class="vault-lead" id="vault-description"></p>
+    <form id="vault-form">
+      <label id="vault-level-wrap">安全等级
+        <select id="vault-level">
+          <option value="convenient">便捷 · 使用系统凭据库自动解锁</option>
+          <option value="portable">便携 · 主密码加密，可迁移数据目录</option>
+          <option value="strict">严格 · 主密码、5 分钟空闲自动锁定</option>
+        </select>
+      </label>
+      <div class="vault-level-help" id="vault-level-help"></div>
+      <label id="vault-password-wrap" hidden>主密码
+        <input id="vault-password" type="password" autocomplete="new-password" minlength="12" maxlength="1024">
+      </label>
+      <label id="vault-confirm-wrap" hidden>确认主密码
+        <input id="vault-confirm" type="password" autocomplete="new-password" minlength="12" maxlength="1024">
+      </label>
+      <p class="vault-warning" id="vault-warning" hidden></p>
+      <p class="vault-error" id="vault-error" role="alert" hidden></p>
+      <button class="btn-primary vault-submit" id="vault-submit" type="submit">设置并加密</button>
+    </form>
+  </section>
+</div>
+
 <div class="compose-layer" id="compose" data-mode="side" hidden>
   <div class="compose-card" id="compose-card" role="dialog" aria-labelledby="compose-title">
     <header class="compose-head">
@@ -427,6 +454,7 @@
       <h2>设置</h2>
       <button class="settings-tab active" data-tab="accounts">账号与协议</button>
       <button class="settings-tab" data-tab="general">常规</button>
+      <button class="settings-tab" data-tab="security">安全与加密</button>
       <button class="settings-tab" data-tab="network">网络</button>
       <button class="settings-tab" data-tab="notifications">通知</button>
       <button class="settings-tab" data-tab="models">AI 模型（BYOK）</button>

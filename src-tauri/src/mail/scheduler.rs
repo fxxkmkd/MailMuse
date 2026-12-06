@@ -26,6 +26,18 @@ use crate::state::AppState;
 const MAX_TICK: Duration = Duration::from_secs(15);
 
 pub fn spawn(state: Arc<AppState>) {
+    if state
+        .scheduler_started
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
     tauri::async_runtime::spawn(async move { run(state).await });
 }
 
@@ -42,6 +54,9 @@ async fn run(state: Arc<AppState>) {
 
 /// Deliver everything that is due; return how long to sleep until the next one.
 async fn tick(state: &Arc<AppState>) -> Option<Duration> {
+    if !state.vault.is_unlocked() {
+        return Some(MAX_TICK);
+    }
     let now = Utc::now();
     let mut next: Option<DateTime<Utc>> = None;
 
@@ -68,6 +83,9 @@ async fn tick(state: &Arc<AppState>) -> Option<Duration> {
     jobs.sort_by(|a, b| a.send_at.cmp(&b.send_at));
 
     for job in jobs {
+        if !state.vault.is_unlocked() {
+            return Some(MAX_TICK);
+        }
         if job.status != "pending" {
             continue;
         }
@@ -138,8 +156,14 @@ async fn tick(state: &Arc<AppState>) -> Option<Duration> {
                 }
                 Err(err) => {
                     let mut failed = sending.clone();
-                    failed.status = "failed".into();
-                    failed.last_error = err.message.clone();
+                    if state.vault.is_unlocked() {
+                        failed.status = "failed".into();
+                        failed.last_error = err.message.clone();
+                    } else {
+                        failed.status = "uncertain".into();
+                        failed.last_error =
+                            "保险库锁定时发送结果未知；请检查已发送邮件后再决定是否重发".into();
+                    }
                     let _ = state.store.scheduled.put(failed);
                     let _ = state.events.send(json!({
                         "type": "scheduled",

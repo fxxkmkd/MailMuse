@@ -113,6 +113,9 @@ pub async fn sync_account(
     account_id: &str,
     limit: Option<u32>,
 ) -> ApiResult<SyncReport> {
+    if !state.vault.is_unlocked() {
+        return Err(ApiError::bad("本地保险库已锁定，无法同步邮件"));
+    }
     // Serialise fetch+persist per account: a background poll and a manual
     // "立即同步" hitting the same mailbox would otherwise interleave and the
     // older result would overwrite newer flags. The lock Arc outlives the
@@ -130,6 +133,9 @@ async fn sync_account_locked(
     account_id: &str,
     limit: Option<u32>,
 ) -> ApiResult<SyncReport> {
+    if !state.vault.is_unlocked() {
+        return Err(ApiError::bad("本地保险库已锁定，无法同步邮件"));
+    }
     let account = accounts::get(&state, account_id)?;
     let limit = limit.unwrap_or_else(|| {
         state
@@ -149,6 +155,9 @@ async fn sync_account_locked(
     };
 
     let (remote, total, mailbox) = fetch_role(&state, &account, &cred, "inbox", limit).await?;
+    if !state.vault.is_unlocked() {
+        return Err(ApiError::bad("同步期间本地保险库已锁定；请解锁后重试"));
+    }
 
     let role = providers::role_for_folder(&mailbox); // persist() does synchronous disk IO (jsonl reads/writes + blob writes).
                                                      // Running it on the async runtime blocks every other request on that
@@ -202,6 +211,9 @@ async fn sync_account_locked(
 /// the "每个邮箱都只有 31 封" bug. A UID cursor keeps the local mailbox growing
 /// instead of circling a fixed slice of it.
 pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResult<SyncReport> {
+    if !state.vault.is_unlocked() {
+        return Err(ApiError::bad("本地保险库已锁定，无法同步邮件"));
+    }
     let lock = state.sync_lock(account_id);
     let _guard = lock.lock().await;
     let account = accounts::get(&state, account_id)?;
@@ -243,6 +255,9 @@ pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResu
     .await
     .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
     .map_err(ApiError::upstream)?;
+    if !state.vault.is_unlocked() {
+        return Err(ApiError::bad("同步期间本地保险库已锁定；请解锁后重试"));
+    }
 
     // UIDs from before a UIDVALIDITY bump name completely different messages.
     // Asking for `UID <huge>:*` then returns nothing forever, so the mailbox is
@@ -309,6 +324,9 @@ pub(crate) fn mailbox_was_renewed(
     mailbox: &str,
     remote_validity: u32,
 ) -> bool {
+    if !state.vault.is_unlocked() {
+        return false;
+    }
     let Some(stored) = state.store.mailbox_cursor(account_id, mailbox) else {
         return false;
     };
@@ -363,9 +381,15 @@ pub async fn refresh_window(
     account_id: &str,
     limit: u32,
 ) -> ApiResult<SyncReport> {
+    if !state.vault.is_unlocked() {
+        return Err(ApiError::bad("本地保险库已锁定，无法同步邮件"));
+    }
     let account = accounts::get(&state, account_id)?;
     let cred = accounts::credential(&state, &account).await?;
     let (remote, total, mailbox) = fetch_role(&state, &account, &cred, "inbox", limit).await?;
+    if !state.vault.is_unlocked() {
+        return Err(ApiError::bad("同步期间本地保险库已锁定；请解锁后重试"));
+    }
     let role = providers::role_for_folder(&mailbox);
     let state_for_persist = state.clone();
     let account_id_for_persist = account.id.clone();
@@ -676,7 +700,7 @@ async fn pull_junk(
             match persisted {
                 Ok(report) if report.new_messages > 0 => {
                     let count = report.new_messages;
-                    crate::trace::log(&format!("sync | {} 垃圾邮件新增 {count} 封", account.email));
+                    crate::trace::log(&format!("sync | junk folder added {count} message(s)"));
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -688,10 +712,7 @@ async fn pull_junk(
             // Let the next tick retry: an expired token or a dropped socket
             // should not silence the folder for three minutes.
             state.release_folder_sync(&key);
-            crate::trace::log(&format!(
-                "sync | {} 垃圾邮件同步失败: {}",
-                account.email, err.message
-            ));
+            crate::trace::log(&format!("sync | junk folder sync failed: {}", err.message));
         }
     }
 }
@@ -797,6 +818,9 @@ pub(crate) async fn ingest_remote(
     mailbox: &str,
     remote: Vec<RemoteRow>,
 ) -> ApiResult<SyncReport> {
+    if !state.vault.is_unlocked() {
+        return Err(ApiError::bad("本地保险库已锁定，无法保存同步结果"));
+    }
     let account = accounts::get(&state, account_id)?;
     let role = providers::role_for_folder(mailbox);
     let fetched = remote.len();
@@ -859,6 +883,9 @@ pub async fn sync_folder(
     account_id: &str,
     folder: &str,
 ) -> ApiResult<Option<SyncReport>> {
+    if !state.vault.is_unlocked() {
+        return Err(ApiError::bad("本地保险库已锁定，无法同步邮件"));
+    }
     let account = accounts::get(&state, account_id)?;
     // POP3/EWS/MAPI expose a single inbox; there is no folder to open.
     if account.usable_transport() != "imap" {
@@ -885,6 +912,9 @@ async fn sync_folder_locked(
     account: crate::model::Account,
     folder: &str,
 ) -> ApiResult<SyncReport> {
+    if !state.vault.is_unlocked() {
+        return Err(ApiError::bad("本地保险库已锁定，无法同步邮件"));
+    }
     let limit = state
         .settings
         .read()
@@ -899,6 +929,9 @@ async fn sync_folder_locked(
     // only, instead of re-downloading its whole page every two minutes.
     let (remote, total, mailbox) =
         fetch_imap_window(&state, &account, &cred, folder, limit).await?;
+    if !state.vault.is_unlocked() {
+        return Err(ApiError::bad("同步期间本地保险库已锁定；请解锁后重试"));
+    }
 
     let fetched = remote.len();
     // A custom folder has no system role: `role_for_folder` answers "custom",

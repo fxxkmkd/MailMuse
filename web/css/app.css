@@ -2490,3 +2490,43 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
 
 /* Signature separator, following the "-- " convention on its own line. */
 .mm-sig-sep { color: var(--muted); }
+
+/* Local vault setup / unlock gate. */
+.vault-gate {
+  position: fixed; inset: 0; z-index: 200;
+  display: grid; place-items: center;
+  padding: 24px;
+  background: var(--bg);
+  color: var(--text);
+}
+.vault-gate[hidden] { display: none; }
+.vault-card {
+  width: min(460px, 100%);
+  padding: 30px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: var(--float);
+  box-shadow: var(--shadow-lg);
+}
+.vault-mark {
+  display: grid; place-items: center;
+  width: 42px; height: 42px; margin-bottom: 16px;
+  border-radius: 14px; background: var(--accent-soft); color: var(--accent);
+  font-weight: 750; font-size: 19px;
+}
+.vault-card h1 { margin: 0; font-size: 21px; }
+.vault-lead { margin: 9px 0 20px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.vault-card form { display: grid; gap: 12px; }
+.vault-card [hidden], #security-password-fields[hidden] { display: none !important; }
+.vault-card label { display: grid; gap: 6px; font-size: 12px; font-weight: 600; }
+.vault-card select, .vault-card input {
+  width: 100%; min-height: 40px; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 9px;
+  background: var(--bg); color: var(--text); font: inherit;
+}
+.vault-level-help { color: var(--muted); font-size: 12px; line-height: 1.55; }
+.vault-warning, .vault-error { margin: 0; font-size: 12px; line-height: 1.55; }
+.vault-warning { color: var(--muted); }
+.vault-error { color: var(--danger, #b3261e); }
+.vault-submit { width: 100%; justify-content: center; margin-top: 4px; }
+#security-password-fields:not([hidden]) { display: grid; }

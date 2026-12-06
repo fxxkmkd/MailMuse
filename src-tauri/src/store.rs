@@ -6,7 +6,7 @@
 //! Compaction rewrites the log once it grows past 3x the live row count.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,10 +27,23 @@ pub trait HasId {
 
 const PROTECTED_RECORD: &str = "__protected";
 
-/// Protect every persisted record on Windows. The stable id stays outside the
-/// ciphertext for append-log tombstones; message content and all other fields
-/// are sealed as one authenticated DPAPI payload.
+/// Seal each record with the vault key. Legacy DPAPI remains available only
+/// before vault setup and in standalone tests.
 fn encode_row<T: HasId + Serialize>(item: &T) -> Result<String, String> {
+    if crate::vault::has_key() {
+        use base64::Engine;
+        let plain = serde_json::to_vec(item).map_err(|error| error.to_string())?;
+        let aad = format!("MailMuse record v1:{}", item.id());
+        let encrypted = crate::vault::encrypt(&plain, aad.as_bytes())?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(encrypted);
+        return serde_json::to_string(
+            &serde_json::json!({ "id": item.id(), PROTECTED_RECORD: encoded }),
+        )
+        .map_err(|error| error.to_string());
+    }
+    if !crate::vault::writes_allowed() {
+        return Err("本地保险库尚未解锁；无法保存邮箱数据".into());
+    }
     #[cfg(windows)]
     {
         use base64::Engine;
@@ -46,23 +59,29 @@ fn encode_row<T: HasId + Serialize>(item: &T) -> Result<String, String> {
     }
 }
 
-fn decode_row(value: Value) -> Result<Value, String> {
+fn decode_row(value: Value, id: &str) -> Result<Value, String> {
     let Some(encoded) = value.get(PROTECTED_RECORD).and_then(Value::as_str) else {
         return Ok(value);
     };
+    use base64::Engine;
+    let encrypted = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| "protected record is malformed".to_string())?;
+    if encrypted.starts_with(b"MMV1") {
+        let aad = format!("MailMuse record v1:{id}");
+        let plain = crate::vault::decrypt(&encrypted, aad.as_bytes())?;
+        return serde_json::from_slice(&plain)
+            .map_err(|error| format!("protected record is invalid: {error}"));
+    }
     #[cfg(windows)]
     {
-        use base64::Engine;
-        let encrypted = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .map_err(|_| "protected record is malformed".to_string())?;
         let plain = crate::secret::unprotect_bytes(&encrypted)?;
         serde_json::from_slice(&plain)
             .map_err(|error| format!("protected record is invalid: {error}"))
     }
     #[cfg(not(windows))]
     {
-        let _ = encoded;
+        let _ = (encrypted, encoded, id);
         Err("DPAPI-protected records can only be read on Windows".into())
     }
 }
@@ -124,7 +143,7 @@ pub struct Jsonl<T> {
     /// Rows that parsed as JSON but could not be decoded as `T` (for example,
     /// a DPAPI secret from another Windows profile). Keep the file read-only
     /// for compaction so those original records are never discarded silently.
-    load_errors: Vec<String>,
+    load_errors: RwLock<Vec<String>>,
     /// Guards every byte written to `path` and the rename in `compact()`.
     ///
     /// Without this, a concurrent `put` opens the file for append exactly while
@@ -139,20 +158,100 @@ impl<T> Jsonl<T>
 where
     T: HasId + Serialize + DeserializeOwned + Clone,
 {
+    #[cfg(test)]
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let (rows, lines, load_errors, needs_migration) = Self::load(&path);
-        let store = Self {
-            path,
-            rows: RwLock::new(rows),
-            lines: AtomicUsize::new(lines),
-            load_errors,
-            file_lock: Mutex::new(()),
-        };
-        if needs_migration && store.load_errors.is_empty() {
-            store.compact_now();
-        }
+        let store = Self::empty(path);
+        store.reload();
         store
+    }
+
+    fn empty(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            rows: RwLock::new(HashMap::new()),
+            lines: AtomicUsize::new(0),
+            load_errors: RwLock::new(Vec::new()),
+            file_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn reload(&self) {
+        let _file_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (rows, lines, load_errors, needs_migration) = Self::load(&self.path);
+        *self.rows.write().unwrap_or_else(|e| e.into_inner()) = rows;
+        self.lines.store(lines, Ordering::Relaxed);
+        *self.load_errors.write().unwrap_or_else(|e| e.into_inner()) = load_errors;
+        if needs_migration && self.load_errors().is_empty() {
+            self.compact_locked();
+        }
+    }
+
+    pub fn clear_cache(&self) {
+        let _file_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.rows.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.lines.store(0, Ordering::Relaxed);
+    }
+
+    pub fn migrate_to_vault(&self) -> Result<(), String> {
+        if !self.load_errors().is_empty() {
+            return Err("此数据文件包含无法读取的记录".into());
+        }
+        if self
+            .needs_vault_migration()
+            .map_err(|error| error.to_string())?
+        {
+            self.compact_now();
+        }
+        if self
+            .needs_vault_migration()
+            .map_err(|error| error.to_string())?
+        {
+            return Err(format!(
+                "未能将 {} 完整写入加密格式",
+                self.path.file_name().unwrap_or_default().to_string_lossy()
+            ));
+        }
+        Ok(())
+    }
+
+    fn needs_vault_migration(&self) -> std::io::Result<bool> {
+        use base64::Engine;
+        let raw = match fs::read_to_string(&self.path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        for (index, line) in raw.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let value: Value = serde_json::from_str(line).map_err(|error| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{} 第 {} 行无效: {error}", self.path.display(), index + 1),
+                )
+            })?;
+            if value
+                .get("__deleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(encoded) = value.get(PROTECTED_RECORD).and_then(Value::as_str) else {
+                return Ok(true);
+            };
+            let encrypted = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+                })?;
+            if !encrypted.starts_with(b"MMV1") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn load(path: &Path) -> (HashMap<String, T>, usize, Vec<String>, bool) {
@@ -160,17 +259,38 @@ where
         let mut lines = 0usize;
         let mut load_errors = Vec::new();
         let mut needs_migration = false;
-        let Ok(file) = fs::File::open(path) else {
-            return (out, 0, load_errors, needs_migration);
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (out, 0, load_errors, needs_migration);
+            }
+            Err(error) => {
+                load_errors.push(format!(
+                    "{}: cannot open data file: {error}",
+                    path.display()
+                ));
+                return (out, 0, load_errors, needs_migration);
+            }
         };
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
+        for line in BufReader::new(file).lines() {
+            let line = match line {
+                Ok(line) => line,
+                Err(error) => {
+                    load_errors.push(format!(
+                        "{}: cannot read data file: {error}",
+                        path.display()
+                    ));
+                    break;
+                }
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             lines += 1;
             let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-                continue; // truncated tail after a crash
+                load_errors.push(format!("{}: invalid JSON at line {lines}", path.display()));
+                continue;
             };
             #[cfg(windows)]
             if !value.get(PROTECTED_RECORD).is_some()
@@ -187,6 +307,10 @@ where
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
             else {
+                load_errors.push(format!(
+                    "{}: missing record id at line {lines}",
+                    path.display()
+                ));
                 continue;
             };
             if value
@@ -197,7 +321,7 @@ where
                 out.remove(&id);
                 continue;
             }
-            let decoded = decode_row(value);
+            let decoded = decode_row(value, &id);
             match decoded
                 .and_then(|value| serde_json::from_value::<T>(value).map_err(|e| e.to_string()))
             {
@@ -225,8 +349,11 @@ where
         (out, lines, load_errors, needs_migration)
     }
 
-    pub fn load_errors(&self) -> &[String] {
-        &self.load_errors
+    pub fn load_errors(&self) -> Vec<String> {
+        self.load_errors
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn all(&self) -> Vec<T> {
@@ -270,6 +397,7 @@ where
         // the file out from under us mid-write, and so two writers do not
         // interleave half-lines.
         let _file_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_writes_allowed()?;
         append_line(&self.path, &line)?;
 
         let key = item.id().to_string();
@@ -302,11 +430,9 @@ where
             .collect::<Result<_, _>>()
             .map_err(std::io::Error::other)?;
         let _file_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_writes_allowed()?;
         {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
+            let mut file = open_private(&self.path, true)?;
             for line in &serialized {
                 writeln!(file, "{line}")?;
             }
@@ -335,15 +461,18 @@ where
     }
 
     pub fn delete(&self, id: &str) -> std::io::Result<bool> {
-        {
-            let mut guard = self.rows.write().unwrap_or_else(|e| e.into_inner());
-            if guard.remove(id).is_none() {
-                return Ok(false);
-            }
+        let _file_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_writes_allowed()?;
+        if self.get(id).is_none() {
+            return Ok(false);
         }
         let tombstone = serde_json::json!({ "id": id, "__deleted": true });
-        let _file_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
         append_line(&self.path, &tombstone.to_string())?;
+        self.rows
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        self.lines.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
 
@@ -354,36 +483,35 @@ where
         if ids.is_empty() {
             return Ok(0);
         }
-        let mut removed = 0usize;
-        let tombstones: Vec<String> = {
-            let mut guard = self.rows.write().unwrap_or_else(|e| e.into_inner());
-            ids.iter()
-                .filter_map(|id| {
-                    if guard.remove(id).is_some() {
-                        removed += 1;
-                        Some(serde_json::json!({ "id": id, "__deleted": true }).to_string())
-                    } else {
-                        None
-                    }
-                })
-                .collect()
+        let _file_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_writes_allowed()?;
+        let existing: std::collections::HashSet<&String> = {
+            let guard = self.rows.read().unwrap_or_else(|e| e.into_inner());
+            ids.iter().filter(|id| guard.contains_key(*id)).collect()
         };
-        if tombstones.is_empty() {
+        if existing.is_empty() {
             return Ok(0);
         }
-        let _file_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            for line in &tombstones {
-                writeln!(file, "{line}")?;
+            let mut file = open_private(&self.path, true)?;
+            for id in &existing {
+                writeln!(
+                    file,
+                    "{}",
+                    serde_json::json!({ "id": id, "__deleted": true })
+                )?;
             }
             file.flush()?;
-            let _ = file.sync_all();
+            file.sync_all()?;
         }
-        let lines = self.lines.fetch_add(tombstones.len(), Ordering::Relaxed) + tombstones.len();
+        {
+            let mut guard = self.rows.write().unwrap_or_else(|e| e.into_inner());
+            for id in &existing {
+                guard.remove(*id);
+            }
+        }
+        let removed = existing.len();
+        let lines = self.lines.fetch_add(removed, Ordering::Relaxed) + removed;
         let live = self.count();
         if lines > live * 3 + 500 {
             self.compact_locked();
@@ -395,13 +523,16 @@ where
     /// The automatic trigger inside `put`/`put_many` calls `compact_locked`
     /// directly, which reuses the caller-held `file_lock` without re-locking.
     fn compact_locked(&self) {
-        if !self.load_errors.is_empty() {
+        if !crate::vault::writes_allowed() || !self.load_errors().is_empty() {
             return;
         }
         let rows: Vec<T> = self.all();
-        let tmp = self.path.with_extension("compact");
+        let Some(parent) = self.path.parent() else {
+            return;
+        };
+        let tmp = parent.join(format!(".store-{}.compact", crate::util::new_id("s")));
         {
-            let Ok(mut file) = File::create(&tmp) else {
+            let Ok(mut file) = create_private_new(&tmp) else {
                 return;
             };
             for row in &rows {
@@ -414,13 +545,18 @@ where
                     return;
                 }
             }
-            let _ = file.flush();
-            let _ = file.sync_all();
+            if file.flush().and_then(|_| file.sync_all()).is_err() {
+                drop(file);
+                let _ = fs::remove_file(&tmp);
+                return;
+            }
         }
         // Safe now: file_lock blocks concurrent appends, so no writer holds the
         // target open and the rename cannot lose data on Windows.
         if fs::rename(&tmp, &self.path).is_ok() {
             self.lines.store(rows.len(), Ordering::Relaxed);
+        } else {
+            let _ = fs::remove_file(&tmp);
         }
     }
 }
@@ -428,18 +564,68 @@ where
 /// Append one JSONL line under the caller's `file_lock`, with an fsync so a
 /// power loss does not roll back the last account/draft change.
 fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = open_private(path, true)?;
     writeln!(file, "{line}")?;
     file.flush()?;
-    let _ = file.sync_all();
+    file.sync_all()?;
     Ok(())
+}
+
+fn ensure_writes_allowed() -> std::io::Result<()> {
+    if crate::vault::writes_allowed() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "本地保险库已锁定；无法写入邮箱数据",
+        ))
+    }
+}
+
+fn open_private(path: &Path, append: bool) -> std::io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.create(true).write(true);
+    if append {
+        options.append(true);
+    } else {
+        options.truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+fn create_private_new(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 pub struct Store {
     pub accounts: Jsonl<Account>,
     /// Records that could not be decoded are retained on disk and surfaced at
     /// startup instead of appearing to have been deleted.
-    pub account_load_errors: Vec<String>,
+    account_load_errors: RwLock<Vec<String>>,
     pub messages: Jsonl<Message>,
     pub drafts: Jsonl<Draft>,
     /// Queued "send later" messages. Only pending/failed rows live here; a
@@ -459,100 +645,14 @@ pub struct Store {
     pub bayes_meta: Jsonl<BayesMeta>,
 }
 
-#[cfg(all(test, windows))]
-mod secret_migration_tests {
-    use super::*;
-
-    #[test]
-    fn opening_legacy_accounts_rewrites_plaintext_secrets() {
-        let dir = std::env::temp_dir().join(format!(
-            "mailmuse-account-migration-{}-{}",
-            std::process::id(),
-            crate::util::now_ms()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("accounts.jsonl");
-        fs::write(
-            &path,
-            r#"{"id":"account-1","providerId":"custom","email":"user@example.com","password":"legacy-secret"}"#,
-        )
-        .unwrap();
-
-        let store = Store::open(&dir);
-        assert_eq!(
-            store.accounts.get("account-1").unwrap().password,
-            "legacy-secret"
-        );
-        let persisted = fs::read_to_string(&path).unwrap();
-        assert!(persisted.contains("__protected"));
-        assert!(!persisted.contains("legacy-secret"));
-
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn local_draft_records_are_encrypted_and_can_be_reopened() {
-        let dir = std::env::temp_dir().join(format!(
-            "mailmuse-draft-protection-{}-{}",
-            std::process::id(),
-            crate::util::now_ms()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("drafts.jsonl");
-        let drafts = Jsonl::<Draft>::open(&path);
-        drafts
-            .put(Draft {
-                id: "draft-1".into(),
-                body: "confidential draft body".into(),
-                ..Default::default()
-            })
-            .unwrap();
-        let persisted = fs::read_to_string(&path).unwrap();
-        assert!(persisted.contains("__protected"));
-        assert!(!persisted.contains("confidential draft body"));
-        let reopened = Jsonl::<Draft>::open(&path);
-        assert_eq!(
-            reopened.get("draft-1").unwrap().body,
-            "confidential draft body"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod unreadable_secret_tests {
-    use super::*;
-
-    #[test]
-    fn undecodable_account_secrets_are_reported_and_preserved_on_compaction() {
-        let dir = std::env::temp_dir().join(format!(
-            "mailmuse-account-decrypt-error-{}-{}",
-            std::process::id(),
-            crate::util::now_ms()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("accounts.jsonl");
-        let original = r#"{"id":"account-1","providerId":"custom","email":"user@example.com","password":"dpapi:v1:not-valid"}"#;
-        fs::write(&path, original).unwrap();
-
-        let store = Jsonl::<Account>::open(&path);
-        assert!(store.get("account-1").is_none());
-        assert_eq!(store.load_errors().len(), 1);
-        store.compact_now();
-        assert_eq!(fs::read_to_string(&path).unwrap(), original);
-
-        drop(store);
-        fs::remove_dir_all(dir).unwrap();
-    }
-}
-
 impl Store {
     pub fn open(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
         let _ = fs::create_dir_all(&dir);
+        let store = Self::empty(dir.clone());
+        store.reload();
         let accounts_path = dir.join("accounts.jsonl");
-        let accounts = Jsonl::open(&accounts_path);
-        let account_load_errors = accounts.load_errors().to_vec();
+        let account_load_errors = store.accounts.load_errors();
         let migrate_secrets = fs::read_to_string(&accounts_path)
             .ok()
             .is_some_and(|contents| {
@@ -562,20 +662,112 @@ impl Store {
                 })
             });
         if migrate_secrets && account_load_errors.is_empty() {
-            accounts.compact_now();
+            store.accounts.compact_now();
         }
+        store
+    }
+
+    pub fn empty(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
         Self {
-            accounts,
-            account_load_errors,
-            messages: Jsonl::open(dir.join("messages.jsonl")),
-            drafts: Jsonl::open(dir.join("drafts.jsonl")),
-            scheduled: Jsonl::open(dir.join("scheduled.jsonl")),
-            move_jobs: Jsonl::open(dir.join("move_jobs.jsonl")),
-            mailbox_state: Jsonl::open(dir.join("mailbox_state.jsonl")),
-            contacts: Jsonl::open(dir.join("contacts.jsonl")),
-            bayes_tokens: Jsonl::open(dir.join("bayes_tokens.jsonl")),
-            bayes_meta: Jsonl::open(dir.join("bayes_meta.jsonl")),
+            accounts: Jsonl::empty(dir.join("accounts.jsonl")),
+            account_load_errors: RwLock::new(Vec::new()),
+            messages: Jsonl::empty(dir.join("messages.jsonl")),
+            drafts: Jsonl::empty(dir.join("drafts.jsonl")),
+            scheduled: Jsonl::empty(dir.join("scheduled.jsonl")),
+            move_jobs: Jsonl::empty(dir.join("move_jobs.jsonl")),
+            mailbox_state: Jsonl::empty(dir.join("mailbox_state.jsonl")),
+            contacts: Jsonl::empty(dir.join("contacts.jsonl")),
+            bayes_tokens: Jsonl::empty(dir.join("bayes_tokens.jsonl")),
+            bayes_meta: Jsonl::empty(dir.join("bayes_meta.jsonl")),
         }
+    }
+
+    pub fn reload(&self) {
+        self.accounts.reload();
+        self.messages.reload();
+        self.drafts.reload();
+        self.scheduled.reload();
+        self.move_jobs.reload();
+        self.mailbox_state.reload();
+        self.contacts.reload();
+        self.bayes_tokens.reload();
+        self.bayes_meta.reload();
+        *self
+            .account_load_errors
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = self.accounts.load_errors();
+    }
+
+    pub fn clear_caches(&self) {
+        self.accounts.clear_cache();
+        self.messages.clear_cache();
+        self.drafts.clear_cache();
+        self.scheduled.clear_cache();
+        self.move_jobs.clear_cache();
+        self.mailbox_state.clear_cache();
+        self.contacts.clear_cache();
+        self.bayes_tokens.clear_cache();
+        self.bayes_meta.clear_cache();
+        self.account_load_errors
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub fn account_load_errors(&self) -> Vec<String> {
+        self.account_load_errors
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn data_load_error_count(&self) -> usize {
+        self.accounts.load_errors().len()
+            + self.messages.load_errors().len()
+            + self.drafts.load_errors().len()
+            + self.scheduled.load_errors().len()
+            + self.move_jobs.load_errors().len()
+            + self.mailbox_state.load_errors().len()
+            + self.contacts.load_errors().len()
+            + self.bayes_tokens.load_errors().len()
+            + self.bayes_meta.load_errors().len()
+    }
+
+    pub fn migrate_to_vault(&self) -> Result<(), String> {
+        self.validate_vault_migration()?;
+        self.accounts.migrate_to_vault()?;
+        self.messages.migrate_to_vault()?;
+        self.drafts.migrate_to_vault()?;
+        self.scheduled.migrate_to_vault()?;
+        self.move_jobs.migrate_to_vault()?;
+        self.mailbox_state.migrate_to_vault()?;
+        self.contacts.migrate_to_vault()?;
+        self.bayes_tokens.migrate_to_vault()?;
+        self.bayes_meta.migrate_to_vault()?;
+        Ok(())
+    }
+
+    pub fn validate_vault_migration(&self) -> Result<(), String> {
+        let tables = [
+            ("accounts", self.accounts.load_errors()),
+            ("messages", self.messages.load_errors()),
+            ("drafts", self.drafts.load_errors()),
+            ("scheduled", self.scheduled.load_errors()),
+            ("move jobs", self.move_jobs.load_errors()),
+            ("mailbox state", self.mailbox_state.load_errors()),
+            ("contacts", self.contacts.load_errors()),
+            ("Bayes tokens", self.bayes_tokens.load_errors()),
+            ("Bayes metadata", self.bayes_meta.load_errors()),
+        ];
+        for (name, errors) in tables {
+            if !errors.is_empty() {
+                return Err(format!(
+                    "{name} 中存在无法读取的数据，已停止加密迁移以保护原文件"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// One contact by address, ignoring case and surrounding spaces.
@@ -712,9 +904,7 @@ pub fn dedupe_messages(store: &Store, data_dir: &Path) -> usize {
     // server rejected MimeContent and generated a different Message-ID.
     let mut parent = (0..rows.len()).collect::<Vec<_>>();
     let mut representative: HashMap<(String, String), usize> = HashMap::new();
-    for index in 0..rows.len() {
-        let (id, account, mid, remote_id, _) = &rows[index];
-        let _ = id;
+    for (index, (_, account, mid, remote_id, _)) in rows.iter().enumerate() {
         let keys = [
             (!mid.is_empty()).then(|| (account.clone(), format!("mid:{mid}"))),
             (!remote_id.is_empty()).then(|| (account.clone(), format!("remote:{remote_id}"))),
@@ -775,4 +965,91 @@ fn find_root(parent: &mut [usize], mut index: usize) -> usize {
         index = next;
     }
     root
+}
+
+#[cfg(all(test, windows))]
+mod secret_migration_tests {
+    use super::*;
+
+    #[test]
+    fn opening_legacy_accounts_rewrites_plaintext_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "mailmuse-account-migration-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("accounts.jsonl");
+        fs::write(
+            &path,
+            r#"{"id":"account-1","providerId":"custom","email":"user@example.com","password":"legacy-secret"}"#,
+        )
+        .unwrap();
+
+        let store = Store::open(&dir);
+        assert_eq!(
+            store.accounts.get("account-1").unwrap().password,
+            "legacy-secret"
+        );
+        let persisted = fs::read_to_string(&path).unwrap();
+        assert!(persisted.contains("__protected"));
+        assert!(!persisted.contains("legacy-secret"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_draft_records_are_encrypted_and_can_be_reopened() {
+        let dir = std::env::temp_dir().join(format!(
+            "mailmuse-draft-protection-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drafts.jsonl");
+        let drafts = Jsonl::<Draft>::open(&path);
+        drafts
+            .put(Draft {
+                id: "draft-1".into(),
+                body: "confidential draft body".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let persisted = fs::read_to_string(&path).unwrap();
+        assert!(persisted.contains("__protected"));
+        assert!(!persisted.contains("confidential draft body"));
+        let reopened = Jsonl::<Draft>::open(&path);
+        assert_eq!(
+            reopened.get("draft-1").unwrap().body,
+            "confidential draft body"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod unreadable_secret_tests {
+    use super::*;
+
+    #[test]
+    fn undecodable_account_secrets_are_reported_and_preserved_on_compaction() {
+        let dir = std::env::temp_dir().join(format!(
+            "mailmuse-account-decrypt-error-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("accounts.jsonl");
+        let original = r#"{"id":"account-1","providerId":"custom","email":"user@example.com","password":"dpapi:v1:not-valid"}"#;
+        fs::write(&path, original).unwrap();
+
+        let store = Jsonl::<Account>::open(&path);
+        assert!(store.get("account-1").is_none());
+        assert_eq!(store.load_errors().len(), 1);
+        store.compact_now();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

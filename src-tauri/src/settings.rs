@@ -284,11 +284,9 @@ impl Default for ComposeSettings {
 /// proxy support connects directly — and Google's endpoints are unreachable
 /// directly from some networks, which used to look like a broken sign-in.
 ///
-/// The proxy password is echoed back to the UI verbatim: hiding it behind the
-/// `{configured, hint}` mask is exactly what broke the first proxy UI — the
-/// form round-trips the whole settings object on every save, so a masked value
-/// would silently wipe the saved password on an unrelated change. It lives in
-/// `settings.json` next to the OAuth secrets.
+/// The proxy password stays in the native settings store and is represented in
+/// the browser only by `{configured, hint}`. An empty incoming password keeps
+/// the saved value, while an explicit clear flag removes it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct NetworkSettings {
@@ -302,6 +300,9 @@ pub struct NetworkSettings {
     pub username: String,
     #[serde(with = "crate::secret")]
     pub password: String,
+    /// One-shot UI flag; never persisted or returned to the browser.
+    #[serde(default, skip_serializing)]
+    pub clear_password: bool,
     /// Legacy single-string form (v0.2.16–0.2.19). Newer settings leave it
     /// empty; [`SettingsStore::load`] migrates a non-empty one into the
     /// structured fields above, and `proxy::parse` still understands it for
@@ -319,6 +320,7 @@ impl Default for NetworkSettings {
             port: 0,
             username: String::new(),
             password: String::new(),
+            clear_password: false,
             proxy: String::new(),
         }
     }
@@ -348,6 +350,7 @@ pub struct SettingsStore {
     /// the application usable, but refuse writes so defaults cannot overwrite
     /// the user's encrypted values after a DPAPI failure or corrupt file.
     load_error: Option<String>,
+    locked: bool,
 }
 
 impl SettingsStore {
@@ -355,16 +358,20 @@ impl SettingsStore {
         let path = data_dir.join("settings.json");
         let (current, migrate_secrets, load_error) = match fs::read_to_string(&path) {
             Ok(raw) => {
-                let has_plaintext_secrets = serde_json::from_str::<Value>(&raw)
-                    .is_ok_and(|value| crate::secret::has_plaintext_secrets(&value));
-                match serde_json::from_str::<Settings>(&raw) {
+                let has_plaintext_secrets = if raw.contains("\"__vault\":\"mailmuse-v1\"") {
+                    false
+                } else {
+                    serde_json::from_str::<Value>(&raw)
+                        .is_ok_and(|value| crate::secret::has_plaintext_secrets(&value))
+                };
+                match decode_settings(&raw) {
                     Ok(settings) => (settings, has_plaintext_secrets, None),
                     Err(error) => {
                         crate::trace::log(&format!(
                             "settings | 读取失败，保留原文件且禁止覆盖: {error}"
                         ));
-                        let message = if raw.contains("dpapi:v1:") {
-                            "加密凭据解密失败；设置保存已锁定，以免覆盖原数据。请使用原 Windows 用户配置文件重新启动。"
+                        let message = if raw.contains("dpapi:v1:") || raw.contains("mailmuse-v1") {
+                            "加密设置无法解密；设置保存已锁定，以免覆盖原数据。请使用匹配的设备凭据或保险库密钥恢复。"
                         } else {
                             "设置文件无法安全读取；设置保存已锁定，以免覆盖原数据。请查看日志。"
                         };
@@ -392,6 +399,7 @@ impl SettingsStore {
             path,
             current: migrate_network(current),
             load_error,
+            locked: false,
         };
         if migrate_secrets {
             let _ = store.save(store.current.clone());
@@ -399,38 +407,109 @@ impl SettingsStore {
         store
     }
 
+    pub fn locked(data_dir: &Path) -> Self {
+        Self {
+            path: data_dir.join("settings.json"),
+            current: Settings::default(),
+            load_error: Some("本地保险库尚未解锁".into()),
+            locked: true,
+        }
+    }
+
+    pub fn reload(&mut self) {
+        if let Some(dir) = self.path.parent() {
+            *self = Self::load(dir);
+        }
+    }
+
+    pub fn clear_for_lock(&mut self) {
+        self.current = Settings::default();
+        self.load_error = Some("本地保险库已锁定".into());
+        self.locked = true;
+    }
+
+    pub fn is_vault_encrypted_on_disk(&self) -> bool {
+        fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|value| {
+                value
+                    .get("__vault")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .as_deref()
+            == Some("mailmuse-v1")
+    }
+
+    /// A crash in an older release could leave its fixed-name plaintext temp
+    /// file behind. Preserve its bytes but seal them before migration succeeds.
+    pub fn protect_legacy_temp(&self) -> Result<(), String> {
+        let path = self.path.with_extension("json.tmp");
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("无法检查旧设置临时文件：{error}")),
+        };
+        if !metadata.file_type().is_file() {
+            return Err("旧设置临时路径不是普通文件；已保留原路径".into());
+        }
+        let raw = fs::read(&path).map_err(|error| format!("无法读取旧设置临时文件：{error}"))?;
+        let existing = serde_json::from_slice::<Value>(&raw).ok();
+        if existing.as_ref().is_some_and(|value| {
+            matches!(
+                value.get("__vault").and_then(Value::as_str),
+                Some("mailmuse-v1" | "mailmuse-temp-v1")
+            )
+        }) {
+            return Ok(());
+        }
+        let encrypted = crate::vault::encrypt(&raw, b"MailMuse settings temp v1")?;
+        use base64::Engine;
+        let protected = serde_json::to_vec(&json!({
+            "__vault": "mailmuse-temp-v1",
+            "payload": base64::engine::general_purpose::STANDARD.encode(encrypted),
+        }))
+        .map_err(|error| error.to_string())?;
+        write_private_atomically(&path, &protected)
+            .map_err(|error| format!("无法安全替换旧设置临时文件：{error}"))
+    }
+
     pub fn get(&self) -> &Settings {
         &self.current
     }
 
     pub fn save(&mut self, incoming: Settings) -> std::io::Result<&Settings> {
+        if self.locked || !crate::vault::writes_allowed() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "本地保险库尚未解锁；无法保存设置",
+            ));
+        }
         if let Some(error) = &self.load_error {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 error.clone(),
             ));
         }
-        self.current = self.merged(incoming);
+        let next = self.merged(incoming);
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = self.path.with_extension("json.tmp");
-        // Write + fsync the temp file before the rename, so a crash between
-        // write and rename never leaves a half-written settings.json (the
-        // rename itself is atomic on both Windows and Unix).
-        {
-            use std::io::Write;
-            let mut file = fs::File::create(&tmp)?;
-            file.write_all(&serde_json::to_vec_pretty(&self.current)?)?;
-            file.flush()?;
-            let _ = file.sync_all();
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
-        fs::rename(&tmp, &self.path)?;
+        let plain = serde_json::to_vec_pretty(&next)?;
+        let persisted = if crate::vault::has_key() {
+            use base64::Engine;
+            let encrypted = crate::vault::encrypt(&plain, b"MailMuse settings v1")
+                .map_err(std::io::Error::other)?;
+            serde_json::to_vec(&json!({
+                "__vault": "mailmuse-v1",
+                "payload": base64::engine::general_purpose::STANDARD.encode(encrypted),
+            }))?
+        } else {
+            plain
+        };
+        write_private_atomically(&self.path, &persisted)?;
+        self.current = next;
         Ok(&self.current)
     }
 
@@ -496,6 +575,12 @@ impl SettingsStore {
         if next.oauth.microsoft_client_secret.is_empty() {
             next.oauth.microsoft_client_secret = old.oauth.microsoft_client_secret.clone();
         }
+        if next.network.clear_password {
+            next.network.password.clear();
+        } else if next.network.password.is_empty() {
+            next.network.password = old.network.password.clone();
+        }
+        next.network.clear_password = false;
         next
     }
 
@@ -553,16 +638,16 @@ impl SettingsStore {
                 "signature": s.compose.signature,
                 "formatBar": s.compose.format_bar,
             },
-            // Verbatim, password included: the settings form round-trips the
-            // whole object on every save, and a masked value here would wipe
-            // the saved password on an unrelated change (see the struct docs).
+            // The proxy password is kept out of the browser process. An empty
+            // incoming value means "preserve" in `merged`; the explicit
+            // clear flag handles intentional removal.
             "network": {
                 "mode": s.network.mode,
                 "protocol": s.network.protocol,
                 "host": s.network.host,
                 "port": s.network.port,
                 "username": s.network.username,
-                "password": s.network.password,
+                "password": secret_without_hint(&s.network.password),
             },
         })
     }
@@ -578,6 +663,57 @@ impl SettingsStore {
             .unwrap_or_default();
         (name, cfg)
     }
+}
+
+fn decode_settings(raw: &str) -> Result<Settings, String> {
+    let value: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
+    if value.get("__vault").and_then(Value::as_str) == Some("mailmuse-v1") {
+        use base64::Engine;
+        let payload = value
+            .get("payload")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "设置文件中的加密载荷缺失".to_string())?;
+        let encrypted = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .map_err(|_| "设置文件中的加密载荷格式无效".to_string())?;
+        let plain = crate::vault::decrypt(&encrypted, b"MailMuse settings v1")?;
+        serde_json::from_slice(&plain).map_err(|error| error.to_string())
+    } else {
+        serde_json::from_value(value).map_err(|error| error.to_string())
+    }
+}
+
+fn write_private_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".settings-{}.tmp", crate::util::new_id("s")));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Upgrade a v1 `network.proxy` string into the structured fields.
@@ -635,6 +771,13 @@ fn secret(value: &str) -> Value {
     json!({ "configured": !value.is_empty(), "hint": mask(value) })
 }
 
+fn secret_without_hint(value: &str) -> Value {
+    json!({
+        "configured": !value.is_empty(),
+        "hint": if value.is_empty() { Value::Null } else { json!("••••") },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,6 +797,7 @@ mod tests {
             path: PathBuf::from("unused.json"),
             current: Settings::default(),
             load_error: None,
+            locked: false,
         };
         assert!(!store.current.start_with_system);
         assert_eq!(store.public_view()["startWithSystem"], false);
@@ -728,6 +872,7 @@ mod tests {
             path: std::path::PathBuf::from("unused.json"),
             current: Settings::default(),
             load_error: None,
+            locked: false,
         };
         store.current.network = NetworkSettings {
             mode: "custom".into(),
@@ -736,6 +881,7 @@ mod tests {
             port: 7891,
             username: String::new(),
             password: "pw".into(),
+            clear_password: false,
             proxy: String::new(),
         };
         let view = store.public_view();
@@ -745,6 +891,34 @@ mod tests {
         assert_eq!(network["mode"], "custom");
         assert_eq!(network["host"], "127.0.0.1");
         assert_eq!(network["port"], 7891);
+        assert_eq!(network["password"]["configured"], true);
+        assert_ne!(network["password"], "pw");
+    }
+
+    #[test]
+    fn merged_network_settings_preserve_or_clear_saved_password_explicitly() {
+        let mut previous = Settings::default();
+        previous.network.password = "saved-proxy-secret".into();
+        let store = SettingsStore {
+            path: PathBuf::from("unused.json"),
+            current: previous,
+            load_error: None,
+            locked: false,
+        };
+        let incoming: Settings = serde_json::from_value(json!({
+            "network": { "mode": "custom", "host": "proxy.lan", "port": 8080 }
+        }))
+        .unwrap();
+        assert_eq!(
+            store.merged(incoming).network.password,
+            "saved-proxy-secret"
+        );
+
+        let clear: Settings = serde_json::from_value(json!({
+            "network": { "clearPassword": true }
+        }))
+        .unwrap();
+        assert!(store.merged(clear).network.password.is_empty());
     }
 
     #[test]
@@ -778,6 +952,7 @@ mod tests {
             path: PathBuf::from("unused.json"),
             current: previous,
             load_error: None,
+            locked: false,
         };
         let incoming: Settings = serde_json::from_value(json!({
             "ai": {
@@ -864,6 +1039,7 @@ mod tests {
             path: std::path::PathBuf::from("unused.json"),
             current,
             load_error: None,
+            locked: false,
         };
         assert_eq!(store.public_view()["sync"]["newMailSound"], false);
     }
