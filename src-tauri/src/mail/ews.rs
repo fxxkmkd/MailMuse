@@ -761,7 +761,7 @@ pub fn find_folder_body(name: &str) -> String {
 /// `<t:Folder>` elements of a `FindFolder` response, in document order.
 pub fn parse_folders(xml: &str) -> Vec<EwsFolder> {
     let mut reader = Reader::from_str(xml);
-    reader.trim_text(true);
+    reader.config_mut().trim_text(true);
     let mut buf: Vec<u8> = Vec::new();
     let mut out: Vec<EwsFolder> = Vec::new();
     let mut current: Option<EwsFolder> = None;
@@ -786,9 +786,12 @@ pub fn parse_folders(xml: &str) -> Vec<EwsFolder> {
                     folder.id = id;
                 }
             }
-            Ok(Event::Text(t)) if in_name => {
+            Ok(event @ (Event::Text(_) | Event::GeneralRef(_))) if in_name => {
                 if let Some(folder) = current.as_mut() {
-                    folder.name = t.unescape().unwrap_or_default().trim().to_string();
+                    folder.name = crate::util::xml_event_text(event)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
                 }
             }
             Ok(Event::End(e)) => match local_name_end(&e).as_str() {
@@ -1124,7 +1127,7 @@ fn envelope_end(buffer: &[u8]) -> Option<usize> {
 /// a subject line containing "NewMailEvent" cannot trigger a sync.
 pub fn parse_stream_batch(xml: &str) -> StreamBatch {
     let mut reader = Reader::from_str(xml);
-    reader.trim_text(true);
+    reader.config_mut().trim_text(true);
     let mut buf: Vec<u8> = Vec::new();
     let mut batch = StreamBatch::default();
     let mut field: Option<String> = None;
@@ -1146,9 +1149,9 @@ pub fn parse_stream_batch(xml: &str) -> StreamBatch {
                     batch.events.push(name);
                 }
             }
-            Ok(Event::Text(t)) => {
+            Ok(event @ (Event::Text(_) | Event::GeneralRef(_))) => {
                 if field.is_some() {
-                    text_buf.push_str(&t.unescape().unwrap_or_default());
+                    text_buf.push_str(&crate::util::xml_event_text(event).unwrap_or_default());
                 }
             }
             Ok(Event::End(e)) => {
@@ -1219,17 +1222,20 @@ fn cookie_pair(header: &str) -> Option<String> {
 /* ------------------------------------------------------------------ parsing */
 
 fn local_name(e: &quick_xml::events::BytesStart<'_>) -> String {
-    String::from_utf8_lossy(e.name().local_name().as_ref()).to_string()
+    String::from_utf8_lossy(e.local_name().as_ref()).to_string()
 }
 
 fn local_name_end(e: &quick_xml::events::BytesEnd<'_>) -> String {
-    String::from_utf8_lossy(e.name().local_name().as_ref()).to_string()
+    String::from_utf8_lossy(e.local_name().as_ref()).to_string()
 }
 
 fn attr(e: &quick_xml::events::BytesStart<'_>, want: &str) -> Option<String> {
     for a in e.attributes().flatten() {
         if String::from_utf8_lossy(a.key.local_name().as_ref()) == want {
-            return a.unescape_value().ok().map(|v| v.to_string());
+            let value = std::str::from_utf8(a.value.as_ref()).ok()?;
+            return quick_xml::escape::unescape(value)
+                .ok()
+                .map(|v| v.to_string());
         }
     }
     None
@@ -1247,7 +1253,7 @@ fn read_item_id(e: &quick_xml::events::BytesStart<'_>, item: &mut EwsItem) {
 
 fn parse_find_items(xml: &str) -> Vec<EwsItem> {
     let mut reader = Reader::from_str(xml);
-    reader.trim_text(true);
+    reader.config_mut().trim_text(true);
     let mut buf: Vec<u8> = Vec::new();
     let mut items: Vec<EwsItem> = Vec::new();
     let mut current: Option<EwsItem> = None;
@@ -1278,9 +1284,9 @@ fn parse_find_items(xml: &str) -> Vec<EwsItem> {
                     }
                 }
             }
-            Ok(Event::Text(t)) => {
+            Ok(event @ (Event::Text(_) | Event::GeneralRef(_))) => {
                 if let (Some(item), Some(f)) = (current.as_mut(), field.as_deref()) {
-                    let text = t.unescape().unwrap_or_default().to_string();
+                    let text = crate::util::xml_event_text(event).unwrap_or_default();
                     match f {
                         "Subject" => item.subject = text,
                         "DateTimeReceived" => item.date = normalize_datetime(&text),
@@ -1324,7 +1330,7 @@ fn parse_find_items(xml: &str) -> Vec<EwsItem> {
 
 fn parse_get_items(xml: &str) -> Vec<EwsItem> {
     let mut reader = Reader::from_str(xml);
-    reader.trim_text(false);
+    reader.config_mut().trim_text(false);
     let mut buf: Vec<u8> = Vec::new();
     let mut items: Vec<EwsItem> = Vec::new();
     let mut current: Option<EwsItem> = None;
@@ -1372,9 +1378,9 @@ fn parse_get_items(xml: &str) -> Vec<EwsItem> {
                     }
                 }
             }
-            Ok(Event::Text(t)) => {
+            Ok(event @ (Event::Text(_) | Event::GeneralRef(_))) => {
                 if let (Some(item), Some(f)) = (current.as_mut(), field.as_deref()) {
-                    let text = t.unescape().unwrap_or_default().to_string();
+                    let text = crate::util::xml_event_text(event).unwrap_or_default();
                     match f {
                         "Subject" => item.subject = text,
                         "DateTimeReceived" => item.date = normalize_datetime(&text),
@@ -1465,7 +1471,7 @@ struct ResponseMessage {
 /// error entry carries no `ItemId` — so callers pair by index, not by id.
 fn parse_response_messages(xml: &str) -> Vec<ResponseMessage> {
     let mut reader = Reader::from_str(xml);
-    reader.trim_text(true);
+    reader.config_mut().trim_text(true);
     let mut buf: Vec<u8> = Vec::new();
     let mut out: Vec<ResponseMessage> = Vec::new();
     let mut current: Option<ResponseMessage> = None;
@@ -1504,9 +1510,9 @@ fn parse_response_messages(xml: &str) -> Vec<ResponseMessage> {
                     }
                 }
             }
-            Ok(Event::Text(t)) => {
+            Ok(event @ (Event::Text(_) | Event::GeneralRef(_))) => {
                 if let Some(f) = field.as_deref() {
-                    let text = t.unescape().unwrap_or_default().to_string();
+                    let text = crate::util::xml_event_text(event).unwrap_or_default();
                     match f {
                         "ResponseCode" => code.push_str(text.trim()),
                         "MessageText" => message.push_str(text.trim()),
@@ -1557,11 +1563,8 @@ fn parse_sent_ref(xml: &str) -> Result<SentRef, String> {
 }
 
 fn normalize_datetime(raw: &str) -> String {
-    chrono::DateTime::parse_from_rfc3339(raw)
-        .map(|d| {
-            d.with_timezone(&chrono::Utc)
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-        })
+    time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+        .map(crate::util::format_utc)
         .unwrap_or_else(|_| now_iso())
 }
 
@@ -1586,14 +1589,17 @@ fn fault_message(xml: &str) -> Option<String> {
 /// dump. Matching on the *local* name fixes that for every prefix a server picks.
 fn first_tag_text(xml: &str, tag: &str) -> Option<String> {
     let mut reader = Reader::from_str(xml);
-    reader.trim_text(true);
+    reader.config_mut().trim_text(true);
     let mut buf: Vec<u8> = Vec::new();
     let mut want = false;
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) if local_name(&e) == tag => want = true,
-            Ok(Event::Text(t)) if want => {
-                let text = t.unescape().unwrap_or_default().trim().to_string();
+            Ok(event @ (Event::Text(_) | Event::GeneralRef(_))) if want => {
+                let text = crate::util::xml_event_text(event)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
                 if !text.is_empty() {
                     return Some(text);
                 }

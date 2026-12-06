@@ -15,8 +15,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use serde_json::json;
+use time::OffsetDateTime;
 
 use crate::api::{deliver, SendRequest};
 use crate::state::AppState;
@@ -57,8 +57,8 @@ async fn tick(state: &Arc<AppState>) -> Option<Duration> {
     if !state.vault.is_unlocked() {
         return Some(MAX_TICK);
     }
-    let now = Utc::now();
-    let mut next: Option<DateTime<Utc>> = None;
+    let now = OffsetDateTime::now_utc();
+    let mut next: Option<OffsetDateTime> = None;
 
     // A prior process may have exited after marking a message as sending but
     // before recording the SMTP/EWS result. Never resend it automatically: the
@@ -89,8 +89,11 @@ async fn tick(state: &Arc<AppState>) -> Option<Duration> {
         if job.status != "pending" {
             continue;
         }
-        let at = match DateTime::parse_from_rfc3339(&job.send_at) {
-            Ok(at) => at.with_timezone(&Utc),
+        let at = match OffsetDateTime::parse(
+            &job.send_at,
+            &time::format_description::well_known::Rfc3339,
+        ) {
+            Ok(at) => at.to_offset(time::UtcOffset::UTC),
             Err(_) => {
                 // Unparsable timestamp: it can never be delivered.
                 let _ = state.store.scheduled.delete(&job.id);
@@ -113,15 +116,18 @@ async fn tick(state: &Arc<AppState>) -> Option<Duration> {
             if current.status != "pending" {
                 continue;
             }
-            let current_at = match DateTime::parse_from_rfc3339(&current.send_at) {
-                Ok(at) => at.with_timezone(&Utc),
+            let current_at = match OffsetDateTime::parse(
+                &current.send_at,
+                &time::format_description::well_known::Rfc3339,
+            ) {
+                Ok(at) => at.to_offset(time::UtcOffset::UTC),
                 Err(_) => {
                     let _ = state.store.scheduled.delete(&current.id);
                     continue;
                 }
             };
-            if current_at > Utc::now() {
-                next = Some(next.map_or(current_at, |old: DateTime<Utc>| old.min(current_at)));
+            if current_at > OffsetDateTime::now_utc() {
+                next = Some(next.map_or(current_at, |old: OffsetDateTime| old.min(current_at)));
                 continue;
             }
             current.status = "sending".into();
@@ -183,5 +189,5 @@ async fn tick(state: &Arc<AppState>) -> Option<Duration> {
         }
     }
 
-    next.map(|at| (at - now).to_std().unwrap_or(MAX_TICK))
+    next.map(|at| Duration::from_secs((at - now).whole_seconds().max(0) as u64).min(MAX_TICK))
 }

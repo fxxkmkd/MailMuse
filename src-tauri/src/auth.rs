@@ -296,6 +296,10 @@ pub fn build_auth_request(
         ("response_type".into(), "code".into()),
         ("scope".into(), client.scopes.join(" ")),
         ("state".into(), state.clone()),
+        // Reuse the high-entropy, one-shot state as the OIDC nonce. It is
+        // retained only in the in-flight handshake and checked against the
+        // signed ID token before its claims can identify an account.
+        ("nonce".into(), state.clone()),
         ("code_challenge".into(), challenge),
         ("code_challenge_method".into(), "S256".into()),
     ];
@@ -337,11 +341,12 @@ pub async fn exchange_code(
     code: &str,
     verifier: &str,
     redirect_uri: &str,
+    expected_nonce: &str,
 ) -> Result<(OauthTokens, Option<Value>), String> {
     let client = client_for(key).ok_or("不支持的 OAuth 提供方")?;
     let cred = credentials(key);
     let mut form: HashMap<&str, String> = HashMap::new();
-    form.insert("client_id", cred.id);
+    form.insert("client_id", cred.id.clone());
     form.insert("code", code.to_string());
     form.insert("code_verifier", verifier.to_string());
     form.insert("redirect_uri", redirect_uri.to_string());
@@ -369,14 +374,18 @@ pub async fn exchange_code(
     let token: TokenResponse =
         serde_json::from_str(&body).map_err(|e| format!("令牌响应无法解析: {e}"))?;
 
-    let profile = token.id_token.as_deref().and_then(decode_id_token);
+    let id_token = token
+        .id_token
+        .as_deref()
+        .ok_or_else(|| "OAuth 响应未提供身份令牌，无法验证账号身份".to_string())?;
+    let profile = verify_id_token(http, key, &cred.id, expected_nonce, id_token).await?;
     let tokens = OauthTokens {
         access_token: token.access_token,
         refresh_token: token.refresh_token,
         expires_at: now_ms() + (token.expires_in.unwrap_or(3600) - 60) * 1000,
         scope: token.scope.unwrap_or_default(),
     };
-    Ok((tokens, profile))
+    Ok((tokens, Some(profile)))
 }
 
 pub async fn refresh(
@@ -417,13 +426,200 @@ pub async fn refresh(
     })
 }
 
-/// Decode a JWT payload (no signature check) to learn who just signed in.
-pub fn decode_id_token(id_token: &str) -> Option<Value> {
-    let payload = id_token.split('.').nth(1)?;
+async fn verify_id_token(
+    http: &reqwest::Client,
+    provider: &str,
+    client_id: &str,
+    expected_nonce: &str,
+    id_token: &str,
+) -> Result<Value, String> {
+    let mut segments = id_token.split('.');
+    let encoded_header = segments.next().ok_or("身份令牌格式无效")?;
+    let encoded_claims = segments.next().ok_or("身份令牌格式无效")?;
+    let encoded_signature = segments.next().ok_or("身份令牌格式无效")?;
+    if segments.next().is_some() {
+        return Err("身份令牌格式无效".into());
+    }
+    let header = decode_jwt_segment(encoded_header)?;
+    let claims = decode_jwt_segment(encoded_claims)?;
+    if header.get("alg").and_then(Value::as_str) != Some("RS256")
+        || header.get("crit").is_some()
+        || header.get("b64").and_then(Value::as_bool) == Some(false)
+    {
+        return Err("身份令牌签名算法无效".into());
+    }
+    let kid = header
+        .get("kid")
+        .and_then(Value::as_str)
+        .ok_or("身份令牌缺少签名密钥标识")?;
+    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded_signature)
+        .map_err(|_| "身份令牌签名格式无效")?;
+
+    let jwks_url = match provider {
+        "google" => "https://www.googleapis.com/oauth2/v3/certs",
+        "microsoft" => "https://login.microsoftonline.com/common/discovery/v2.0/keys",
+        _ => return Err("不支持的身份令牌签发方".into()),
+    };
+    let jwks = http
+        .get(jwks_url)
+        .send()
+        .await
+        .map_err(|_| "无法获取身份服务的签名密钥".to_string())?
+        .error_for_status()
+        .map_err(|_| "身份服务签名密钥请求失败".to_string())?
+        .json::<Value>()
+        .await
+        .map_err(|_| "身份服务签名密钥响应无效".to_string())?;
+    let keys = jwks
+        .get("keys")
+        .and_then(Value::as_array)
+        .ok_or("身份服务未返回签名密钥")?;
+    let jwk = keys
+        .iter()
+        .find(|key| key.get("kid").and_then(Value::as_str) == Some(kid))
+        .ok_or("身份令牌的签名密钥未被身份服务认可")?;
+    if jwk.get("kty").and_then(Value::as_str) != Some("RSA")
+        || jwk
+            .get("use")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value != "sig")
+        || jwk
+            .get("alg")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value != "RS256")
+    {
+        return Err("身份令牌签名密钥类型无效".into());
+    }
+    let modulus = jwk
+        .get("n")
+        .and_then(Value::as_str)
+        .ok_or("身份令牌签名密钥无效")?;
+    let exponent = jwk
+        .get("e")
+        .and_then(Value::as_str)
+        .ok_or("身份令牌签名密钥无效")?;
+    let modulus = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(modulus)
+        .map_err(|_| "身份令牌签名密钥无效")?;
+    let exponent = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(exponent)
+        .map_err(|_| "身份令牌签名密钥无效")?;
+    let signing_input = format!("{encoded_header}.{encoded_claims}");
+    ring::signature::RsaPublicKeyComponents {
+        n: &modulus,
+        e: &exponent,
+    }
+    .verify(
+        &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+        signing_input.as_bytes(),
+        &signature,
+    )
+    .map_err(|_| "身份令牌签名验证失败".to_string())?;
+
+    validate_id_token_claims(provider, client_id, expected_nonce, &claims)?;
+    Ok(claims)
+}
+
+fn decode_jwt_segment(segment: &str) -> Result<Value, String> {
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .ok()?;
-    serde_json::from_slice(&decoded).ok()
+        .decode(segment)
+        .map_err(|_| "身份令牌格式无效".to_string())?;
+    serde_json::from_slice(&decoded).map_err(|_| "身份令牌内容无效".to_string())
+}
+
+fn validate_id_token_claims(
+    provider: &str,
+    client_id: &str,
+    expected_nonce: &str,
+    claims: &Value,
+) -> Result<(), String> {
+    let issuer = claims
+        .get("iss")
+        .and_then(Value::as_str)
+        .ok_or("身份令牌缺少签发方")?;
+    match provider {
+        "google" if issuer != "https://accounts.google.com" && issuer != "accounts.google.com" => {
+            return Err("身份令牌签发方不匹配".into());
+        }
+        "microsoft" => {
+            let tenant = claims
+                .get("tid")
+                .and_then(Value::as_str)
+                .ok_or("身份令牌缺少租户标识")?;
+            if tenant.is_empty()
+                || issuer != format!("https://login.microsoftonline.com/{tenant}/v2.0")
+            {
+                return Err("身份令牌签发方不匹配".into());
+            }
+        }
+        "google" => {}
+        _ => return Err("不支持的身份令牌签发方".into()),
+    }
+
+    let audience = claims.get("aud");
+    let audience_matches = match audience {
+        Some(Value::String(audience)) => audience == client_id,
+        Some(Value::Array(audiences)) => audiences
+            .iter()
+            .any(|value| value.as_str() == Some(client_id)),
+        _ => false,
+    };
+    let multiple_audiences = audience
+        .and_then(Value::as_array)
+        .is_some_and(|audiences| audiences.len() > 1);
+    let authorized_party_matches = claims.get("azp").map_or(true, |authorized_party| {
+        authorized_party.as_str() == Some(client_id)
+    });
+    if !audience_matches
+        || (multiple_audiences && claims.get("azp").and_then(Value::as_str).is_none())
+        || !authorized_party_matches
+    {
+        return Err("身份令牌接收方不匹配".into());
+    }
+    if claims.get("nonce").and_then(Value::as_str) != Some(expected_nonce) {
+        return Err("身份令牌 nonce 与当前登录请求不匹配".into());
+    }
+
+    let now = crate::util::now_ms() / 1000;
+    let expires = claims
+        .get("exp")
+        .and_then(Value::as_i64)
+        .ok_or("身份令牌缺少有效期")?;
+    let issued = claims
+        .get("iat")
+        .and_then(Value::as_i64)
+        .ok_or("身份令牌缺少签发时间")?;
+    if expires <= now || issued > now + 300 {
+        return Err("身份令牌已过期或尚未生效".into());
+    }
+    if claims
+        .get("nbf")
+        .and_then(Value::as_i64)
+        .is_some_and(|not_before| not_before > now + 300)
+    {
+        return Err("身份令牌尚未生效".into());
+    }
+    if claims
+        .get("sub")
+        .and_then(Value::as_str)
+        .map_or(true, str::is_empty)
+    {
+        return Err("身份令牌缺少用户标识".into());
+    }
+
+    let email = claims
+        .get("email")
+        .and_then(Value::as_str)
+        .or_else(|| claims.get("preferred_username").and_then(Value::as_str))
+        .or_else(|| claims.get("upn").and_then(Value::as_str));
+    if email.map_or(true, str::is_empty) {
+        return Err("OAuth 未返回邮箱地址，无法创建账号".into());
+    }
+    if provider == "google" && claims.get("email_verified") != Some(&Value::Bool(true)) {
+        return Err("Google 未验证该邮箱地址，无法创建账号".into());
+    }
+    Ok(())
 }
 
 /// A random alphanumeric string of `len` characters (A–Z, a–z, 0–9).
@@ -523,6 +719,7 @@ mod tests {
             .url
             .contains("redirect_uri=http%3A%2F%2Flocalhost%3A4567%2Fcallback"));
         assert!(request.url.contains("code_challenge_method=S256"));
+        assert!(request.url.contains(&format!("nonce={}", request.state)));
     }
 
     /// v0.2.19's field report: with `prompt=consent` on the v2 endpoint, Google
@@ -560,6 +757,75 @@ mod tests {
         ] {
             assert!(MICROSOFT.scopes.contains(&scope), "missing {scope}");
         }
+    }
+
+    fn google_claims() -> Value {
+        let now = crate::util::now_ms() / 1000;
+        json!({
+            "iss": "https://accounts.google.com",
+            "aud": "test-client-id",
+            "sub": "subject-123",
+            "email": "person@example.com",
+            "email_verified": true,
+            "nonce": "expected-nonce",
+            "iat": now,
+            "exp": now + 3600,
+        })
+    }
+
+    #[test]
+    fn id_token_claims_require_trusted_issuer_audience_nonce_and_verified_email() {
+        let claims = google_claims();
+        assert!(
+            validate_id_token_claims("google", "test-client-id", "expected-nonce", &claims).is_ok()
+        );
+
+        let mut wrong_audience = claims.clone();
+        wrong_audience["aud"] = json!("attacker-client-id");
+        assert!(validate_id_token_claims(
+            "google",
+            "test-client-id",
+            "expected-nonce",
+            &wrong_audience
+        )
+        .is_err());
+
+        let mut wrong_nonce = claims.clone();
+        wrong_nonce["nonce"] = json!("another-login");
+        assert!(validate_id_token_claims(
+            "google",
+            "test-client-id",
+            "expected-nonce",
+            &wrong_nonce
+        )
+        .is_err());
+
+        let mut unverified_email = claims.clone();
+        unverified_email["email_verified"] = json!(false);
+        assert!(validate_id_token_claims(
+            "google",
+            "test-client-id",
+            "expected-nonce",
+            &unverified_email
+        )
+        .is_err());
+
+        let mut expired = claims.clone();
+        expired["exp"] = json!(crate::util::now_ms() / 1000 - 1);
+        assert!(
+            validate_id_token_claims("google", "test-client-id", "expected-nonce", &expired)
+                .is_err()
+        );
+
+        let mut wrong_issuer = claims;
+        wrong_issuer["iss"] = json!("https://attacker.example");
+        assert!(validate_id_token_claims(
+            "google",
+            "test-client-id",
+            "expected-nonce",
+            &wrong_issuer
+        )
+        .is_err());
     }
 
     #[test]

@@ -2517,6 +2517,8 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
 .vault-card h1 { margin: 0; font-size: 21px; }
 .vault-lead { margin: 9px 0 20px; color: var(--muted); font-size: 13px; line-height: 1.6; }
 .vault-card form { display: grid; gap: 12px; }
+  .vault-language-picker { display: grid; gap: 10px; margin-top: 20px; }
+  .vault-language-picker .btn-secondary { min-height: 44px; justify-content: center; }
 .vault-card [hidden], #security-password-fields[hidden] { display: none !important; }
 .vault-card label { display: grid; gap: 6px; font-size: 12px; font-weight: 600; }
 .vault-card select, .vault-card input {

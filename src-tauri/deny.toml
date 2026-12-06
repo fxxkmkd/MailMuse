@@ -1,0 +1,44 @@
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+unmaintained = "workspace"
+yanked = "deny"
+ignore = [
+  { id = "RUSTSEC-2026-0194", reason = "Only affects quick-xml 0.38.4, used transitively by Tauri's plist parser for local app metadata; MailMuse's EWS parser uses fixed quick-xml 0.41.0. Reassess when Tauri updates plist." },
+  { id = "RUSTSEC-2026-0195", reason = "Only affects quick-xml 0.38.4, used transitively by Tauri's plist parser for local app metadata; MailMuse's EWS parser uses fixed quick-xml 0.41.0 and does not use NsReader. Reassess when Tauri updates plist." },
+  { id = "RUSTSEC-2026-0009", reason = "MailMuse parses untrusted RFC 2822 message Date headers only after limiting input to 256 bytes; the stack-exhaustion vector requires deeply nested comments and is blocked by this bound." },
+]
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MIT-0",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "warn"
+allow-workspace = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

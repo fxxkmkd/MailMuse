@@ -125,12 +125,13 @@ pub fn parse(raw: &[u8]) -> Parsed {
     };
 
     let date_raw = header("Date");
-    let date = chrono::DateTime::parse_from_rfc2822(&date_raw)
-        .map(|d| {
-            d.with_timezone(&chrono::Utc)
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-        })
-        .unwrap_or_else(|_| crate::util::now_iso());
+    let date = if date_raw.len() <= 256 {
+        time::OffsetDateTime::parse(&date_raw, &time::format_description::well_known::Rfc2822)
+            .map(crate::util::format_utc)
+            .unwrap_or_else(|_| crate::util::now_iso())
+    } else {
+        crate::util::now_iso()
+    };
 
     let message_id = header("Message-ID").trim().to_string();
     let in_reply_to = {
@@ -675,7 +676,7 @@ fn render_inner(outgoing: &Outgoing, include_bcc: bool, message_id: Option<&str>
         "Subject: {}",
         encode_header_value(&outgoing.subject)
     ));
-    headers.push(format!("Date: {}", chrono::Local::now().to_rfc2822()));
+    headers.push(format!("Date: {}", crate::util::now_rfc2822()));
     headers.push(format!(
         "Message-ID: <{}>",
         message_id

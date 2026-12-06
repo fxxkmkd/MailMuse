@@ -669,7 +669,7 @@ fn urlencode(value: &str) -> String {
 /// name so both the namespaced ISPDB flavour and the plain autoconfig one work.
 fn parse_autoconfig(xml: &str) -> Vec<Server> {
     let mut reader = Reader::from_str(xml);
-    reader.trim_text(true);
+    reader.config_mut().trim_text(true);
 
     #[derive(Default)]
     struct Pending {
@@ -689,7 +689,7 @@ fn parse_autoconfig(xml: &str) -> Vec<Server> {
         match reader.read_event_into(&mut buf) {
             // `local_name` lowercases, so the CamelCase elements of the schema
             // (`incomingServer`, `socketType`) arrive here flattened.
-            Ok(Event::Start(event)) => match local_name(event.name().as_ref()).as_str() {
+            Ok(Event::Start(event)) => match local_name(event.local_name().as_ref()).as_str() {
                 "incomingserver" | "outgoingserver" => {
                     let kind = attr(&event, "type")
                         .unwrap_or_default()
@@ -705,12 +705,12 @@ fn parse_autoconfig(xml: &str) -> Vec<Server> {
                 }
                 _ => {}
             },
-            Ok(Event::Text(text)) => {
+            Ok(event @ (Event::Text(_) | Event::GeneralRef(_))) => {
                 if let Some(pending) = current.as_mut() {
-                    let value = text
-                        .unescape()
-                        .map(|v| v.trim().to_string())
-                        .unwrap_or_default();
+                    let value = crate::util::xml_event_text(event)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
                     match field.as_str() {
                         "hostname" => pending.host = value,
                         "port" => pending.port = value.parse().unwrap_or(0),
@@ -721,7 +721,7 @@ fn parse_autoconfig(xml: &str) -> Vec<Server> {
                 }
             }
             Ok(Event::End(event)) => {
-                let name = local_name(event.name().as_ref());
+                let name = local_name(event.local_name().as_ref());
                 if name == "incomingserver" || name == "outgoingserver" {
                     if let Some(pending) = current.take() {
                         if let Some(protocol) = protocol_for_kind(&pending.kind) {
@@ -760,7 +760,10 @@ fn local_name(raw: &[u8]) -> String {
 fn attr(event: &quick_xml::events::BytesStart<'_>, want: &str) -> Option<String> {
     for attribute in event.attributes().flatten() {
         if local_name(attribute.key.as_ref()) == want {
-            return attribute.unescape_value().ok().map(|v| v.to_string());
+            let value = std::str::from_utf8(attribute.value.as_ref()).ok()?;
+            return quick_xml::escape::unescape(value)
+                .ok()
+                .map(|v| v.to_string());
         }
     }
     None
@@ -1115,19 +1118,19 @@ async fn ews_autodiscover(
 /// Autodiscover response.
 fn parse_ews_url(xml: &str) -> Option<String> {
     let mut reader = Reader::from_str(xml);
-    reader.trim_text(true);
+    reader.config_mut().trim_text(true);
     let mut inside = false;
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(event)) => {
-                inside = local_name(event.name().as_ref()) == "ewsurl";
+                inside = local_name(event.local_name().as_ref()) == "ewsurl";
             }
-            Ok(Event::Text(text)) if inside => {
-                let value = text
-                    .unescape()
-                    .map(|v| v.trim().to_string())
-                    .unwrap_or_default();
+            Ok(event @ (Event::Text(_) | Event::GeneralRef(_))) if inside => {
+                let value = crate::util::xml_event_text(event)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
                 if value.starts_with("http") {
                     return Some(value);
                 }

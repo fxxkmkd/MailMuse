@@ -477,6 +477,7 @@ pub async fn oauth_complete_manual(
         &code,
         &pending.verifier,
         &pending.redirect_uri,
+        &pending.state,
     )
     .await
     {
@@ -754,6 +755,7 @@ async fn run_oauth_callback(
                                     &code,
                                     &pending.verifier,
                                     &pending.redirect_uri,
+                                    &pending.state,
                                 )
                                 .await
                             }
@@ -776,8 +778,8 @@ async fn run_oauth_callback(
                         _ => "loopback",
                     },
                     match &result {
-                        Ok(email) => format!("ok {email}"),
-                        Err(err) => format!("FAILED: {err}"),
+                        Ok(_) => "ok".to_string(),
+                        Err(_) => "failed".to_string(),
                     }
                 ));
                 if pending.owner() != Some(SignInPath::Manual) {
@@ -1211,17 +1213,10 @@ where
 
     let mut callback = parse_request_target(target);
     crate::trace::log(&format!(
-        "conn | {} {} code={} state={}",
+        "conn | {} {} callback_received={}",
         method,
         callback.path,
-        callback
-            .code
-            .as_deref()
-            .map_or_else(|| "none".to_string(), crate::trace::peek),
-        callback
-            .state
-            .as_deref()
-            .map_or_else(|| "none".to_string(), crate::trace::peek),
+        callback.carries_result(),
     ));
 
     // `/favicon.ico`, the other provider's path, `GET / HTTP/1.1` on Google's
@@ -1434,35 +1429,40 @@ async fn finish_sign_in(
     code: &str,
     verifier: &str,
     redirect_uri: &str,
+    nonce: &str,
 ) -> Result<String, String> {
-    crate::trace::log(&format!(
-        "exchange | provider={} code={}",
+    crate::trace::log(&format!("exchange | provider={} started", provider));
+    let (tokens, profile) = match auth::exchange_code(
+        &state.http_sensitive(),
         provider,
-        crate::trace::peek(code)
-    ));
-    let (tokens, profile) =
-        match auth::exchange_code(&state.http(), provider, code, verifier, redirect_uri).await {
-            Ok(result) => {
-                crate::trace::log(&format!(
-                    "exchange | ok scope={} refresh_token={}",
-                    tokens_scope_hint(&result.0),
-                    result
-                        .0
-                        .refresh_token
-                        .as_deref()
-                        .map_or("none", |_| "present")
-                ));
+        code,
+        verifier,
+        redirect_uri,
+        nonce,
+    )
+    .await
+    {
+        Ok(result) => {
+            crate::trace::log(&format!(
+                "exchange | ok scope={} refresh_token={}",
+                tokens_scope_hint(&result.0),
                 result
-            }
-            Err(err) => {
-                crate::trace::log(&format!("exchange | FAILED: {err}"));
-                return Err(err);
-            }
-        };
+                    .0
+                    .refresh_token
+                    .as_deref()
+                    .map_or("none", |_| "present")
+            ));
+            result
+        }
+        Err(err) => {
+            crate::trace::log("exchange | failed");
+            return Err(err);
+        }
+    };
     ensure_mail_scope(provider, &tokens)?;
     let account =
         accounts::upsert_oauth_account(state, provider, tokens, profile, None).map_err(|e| {
-            crate::trace::log(&format!("account | upsert FAILED: {}", e.message));
+            crate::trace::log("account | OAuth account storage failed");
             e.message
         })?;
     crate::trace::log("account | OAuth account stored");
@@ -1939,14 +1939,11 @@ pub async fn list_threads(
         list = matched;
 
         if list.is_empty() {
-            let (semantic_enabled, redact) = {
+            let semantic_enabled = {
                 let guard = state.settings.read().unwrap_or_else(|e| e.into_inner());
-                (
-                    guard.get().ai.features.semantic_search,
-                    guard.get().ai.features.redact_pii,
-                )
+                guard.get().ai.features.semantic_search
             };
-            if semantic_enabled && !redact {
+            if semantic_enabled && has_ai_mail_content_consent(&state) {
                 let candidates: Vec<Message> = snapshot
                     .iter()
                     .take(80)
@@ -2021,6 +2018,7 @@ pub async fn list_threads(
         "inboxUnread": inbox_unread,
         "mode": mode,
         "answer": answer,
+        "aiConsentRequired": !has_ai_mail_content_consent(&state),
         "elapsedMs": started.elapsed().as_millis(),
     }))
 }
@@ -2046,6 +2044,7 @@ pub async fn get_thread(
     let mut value = thread.detail();
     value["ai"] = json!({
         "autoSummary": state.settings.read().unwrap_or_else(|e| e.into_inner()).get().ai.features.auto_summary,
+        "consentRequired": !has_ai_mail_content_consent(&state),
     });
     Ok(value)
 }
@@ -3189,11 +3188,14 @@ pub async fn schedule_mail(
     if !state.vault.is_unlocked() {
         return Err(ApiError::bad("本地保险库已锁定，无法安排定时邮件"));
     }
-    let when = chrono::DateTime::parse_from_rfc3339(&body.send_at)
-        .map_err(|_| ApiError::bad("定时发送的时间格式不正确"))?
-        .with_timezone(&chrono::Utc);
-    let now = chrono::Utc::now();
-    if when <= now + chrono::Duration::seconds(30) {
+    let when = time::OffsetDateTime::parse(
+        &body.send_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .map_err(|_| ApiError::bad("定时发送的时间格式不正确"))?
+    .to_offset(time::UtcOffset::UTC);
+    let now = time::OffsetDateTime::now_utc();
+    if when <= now + time::Duration::seconds(30) {
         return Err(ApiError::bad("定时发送的时间要晚于当前时间 30 秒以上"));
     }
     if body.mail.to.is_empty() && body.mail.cc.is_empty() && body.mail.bcc.is_empty() {
@@ -3226,7 +3228,7 @@ pub async fn schedule_mail(
     let job = crate::model::ScheduledMail {
         id: new_id("sch_"),
         account_id: body.mail.account_id.clone(),
-        send_at: when.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        send_at: crate::util::format_utc(when),
         payload: serde_json::to_value(&body.mail).map_err(ApiError::from)?,
         created_at: now_iso(),
         status: "pending".into(),
@@ -4039,11 +4041,48 @@ fn load_thread(state: &AppState, account_id: Option<&str>, thread_id: &str) -> A
         .ok_or_else(|| ApiError::not_found("找不到该会话"))
 }
 
+fn ai_mail_consent_scope(state: &AppState) -> ApiResult<(String, String, String, String)> {
+    let (provider, config, consent_provider, consent_endpoint) = {
+        let settings = state.settings.read().unwrap_or_else(|e| e.into_inner());
+        let ai = &settings.get().ai;
+        let config = ai
+            .providers
+            .get(&ai.active_provider)
+            .cloned()
+            .unwrap_or_default();
+        (
+            ai.active_provider.clone(),
+            config,
+            ai.mail_content_consent_provider.clone(),
+            ai.mail_content_consent_endpoint.clone(),
+        )
+    };
+    let endpoint = ai_providers::endpoint_for(&config, &provider)?;
+    Ok((provider, endpoint, consent_provider, consent_endpoint))
+}
+
+fn require_ai_mail_content_consent(state: &AppState) -> ApiResult<()> {
+    let (provider, endpoint, consent_provider, consent_endpoint) = ai_mail_consent_scope(state)?;
+    if consent_provider == provider && consent_endpoint == endpoint {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            403,
+            "处理邮件前需要在「设置 → AI 模型」明确允许将邮件内容发送给当前服务商。",
+        ))
+    }
+}
+
+fn has_ai_mail_content_consent(state: &AppState) -> bool {
+    require_ai_mail_content_consent(state).is_ok()
+}
+
 #[tauri::command]
 pub async fn ai_summary(
     state: tauri::State<'_, Arc<AppState>>,
     body: AiThreadRequest,
 ) -> ApiResult<Value> {
+    require_ai_mail_content_consent(&state)?;
     let thread = load_thread(&state, body.account_id.as_deref(), &body.thread_id)?;
     let summary = assist::summarize(state.inner(), &thread, body.refresh).await?;
     Ok(summary)
@@ -4054,6 +4093,7 @@ pub async fn ai_tasks(
     state: tauri::State<'_, Arc<AppState>>,
     body: AiThreadRequest,
 ) -> ApiResult<Value> {
+    require_ai_mail_content_consent(&state)?;
     let thread = load_thread(&state, body.account_id.as_deref(), &body.thread_id)?;
     let tasks = assist::extract_tasks(state.inner(), &thread, body.refresh).await?;
     Ok(serde_json::to_value(tasks).unwrap_or(Value::Null))
@@ -4082,6 +4122,7 @@ pub async fn ai_draft(
     state: tauri::State<'_, Arc<AppState>>,
     body: DraftRequest,
 ) -> ApiResult<Value> {
+    require_ai_mail_content_consent(&state)?;
     let thread = load_thread(&state, body.account_id.as_deref(), &body.thread_id)?;
     let user_name = body
         .account_id
@@ -4121,6 +4162,7 @@ pub async fn ai_search(
     state: tauri::State<'_, Arc<AppState>>,
     body: SearchRequest,
 ) -> ApiResult<Value> {
+    require_ai_mail_content_consent(&state)?;
     let query = body.query.trim().to_string();
     if query.is_empty() {
         return Err(ApiError::bad("请输入检索内容"));
@@ -4185,6 +4227,7 @@ pub async fn ai_compose(
     state: tauri::State<'_, Arc<AppState>>,
     body: ComposeAssistRequest,
 ) -> ApiResult<Value> {
+    require_ai_mail_content_consent(&state)?;
     let out =
         assist::compose_assist(state.inner(), &body.instruction, &body.subject, &body.body).await?;
     Ok(out)
@@ -4224,7 +4267,7 @@ pub async fn ai_models(
             None => guard.active_model(),
         }
     };
-    let models = ai_providers::list_models(&state.http(), &cfg, &provider).await?;
+    let models = ai_providers::list_models(&state.http_sensitive(), &cfg, &provider).await?;
     Ok(json!({ "provider": provider, "models": models }))
 }
 

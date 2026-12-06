@@ -33,7 +33,12 @@ pub fn init(data_dir: &std::path::Path) {
 pub fn log(message: &str) {
     let Some(dir) = DIR.get() else { return };
     let path = dir.join("oauth.log");
-    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    let stamp = time::OffsetDateTime::now_local()
+        .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day] [hour]:[minute]:[second].[subsecond digits:3]"
+        ))
+        .unwrap_or_else(|_| "0000-00-00 00:00:00.000".into());
     let line = format!("{stamp} | {message}\n");
 
     let result = (|| -> std::io::Result<()> {
@@ -60,6 +65,7 @@ pub fn log(message: &str) {
 }
 
 /// Short fingerprint for correlating repeated secret-looking parameters.
+#[cfg(test)]
 pub fn peek(value: &str) -> String {
     let count = value.chars().count();
     use sha2::Digest;

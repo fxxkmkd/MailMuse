@@ -7,6 +7,7 @@
  */
 
 import { api, boot, runtime } from './api.js';
+import { modelConsentEndpoint } from './consent.js';
 import { blockedEmailPolicyTag, findRemoteCssImage, REMOTE_IMAGES_EMAIL_CSP, sanitizeEmailCss } from './email-security.js';
 import { bindStaticLabels, currentLanguage, languages, setLanguage, t } from './i18n.js';
 import { replyRecipients } from './reply.js';
@@ -666,7 +667,8 @@ function toggleExpanded(accountId) {
 
 async function init() {
   updateStaticLabels = bindStaticLabels(document.body);
-  applyLanguage(localStorage.getItem('mailmuse.language'));
+  const preferredLanguage = getSavedLanguage();
+  applyLanguage(preferredLanguage);
   updateShortcutHints();
   applyStoredTheme();
 
@@ -680,7 +682,7 @@ async function init() {
 
   if (runtime.tauri && bootstrapData.vault?.status !== 'unlocked') {
     state.vault = bootstrapData.vault || { status: 'invalid_metadata' };
-    showVaultGate(state.vault);
+    showVaultGate(state.vault, { chooseLanguage: !preferredLanguage });
     return;
   }
 
@@ -746,8 +748,23 @@ async function init() {
   if (aiParam) openAiPanel(['tasks', 'draft'].includes(aiParam) ? aiParam : 'summary');
 }
 
-function showVaultGate(vault) {
+function getSavedLanguage() {
+  try {
+    const value = localStorage.getItem('mailmuse.language');
+    return Object.hasOwn(languages, value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLanguagePreference(value) {
+  try { localStorage.setItem('mailmuse.language', value); } catch { /* Session language still applies. */ }
+}
+
+function showVaultGate(vault, { chooseLanguage = false } = {}) {
   const gate = $('#vault-gate');
+  const languageStep = $('#vault-language-step');
+  const form = $('#vault-form');
   const setup = vault?.status === 'setup_required';
   const level = $('#vault-level');
   const levelWrap = $('#vault-level-wrap');
@@ -760,38 +777,130 @@ function showVaultGate(vault) {
   const warning = $('#vault-warning');
   const help = $('#vault-level-help');
 
-  gate.hidden = false;
-  $('#app').inert = true;
-  levelWrap.hidden = !setup;
-  if (!setup) level.value = vault?.level || 'convenient';
-  $('#vault-title').textContent = setup ? '先加密，再开始使用' : '解锁本地邮件数据';
-  $('#vault-description').textContent = setup
-    ? 'MailMuse 会将本机保存的邮件、账号凭据、草稿和附件加密。选择一种安全等级；旧数据会在初始化时就地迁移。'
-    : vault?.status === 'invalid_metadata'
-      ? '保险库配置无法识别。原始数据文件仍保留，请恢复匹配的 vault.json 备份。'
-      : vault?.status === 'credential_unavailable'
-        ? '系统凭据库目前无法提供 MailMuse 的设备密钥。请检查当前操作系统账户的钥匙串/凭据管理器后重试。'
-        : '此数据目录使用主密码保护。输入主密码后，邮件数据会在本次应用运行期间解锁。';
-  submit.textContent = setup ? '设置并加密' : '解锁';
-  submit.disabled = vault?.status === 'invalid_metadata';
-  warning.hidden = !setup;
-  warning.textContent = '便携/严格等级无法通过 MailMuse 重置主密码。忘记主密码且没有备份时，数据无法恢复。';
-  error.hidden = true;
+  const copy = (english) => english ? {
+    languageTitle: 'Choose your language',
+    languageDescription: 'Select a language to continue to local data protection.',
+    chooseLevel: 'Select a security level',
+    setupTitle: 'Protect local mail before you begin',
+    setupDescription: 'MailMuse encrypts locally stored mail, account credentials, drafts, and attachments. Choose a security level; existing data is migrated in place during setup.',
+    unlockTitle: 'Unlock local mail data',
+    invalidDescription: 'The vault configuration is not recognized. Your original data files are still present. Restore a matching vault.json backup.',
+    credentialDescription: 'The operating system credential store could not provide the MailMuse device key. Check the current OS user’s keychain or credential manager and try again.',
+    lockedDescription: 'This data folder is protected by a master password. Unlocking keeps mail data available for this app session.',
+    level: 'Security level',
+    convenient: 'Convenient · Auto-unlock with the OS credential store',
+    portable: 'Portable · Master-password encryption; move the data folder between devices',
+    strict: 'Strict · Master password; auto-lock after 5 minutes idle',
+    password: 'Master password',
+    confirm: 'Confirm master password',
+    set: 'Set up and encrypt',
+    unlock: 'Unlock',
+    warning: 'MailMuse cannot reset a Portable or Strict master password. If you forget it and have no backup, the data cannot be recovered.',
+    strictHelp: 'The data key is protected by an Argon2id master password. MailMuse locks after 5 minutes of inactivity and pauses background sync.',
+    portableHelp: 'The data key is protected by an Argon2id master password. Use that password to open the encrypted data folder on another device.',
+    convenientHelp: 'The OS credential store unlocks automatically and supports background mail sync. The key is tied to this OS user account.',
+    passwordShort: 'The master password must be at least 12 characters.',
+    passwordMismatch: 'The passwords do not match.',
+    encrypting: 'Encrypting local data…',
+    unlocking: 'Unlocking…',
+  } : {
+    languageTitle: '先选择界面语言 / Choose your language',
+    languageDescription: '请选择中文或 English，再设置本地邮件数据的安全等级。',
+    chooseLevel: '请选择安全等级',
+    setupTitle: '先加密，再开始使用',
+    setupDescription: 'MailMuse 会加密保存在本机的邮件、账号凭据、草稿和附件。请选择安全等级；旧数据会在初始化时就地迁移。',
+    unlockTitle: '解锁本地邮件数据',
+    invalidDescription: '保险库配置无法识别。原始数据文件仍保留，请恢复匹配的 vault.json 备份。',
+    credentialDescription: '系统凭据库目前无法提供 MailMuse 的设备密钥。请检查当前操作系统账户的钥匙串/凭据管理器后重试。',
+    lockedDescription: '此数据目录使用主密码保护。输入主密码后，邮件数据会在本次应用运行期间解锁。',
+    level: '安全等级',
+    convenient: '便捷 · 使用系统凭据库自动解锁',
+    portable: '便携 · 主密码加密，可迁移数据目录',
+    strict: '严格 · 主密码、5 分钟空闲自动锁定',
+    password: '主密码',
+    confirm: '确认主密码',
+    set: '设置并加密',
+    unlock: '解锁',
+    warning: '便携/严格等级无法通过 MailMuse 重置主密码。忘记主密码且没有备份时，数据无法恢复。',
+    strictHelp: '使用 Argon2id 主密码保护数据密钥；空闲 5 分钟后自动锁定，并停止后续后台同步。',
+    portableHelp: '使用 Argon2id 主密码保护数据密钥。输入主密码即可在另一台设备打开加密数据目录。',
+    convenientHelp: '使用系统凭据库自动解锁，支持后台收信。密钥与当前操作系统用户账户关联。',
+    passwordShort: '主密码至少需要 12 个字符。',
+    passwordMismatch: '两次输入的主密码不一致。',
+    encrypting: '正在加密本地数据…',
+    unlocking: '正在解锁…',
+  };
+  let text = copy(currentLanguage() === 'en');
+
+  const render = () => {
+    const currentCopy = text;
+    gate.hidden = false;
+    $('#app').inert = true;
+    languageStep.hidden = !chooseLanguage;
+    form.hidden = chooseLanguage;
+    levelWrap.hidden = !setup;
+    if (!setup) level.value = vault?.level || 'convenient';
+    $('#vault-title').textContent = chooseLanguage ? currentCopy.languageTitle : setup ? currentCopy.setupTitle : currentCopy.unlockTitle;
+    $('#vault-description').textContent = chooseLanguage
+      ? currentCopy.languageDescription
+      : setup
+        ? currentCopy.setupDescription
+        : vault?.status === 'invalid_metadata'
+          ? currentCopy.invalidDescription
+          : vault?.status === 'credential_unavailable'
+            ? currentCopy.credentialDescription
+            : currentCopy.lockedDescription;
+    $('#vault-level-label').textContent = currentCopy.level;
+    level.options[0].textContent = currentCopy.chooseLevel;
+    level.options[1].textContent = currentCopy.convenient;
+    level.options[2].textContent = currentCopy.portable;
+    level.options[3].textContent = currentCopy.strict;
+    $('#vault-password-label').textContent = currentCopy.password;
+    $('#vault-confirm-label').textContent = currentCopy.confirm;
+    submit.textContent = setup ? currentCopy.set : currentCopy.unlock;
+    submit.disabled = vault?.status === 'invalid_metadata';
+    warning.hidden = !setup;
+    warning.textContent = currentCopy.warning;
+    error.hidden = true;
+  };
+
+  gate.querySelectorAll('[data-vault-language]').forEach((button) => {
+    button.onclick = () => {
+      const selectedLanguage = button.dataset.vaultLanguage;
+      saveLanguagePreference(selectedLanguage);
+      applyLanguage(selectedLanguage);
+      text = copy(currentLanguage() === 'en');
+      chooseLanguage = false;
+      render();
+      if (setup) level.focus();
+      else if (!passwordWrap.hidden) password.focus();
+      else submit.focus();
+    };
+  });
+  render();
 
   const updateLevel = () => {
+    if (setup && !level.value) {
+      passwordWrap.hidden = true;
+      confirmWrap.hidden = true;
+      help.textContent = text.chooseLevel;
+      return;
+    }
     const selected = setup ? level.value : vault?.level;
     const portable = selected === 'portable' || selected === 'strict';
     passwordWrap.hidden = !portable;
     confirmWrap.hidden = !setup || !portable;
     password.autocomplete = setup ? 'new-password' : 'current-password';
+    const english = currentLanguage() === 'en';
     help.textContent = selected === 'strict'
-      ? '使用 Argon2id 主密码保护数据密钥；空闲 5 分钟后自动锁定，并停止后续后台同步。'
+      ? (english ? 'The data key is protected by an Argon2id master password. MailMuse locks after 5 minutes of inactivity and pauses background sync.' : '使用 Argon2id 主密码保护数据密钥；空闲 5 分钟后自动锁定，并停止后续后台同步。')
       : selected === 'portable'
-        ? '使用 Argon2id 主密码保护数据密钥。输入主密码即可在另一台设备打开加密数据目录。'
-        : '使用操作系统凭据库自动解锁，支持后台收信。密钥与当前操作系统用户账户关联。';
+        ? (english ? 'The data key is protected by an Argon2id master password. Use that password to open the encrypted data folder on another device.' : '使用 Argon2id 主密码保护数据密钥。输入主密码即可在另一台设备打开加密数据目录。')
+        : (english ? 'The OS credential store unlocks automatically and supports background mail sync. The key is tied to this OS user account.' : '使用系统凭据库自动解锁，支持后台收信。密钥与当前操作系统用户账户关联。');
   };
   updateLevel();
   level.onchange = updateLevel;
+  if (chooseLanguage) languageStep.querySelector('[data-vault-language]')?.focus();
 
   $('#vault-form').onsubmit = async (event) => {
     event.preventDefault();
@@ -799,18 +908,21 @@ function showVaultGate(vault) {
     const selected = setup ? level.value : vault?.level;
     const isPortable = selected === 'portable' || selected === 'strict';
     const passphrase = isPortable ? password.value : '';
+    const english = currentLanguage() === 'en';
     if (setup && isPortable && [...passphrase].length < 12) {
-      error.textContent = '主密码至少需要 12 个字符。';
+      error.textContent = english ? 'The master password must be at least 12 characters.' : '主密码至少需要 12 个字符。';
       error.hidden = false;
       return;
     }
     if (setup && isPortable && passphrase !== confirm.value) {
-      error.textContent = '两次输入的主密码不一致。';
+      error.textContent = english ? 'The passwords do not match.' : '两次输入的主密码不一致。';
       error.hidden = false;
       return;
     }
     submit.disabled = true;
-    submit.textContent = setup ? '正在加密本地数据…' : '正在解锁…';
+    submit.textContent = setup
+      ? (english ? 'Encrypting local data…' : '正在加密本地数据…')
+      : (english ? 'Unlocking…' : '正在解锁…');
     try {
       await api(setup ? '/vault/setup' : '/vault/unlock', {
         method: 'POST',
@@ -825,7 +937,9 @@ function showVaultGate(vault) {
       error.textContent = err.message || String(err);
       error.hidden = false;
       submit.disabled = false;
-      submit.textContent = setup ? '设置并加密' : '解锁';
+      submit.textContent = setup
+        ? (english ? 'Set up and encrypt' : '设置并加密')
+        : (english ? 'Unlock' : '解锁');
     }
   };
 }
@@ -5710,9 +5824,12 @@ function renderModelSettings(body) {
   const ai = state.settings.ai;
   const active = ai.providers[ai.activeProvider] || {};
   const meta = state.aiProviders.find((p) => p.id === ai.activeProvider) || {};
+  const consentEndpoint = modelConsentEndpoint(active.baseUrl, meta.defaultBaseUrl);
+  const hasConsent = ai.mailContentConsentProvider === ai.activeProvider
+    && ai.mailContentConsentEndpoint === consentEndpoint;
   body.innerHTML = `
     <h3>${t('AI 模型（BYOK）')}</h3>
-    <p class="sub">邮件只发送到你选择的服务商。填入自己的 Key，或接本地 Ollama，避免正文经过任何第三方中转。</p>
+    <p class="sub">邮件正文会由本机直接发送到你选择的模型服务。Ollama 可在本机运行；云服务适用其自身的隐私政策。</p>
 
     <h4>${t('选择提供方')}</h4>
     <div id="model-list">
@@ -5754,6 +5871,12 @@ function renderModelSettings(body) {
       <span class="sub" id="model-test-result" style="margin:0"></span>
     </div>
 
+    <div class="notice" style="margin:12px 0">
+      ${icon('alert')}<span>邮件正文、发件人/收件人和主题会从本机直接发送到所选服务商的 API（${esc(consentEndpoint || '未配置地址')}）。服务商会如何处理数据取决于其隐私政策；请先核对服务商的数据保留与训练政策。</span>
+    </div>
+    <label class="switch"><input type="checkbox" id="ai-content-consent" ${hasConsent ? 'checked' : ''}><span class="track"></span>
+      <span><span class="label">允许此服务商处理邮件内容</span><span class="desc">仅适用于当前服务商与 Base URL；更换服务商或地址后需要重新确认。关闭后 AI 邮件功能和语义检索不会发送邮件内容。</span></span></label>
+
     <h4>功能开关</h4>
     <label class="switch"><input type="checkbox" id="feat-auto-summary" ${ai.features.autoSummary ? 'checked' : ''}><span class="track"></span>
       <span><span class="label">打开线程时自动摘要</span><span class="desc">每个线程一次调用，结果缓存 15 分钟</span></span></label>
@@ -5764,7 +5887,7 @@ function renderModelSettings(body) {
     <label class="switch"><input type="checkbox" id="feat-search" ${ai.features.semanticSearch ? 'checked' : ''}><span class="track"></span>
       <span><span class="label">语义检索兜底</span><span class="desc">本地关键词无结果时，用模型在候选邮件里找</span></span></label>
     <label class="switch"><input type="checkbox" id="feat-redact" ${ai.features.redactPii ? 'checked' : ''}><span class="track"></span>
-      <span><span class="label">发送前脱敏邮箱/电话</span><span class="desc">会降低摘要质量，谨慎开启</span></span></label>
+      <span><span class="label">发送前脱敏邮箱和电话号码（推荐）</span><span class="desc">默认开启；属于尽力识别，无法保证移除所有个人信息。</span></span></label>
 
     <div class="grid-2" style="margin-top:12px">
       <div class="field"><label>温度（0 = 稳定，1 = 发散）</label><input id="model-temp" type="number" min="0" max="1" step="0.05" value="${ai.temperature}"></div>
@@ -5778,6 +5901,9 @@ function renderModelSettings(body) {
 
 function renderTranslationSettings(body) {
   const tr = state.settings.translation;
+  const consentEndpoint = translationConsentEndpoint(tr.provider);
+  const hasConsent = tr.mailContentConsentProvider === tr.provider
+    && tr.mailContentConsentEndpoint === consentEndpoint;
   body.innerHTML = `
     <h3>${t('翻译')}</h3>
     <p class="sub">默认目标语言 ${esc(tr.targetLang)}。翻译只发送当前这封邮件，不发送整个线程。</p>
@@ -5821,6 +5947,11 @@ function renderTranslationSettings(body) {
     </div>
     <label class="switch"><input type="checkbox" id="tr-auto" ${tr.autoTranslate ? 'checked' : ''}><span class="track"></span>
       <span><span class="label">打开外语邮件时自动翻译</span><span class="desc">会增加调用次数</span></span></label>
+    <div class="notice" style="margin-top:14px">${icon('alert')}
+      <span>翻译会将邮件正文发送到所选服务（${esc(consentEndpoint || '未配置地址')}）。在线翻译服务由第三方运营；请先核对其隐私政策与数据保留规则。</span>
+    </div>
+    <label class="switch"><input type="checkbox" id="tr-content-consent" ${hasConsent ? 'checked' : ''}><span class="track"></span>
+      <span><span class="label">允许此翻译服务处理邮件内容</span><span class="desc">仅适用于当前服务与地址；更换服务或自建服务地址后需要重新确认。关闭后翻译请求会被阻止。</span></span></label>
     <div class="row-flex" style="margin-top:12px;gap:8px">
       <button class="btn-primary" data-tr-action="save">${icon('check')}保存</button>
       <button class="btn-secondary" data-tr-action="test">${icon('globe')}试翻一句</button>
@@ -5829,6 +5960,23 @@ function renderTranslationSettings(body) {
     <div class="notice" style="margin-top:18px">${icon('alert')}
       <span>Microsoft Edge 在线翻译无需 API Key 或下载本地语言模型。在线服务可能调整接口或限制请求。</span>
     </div>`;
+}
+
+function translationConsentEndpoint(provider, libreUrl) {
+  const normalized = (value) => String(value || '').trim().replace(/\/+$/, '');
+  if (provider === 'edge-free') return 'https://edge.microsoft.com';
+  if (provider === 'google-free') return 'https://translate.googleapis.com';
+  if (provider === 'google') return 'https://translation.googleapis.com';
+  if (provider === 'microsoft') return 'https://api.cognitive.microsofttranslator.com';
+  if (provider === 'deepl') return 'https://api.deepl.com';
+  if (provider === 'libretranslate') return normalized(libreUrl || state.settings.translation.keys.libretranslateUrl || 'http://localhost:5000');
+  if (provider === 'llm') {
+    const model = state.settings.ai.activeProvider;
+    const config = state.settings.ai.providers[model] || {};
+    const meta = state.aiProviders.find((item) => item.id === model) || {};
+    return `${model}|${modelConsentEndpoint(config.baseUrl, meta.defaultBaseUrl)}`;
+  }
+  return '';
 }
 
 function renderVoiceSettings(body) {
@@ -7744,6 +7892,16 @@ async function handleComposeAction(action) {
 
 function onSettingsChange(event) {
   const id = event.target.id;
+  if (id === 'model-base') {
+    const consent = $('#ai-content-consent');
+    if (consent) consent.checked = false;
+    return;
+  }
+  if (id === 'tr-provider' || id === 'tr-libre') {
+    const consent = $('#tr-content-consent');
+    if (consent) consent.checked = false;
+    return;
+  }
   if (id === 'notification-new-mail-sound') {
     const input = event.target;
     input.disabled = true;
@@ -8142,7 +8300,7 @@ async function handleModelAction(action) {
   }
   if (action === 'save') {
     const key = $('#model-key').value.trim();
-    const baseUrl = $('#model-base').value.trim();
+    const baseUrl = $('#model-base').value.trim().replace(/\/+$/, '');
     const model = $('#model-name').value.trim();
     const features = {
       autoSummary: $('#feat-auto-summary').checked,
@@ -8155,7 +8313,18 @@ async function handleModelAction(action) {
     const temperature = Number($('#model-temp').value);
     const providers = structuredClone(state.settings.ai.providers);
     providers[provider] = { ...providers[provider], baseUrl, model, ...(key ? { apiKey: key } : {}) };
-    await saveSettings({ ai: { ...state.settings.ai, activeProvider: provider, temperature, providers, features } });
+    const allowed = $('#ai-content-consent').checked;
+    await saveSettings({ ai: {
+      ...state.settings.ai,
+      activeProvider: provider,
+      temperature,
+      providers,
+      features,
+      mailContentConsentProvider: allowed ? provider : '',
+      mailContentConsentEndpoint: allowed
+        ? modelConsentEndpoint(baseUrl, state.aiProviders.find((item) => item.id === provider)?.defaultBaseUrl)
+        : '',
+    } });
     renderSettings('models');
   }
 }
@@ -8173,11 +8342,16 @@ async function handleTranslationAction(action) {
     if (googleKey) keys.google = googleKey;
     if (msKey) keys.microsoft = msKey;
     if (deeplKey) keys.deepl = deeplKey;
+    const provider = $('#tr-provider').value;
+    const endpoint = translationConsentEndpoint(provider, keys.libretranslateUrl);
+    const allowed = $('#tr-content-consent').checked;
     await saveSettings({
       translation: {
-        provider: $('#tr-provider').value,
+        provider,
         targetLang: $('#tr-target').value,
         autoTranslate: $('#tr-auto').checked,
+        mailContentConsentProvider: allowed ? provider : '',
+        mailContentConsentEndpoint: allowed ? endpoint : '',
         keys,
       },
     });

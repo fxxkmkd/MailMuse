@@ -164,6 +164,7 @@ pub fn prepare(input: NewAccount) -> ApiResult<Account> {
         password: input.password.unwrap_or_default(),
         oauth: None,
         oauth_provider: preset.oauth.clone(),
+        oauth_subject: String::new(),
         imap,
         smtp,
         pop3,
@@ -386,7 +387,7 @@ pub async fn credential(state: &AppState, account: &Account) -> ApiResult<Creden
         .or_else(|| providers::provider_by_id(&account.provider_id).oauth)
         .ok_or_else(|| ApiError::bad("该账号缺少 OAuth 提供方信息"))?;
 
-    match auth::refresh(&state.http(), &provider, &refresh_token).await {
+    match auth::refresh(&state.http_sensitive(), &provider, &refresh_token).await {
         Ok(fresh) => {
             let mut updated = account.clone();
             updated.oauth = Some(OauthTokens {
@@ -420,6 +421,12 @@ pub fn upsert_oauth_account(
     profile: Option<Value>,
     fallback_email: Option<&str>,
 ) -> ApiResult<Account> {
+    let subject = profile
+        .as_ref()
+        .and_then(|claims| claims.get("sub"))
+        .and_then(Value::as_str)
+        .filter(|subject| !subject.is_empty())
+        .ok_or_else(|| ApiError::bad("OAuth 身份令牌缺少用户标识，无法创建账号"))?;
     let email = profile
         .as_ref()
         .and_then(|p| {
@@ -439,44 +446,46 @@ pub fn upsert_oauth_account(
     };
     let preset = providers::provider_by_id(provider_id);
 
-    let mut account = state
-        .store
-        .accounts
-        .all()
-        .into_iter()
-        .find(|a| {
-            a.auth == "oauth2"
-                && a.email.eq_ignore_ascii_case(&email)
-                && a.provider_id == provider_id
-        })
-        .unwrap_or_else(|| Account {
-            id: new_id("acc_"),
-            provider_id: preset.id.clone(),
-            email: email.clone(),
-            display_name: String::new(),
-            auth: "oauth2".into(),
-            username: email.clone(),
-            password: String::new(),
-            oauth: None,
-            oauth_provider: preset.oauth.clone(),
-            imap: preset.imap.clone(),
-            smtp: preset.smtp.clone(),
-            pop3: preset.pop3.clone(),
-            ews: preset.ews.clone(),
-            transport: "imap".into(),
-            capabilities: preset.capabilities.clone(),
-            color: preset.color.clone(),
-            signature: String::new(),
-            aliases: Vec::new(),
-            last_sync_at: None,
-            status: "ok".into(),
-            status_message: String::new(),
-            created_at: now_iso(),
-        });
+    let existing = state.store.accounts.all().into_iter().find(|a| {
+        a.auth == "oauth2" && a.email.eq_ignore_ascii_case(&email) && a.provider_id == provider_id
+    });
+    if existing.as_ref().is_some_and(|account| {
+        !account.oauth_subject.is_empty() && account.oauth_subject != subject
+    }) {
+        return Err(ApiError::bad(
+            "此邮箱已绑定到另一个 OAuth 身份。为避免账号混淆，请先确认现有账号身份后再继续。",
+        ));
+    }
+    let mut account = existing.unwrap_or_else(|| Account {
+        id: new_id("acc_"),
+        provider_id: preset.id.clone(),
+        email: email.clone(),
+        display_name: String::new(),
+        auth: "oauth2".into(),
+        username: email.clone(),
+        password: String::new(),
+        oauth: None,
+        oauth_provider: preset.oauth.clone(),
+        oauth_subject: String::new(),
+        imap: preset.imap.clone(),
+        smtp: preset.smtp.clone(),
+        pop3: preset.pop3.clone(),
+        ews: preset.ews.clone(),
+        transport: "imap".into(),
+        capabilities: preset.capabilities.clone(),
+        color: preset.color.clone(),
+        signature: String::new(),
+        aliases: Vec::new(),
+        last_sync_at: None,
+        status: "ok".into(),
+        status_message: String::new(),
+        created_at: now_iso(),
+    });
 
     account.auth = "oauth2".into();
     account.oauth = Some(tokens);
     account.oauth_provider = Some(provider.to_string());
+    account.oauth_subject = subject.to_string();
     account.status = "ok".into();
     account.status_message.clear();
     if account.display_name.is_empty() {

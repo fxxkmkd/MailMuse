@@ -409,6 +409,10 @@ pub struct Account {
     pub oauth: Option<OauthTokens>,
     #[serde(default)]
     pub oauth_provider: Option<String>,
+    /// Validated OIDC `sub` claim. Kept private and used to bind a stored
+    /// OAuth mailbox to the same issuer subject rather than email alone.
+    #[serde(default)]
+    pub oauth_subject: String,
     #[serde(default)]
     pub imap: ServerConfig,
     #[serde(default)]

@@ -109,7 +109,7 @@ cargo build --manifest-path src-tauri/Cargo.toml
 ./src-tauri/target/debug/mailmuse.exe
 ```
 
-打包（产出 NSIS + MSI）用 `cargo tauri build`；也可以在推 `v*` 标签后交给 GitHub Actions，在 `windows-latest` 上构建安装包并发布 Release。GitHub Actions 不运行测试或静态检查。
+打包（产出 NSIS + MSI）用 `cargo tauri build`；也可以在推 `v*` 标签后交给 GitHub Actions，在 `windows-latest` 上运行依赖策略检查并构建安装包。
 
 ### 开发与测试
 
@@ -128,9 +128,10 @@ node --test web/tests/to-command.test.mjs     # 前端 ↔ 后端 command 契约
 
 ## AI 的边界
 
-- 摘要 / 待办 / 草稿只发送**当前打开的线程**（默认最多 40 封，正文截断到约 26k 字符）。
-- 语义检索只发送候选邮件的**发件人、日期、主题、摘要片段**，不发正文。
-- 设置里可开「发送前脱敏邮箱/电话」，会降低摘要质量。
+- AI 邮件功能与翻译在分别取得明确同意前不会发送邮件内容；同意仅适用于当前服务商和服务地址。
+- 自动摘要默认关闭；邮箱地址和部分电话号码脱敏默认开启，但脱敏无法清除所有个人信息。
+- 摘要 / 待办 / 草稿使用当前会话的有限上下文；语义检索发送搜索词和有限候选信息；翻译只发送当前邮件中选择的文本。
+- AI 草稿仅供审阅，不会自动发送。外部服务的数据处理与留存受其自身政策约束。
 - 模型返回必须是严格 JSON，解析失败直接报错，不会把半截文本塞进界面。
 - 结果按「线程 + 邮件数 + 提供方 + 模型」缓存 15 分钟，避免重复计费。
 

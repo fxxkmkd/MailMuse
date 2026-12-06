@@ -33,6 +33,9 @@ pub struct AppState {
     /// hands out cheap clones and every caller sees the current proxy without
     /// holding a lock across an await.
     pub http_client: RwLock<reqwest::Client>,
+    /// Mail/API requests carry message text or API keys and must never follow
+    /// redirects to an unconsented destination.
+    sensitive_http_client: RwLock<reqwest::Client>,
     pub started_at: Instant,
     /// Internal event bus. IDLE/sync publish here; a forwarder in `lib.rs`
     /// drains it and re-emits onto the Tauri `AppHandle` so the webview gets
@@ -266,6 +269,7 @@ impl AppState {
                 .unwrap_or_else(|| "direct (none detected)".into())
         ));
         let http = build_http(proxy.as_ref())?;
+        let sensitive_http = build_http_sensitive(proxy.as_ref())?;
         let (events, _) = tokio::sync::broadcast::channel(128);
         Ok(Self {
             data_dir,
@@ -274,6 +278,7 @@ impl AppState {
             settings: RwLock::new(settings),
             store,
             http_client: RwLock::new(http),
+            sensitive_http_client: RwLock::new(sensitive_http),
             started_at: Instant::now(),
             events,
             idle_accounts: Mutex::new(HashSet::new()),
@@ -358,6 +363,12 @@ impl AppState {
         if let Ok(client) = build_http(None) {
             *self.http_client.write().unwrap_or_else(|e| e.into_inner()) = client;
         }
+        if let Ok(client) = build_http_sensitive(None) {
+            *self
+                .sensitive_http_client
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = client;
+        }
     }
 
     pub fn register_dropped_files(&self, paths: &[PathBuf]) {
@@ -388,6 +399,15 @@ impl AppState {
     /// keeps no lock alive.
     pub fn http(&self) -> reqwest::Client {
         self.http_client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// HTTP client for mail text and API keys. Redirects are disabled so the
+    /// destination cannot silently change after the consent and URL checks.
+    pub fn http_sensitive(&self) -> reqwest::Client {
+        self.sensitive_http_client
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -489,6 +509,17 @@ impl AppState {
                 // Keep the old client: a bad proxy URL must not take the
                 // working direct route away from every other feature.
                 crate::trace::log(&format!("settings | http rebuild failed: {err}"));
+            }
+        }
+        match build_http_sensitive(proxy.as_ref()) {
+            Ok(client) => {
+                *self
+                    .sensitive_http_client
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = client;
+            }
+            Err(err) => {
+                crate::trace::log(&format!("settings | sensitive http rebuild failed: {err}"))
             }
         }
     }
@@ -651,6 +682,19 @@ fn migrate_local_data(
 /// URLs at build time, which is exactly when `reload_http` can keep the old
 /// client instead of losing every outbound request to a typo.
 fn build_http(proxy: Option<&crate::proxy::ProxySpec>) -> anyhow::Result<reqwest::Client> {
+    build_http_with_redirects(proxy, true)
+}
+
+fn build_http_sensitive(
+    proxy: Option<&crate::proxy::ProxySpec>,
+) -> anyhow::Result<reqwest::Client> {
+    build_http_with_redirects(proxy, false)
+}
+
+fn build_http_with_redirects(
+    proxy: Option<&crate::proxy::ProxySpec>,
+    follow_redirects: bool,
+) -> anyhow::Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent(format!(
             "MailMuse/{} (+https://github.com/fxxkmkd/MailMuse)",
@@ -658,6 +702,9 @@ fn build_http(proxy: Option<&crate::proxy::ProxySpec>) -> anyhow::Result<reqwest
         ))
         .timeout(std::time::Duration::from_secs(120))
         .connect_timeout(std::time::Duration::from_secs(30));
+    if !follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
     if let Some(spec) = proxy {
         builder = builder.proxy(
             reqwest::Proxy::all(spec.url())

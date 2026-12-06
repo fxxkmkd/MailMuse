@@ -144,6 +144,66 @@ fn base_of(cfg: &ModelConfig, provider: &str) -> String {
     base.trim_end_matches('/').to_string()
 }
 
+/// Validate and normalize an outbound service base URL. API keys and mail
+/// content may only use HTTPS, except for literal loopback/local model hosts.
+pub fn validate_endpoint_url(value: &str) -> ApiResult<String> {
+    let raw = value.trim();
+    let url = url::Url::parse(raw)
+        .map_err(|_| ApiError::bad("服务地址必须是有效的 HTTPS 地址或本机回环 HTTP 地址"))?;
+    validate_endpoint_has_no_embedded_secrets(&url)?;
+    if url.host().is_none() {
+        return Err(ApiError::bad("服务地址必须包含主机名"));
+    }
+    match url.scheme() {
+        "https" => {}
+        "http" => {
+            let local = match url.host() {
+                Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(address)) => address.is_loopback(),
+                Some(url::Host::Ipv6(address)) => address.is_loopback(),
+                None => false,
+            };
+            if !local {
+                return Err(ApiError::bad(
+                    "为保护邮件内容和 API Key，明文 HTTP 只允许本机回环地址；远程服务请改用 HTTPS",
+                ));
+            }
+        }
+        _ => {
+            return Err(ApiError::bad(
+                "服务地址仅支持 HTTPS，或本机回环地址上的 HTTP",
+            ));
+        }
+    }
+    Ok(raw.trim_end_matches('/').to_string())
+}
+
+pub fn validate_endpoint_has_no_embedded_secrets(url: &url::Url) -> ApiResult<()> {
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ApiError::bad(
+            "服务地址不能包含用户名、密码、查询参数或片段；请把 API Key 填入密钥字段",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_endpoint_config(value: &str) -> ApiResult<()> {
+    let url = url::Url::parse(value.trim())
+        .map_err(|_| ApiError::bad("服务地址必须是有效的 HTTP 或 HTTPS 地址"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(ApiError::bad("服务地址必须是有效的 HTTP 或 HTTPS 地址"));
+    }
+    validate_endpoint_has_no_embedded_secrets(&url)
+}
+
+pub fn endpoint_for(cfg: &ModelConfig, provider: &str) -> ApiResult<String> {
+    validate_endpoint_url(&base_of(cfg, provider))
+}
+
 async fn post_json(
     http: &reqwest::Client,
     url: &str,
@@ -212,7 +272,7 @@ pub async fn chat(
     provider: &str,
     req: &ChatRequest,
 ) -> ApiResult<String> {
-    let base = base_of(cfg, provider);
+    let base = endpoint_for(cfg, provider)?;
     if cfg.model.trim().is_empty() {
         return Err(ApiError::bad("尚未选择模型"));
     }
@@ -400,7 +460,7 @@ pub async fn list_models(
     cfg: &ModelConfig,
     provider: &str,
 ) -> ApiResult<Vec<String>> {
-    let base = base_of(cfg, provider);
+    let base = endpoint_for(cfg, provider)?;
     let response = match provider {
         "ollama" => get_json(http, &format!("{base}/api/tags"), vec![]).await?,
         "gemini" => {
@@ -437,6 +497,19 @@ pub async fn list_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outbound_endpoints_require_https_or_loopback_http() {
+        assert!(validate_endpoint_url("https://api.example.com/v1").is_ok());
+        assert!(validate_endpoint_url("http://localhost:11434").is_ok());
+        assert!(validate_endpoint_url("http://127.0.0.1:11434").is_ok());
+        assert!(validate_endpoint_url("http://[::1]:11434").is_ok());
+        assert!(validate_endpoint_url("http://192.168.1.20:11434").is_err());
+        assert!(validate_endpoint_url("http://api.example.com").is_err());
+        assert!(validate_endpoint_url("ftp://api.example.com").is_err());
+        assert!(validate_endpoint_url("https://user:pass@api.example.com").is_err());
+        assert!(validate_endpoint_url("https://api.example.com?key=secret").is_err());
+    }
 
     #[test]
     fn parser_returns_current_models_sorted_and_deduplicated() {

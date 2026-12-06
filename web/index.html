@@ -256,19 +256,24 @@
     <div class="vault-mark">M</div>
     <h1 id="vault-title">保护本地邮件数据</h1>
     <p class="vault-lead" id="vault-description"></p>
-    <form id="vault-form">
-      <label id="vault-level-wrap">安全等级
-        <select id="vault-level">
+      <div class="vault-language-picker" id="vault-language-step" role="group" aria-labelledby="vault-title" hidden>
+        <button class="btn-secondary" type="button" data-vault-language="zh-CN">简体中文</button>
+        <button class="btn-secondary" type="button" data-vault-language="en">English</button>
+      </div>
+      <form id="vault-form" hidden>
+        <label id="vault-level-wrap"><span id="vault-level-label">安全等级</span>
+          <select id="vault-level" required>
+            <option value="" disabled selected>请选择安全等级 / Select a security level</option>
           <option value="convenient">便捷 · 使用系统凭据库自动解锁</option>
           <option value="portable">便携 · 主密码加密，可迁移数据目录</option>
           <option value="strict">严格 · 主密码、5 分钟空闲自动锁定</option>
         </select>
       </label>
       <div class="vault-level-help" id="vault-level-help"></div>
-      <label id="vault-password-wrap" hidden>主密码
+        <label id="vault-password-wrap" hidden><span id="vault-password-label">主密码</span>
         <input id="vault-password" type="password" autocomplete="new-password" minlength="12" maxlength="1024">
       </label>
-      <label id="vault-confirm-wrap" hidden>确认主密码
+        <label id="vault-confirm-wrap" hidden><span id="vault-confirm-label">确认主密码</span>
         <input id="vault-confirm" type="password" autocomplete="new-password" minlength="12" maxlength="1024">
       </label>
       <p class="vault-warning" id="vault-warning" hidden></p>

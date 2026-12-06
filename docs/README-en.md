@@ -46,15 +46,15 @@ The attachment center gathers non-inline attachments from across accounts so you
 
 ### AI and translation setup
 
-AI is optional. Configure a provider and model under Settings → AI models, enter a key only for services that require one, and use the connection test before running an action. Ollama can be configured at http://127.0.0.1:11434 after pulling a model locally. Model discovery queries the configured service; suggested model names are not proof that a remote model is available.
+AI is optional. Configure a provider and model under Settings → AI models, enter a key only for services that require one, and explicitly consent before mail content can be sent. Consent is tied to that provider and service URL. Automatic summaries are off by default, and email/phone redaction is on by default; redaction is best-effort and does not remove all personal information. Ollama can be configured at http://127.0.0.1:11434 after pulling a model locally. Model discovery queries the configured service; suggested model names are not proof that a remote model is available.
 
-Translation has multiple selectable backends, including Microsoft Edge translation and model-backed options. Voice read-aloud and dictation use the speech services installed by the operating system. Availability and supported voices depend on the Windows language components.
+Translation has multiple selectable backends, including Microsoft Edge translation and model-backed options. Mail content is sent only after explicit consent for the selected provider and service URL. Translation sends only the selected text from the current message, not the full thread. Voice read-aloud and dictation use the speech services installed by the operating system. Availability and supported voices depend on the Windows language components.
 
 ### Data, backups, and privacy
 
 MailMuse stores its profile beside the executable by default. Set MAILMUSE_DATA_DIR before launching to use another folder. Back up the data folder while the app is closed; it contains your local mail cache, settings, and credentials. Uninstalling the app preserves this folder. Keep backups private because they may contain account secrets.
 
-MailMuse does not provide cloud sync or account recovery. If you configure a hosted AI provider, the limited information described above is sent directly to that provider and is subject to its terms and retention policy. Local Ollama keeps model inference on your machine, though downloading a model requires network access.
+MailMuse does not provide cloud sync or account recovery. Hosted AI and translation providers receive relevant message content only after you consent, and their own terms and retention policies apply. MailMuse accepts HTTPS or local loopback HTTP for AI/translation service URLs and disables redirects on requests carrying mail content. Local Ollama keeps model inference on your machine, though downloading a model requires network access. See [Security and encryption](security.md) for the full data-flow and encryption details.
 
 ### Additional limitations
 

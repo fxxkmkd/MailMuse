@@ -5,7 +5,7 @@
 //! The point is speed and privacy: most searches never touch the model, and the
 //! parsed structure doubles as a filter the AI search can reuse.
 
-use chrono::{NaiveDate, Utc};
+use time::{Date, Duration, OffsetDateTime};
 
 use crate::model::Message;
 
@@ -18,8 +18,8 @@ pub struct SearchQuery {
     pub has_attachment: bool,
     pub unread: Option<bool>,
     pub starred: bool,
-    pub after: Option<NaiveDate>,
-    pub before: Option<NaiveDate>,
+    pub after: Option<Date>,
+    pub before: Option<Date>,
     pub folder: Option<String>,
     pub label: Vec<String>,
     pub larger_than: Option<u64>,
@@ -100,8 +100,8 @@ impl SearchQuery {
             }
         }
 
-        let date = chrono::DateTime::parse_from_rfc3339(&m.date)
-            .map(|d| d.with_timezone(&Utc).date_naive())
+        let date = OffsetDateTime::parse(&m.date, &time::format_description::well_known::Rfc3339)
+            .map(|d| d.to_offset(time::UtcOffset::UTC).date())
             .ok();
         if let (Some(after), Some(date)) = (self.after, date) {
             if date < after {
@@ -166,7 +166,7 @@ fn split_tokens(raw: &str) -> Vec<String> {
     out
 }
 
-fn parse_date(value: &str) -> Option<NaiveDate> {
+fn parse_date(value: &str) -> Option<Date> {
     let v = value.trim();
     // relative: 7d / 3m / 1y
     let (num, unit) = v.split_at(v.len().saturating_sub(1));
@@ -176,10 +176,17 @@ fn parse_date(value: &str) -> Option<NaiveDate> {
             "m" => n * 30,
             _ => n * 365,
         };
-        return Some((Utc::now() - chrono::Duration::days(days)).date_naive());
+        return Some((OffsetDateTime::now_utc() - Duration::days(days)).date());
     }
     for fmt in ["%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%m/%d/%Y"] {
-        if let Ok(d) = NaiveDate::parse_from_str(v, fmt) {
+        let fmt = match fmt {
+            "%Y-%m-%d" => "[year]-[month]-[day]",
+            "%Y/%m/%d" => "[year]/[month]/[day]",
+            "%Y.%m.%d" => "[year].[month].[day]",
+            _ => "[month]/[day]/[year]",
+        };
+        let description = time::format_description::parse(fmt).ok()?;
+        if let Ok(d) = Date::parse(v, &description) {
             return Some(d);
         }
     }
@@ -224,7 +231,7 @@ mod tests {
             bcc: vec![],
             reply_to: None,
             subject: subject.into(),
-            date: Utc::now().to_rfc3339(),
+            date: crate::util::now_iso(),
             snippet: String::new(),
             text: body.into(),
             html: None,

@@ -62,11 +62,11 @@ pub struct AiFeatures {
 impl Default for AiFeatures {
     fn default() -> Self {
         Self {
-            auto_summary: true,
+            auto_summary: false,
             extract_tasks: true,
             drafting: true,
             semantic_search: true,
-            redact_pii: false,
+            redact_pii: true,
             max_thread_messages: 40,
             auto_sync_minutes: 5,
         }
@@ -80,6 +80,9 @@ pub struct AiSettings {
     pub temperature: f32,
     pub providers: BTreeMap<String, ModelConfig>,
     pub features: AiFeatures,
+    /// Consent is scoped to a provider and endpoint so changing either prompts again.
+    pub mail_content_consent_provider: String,
+    pub mail_content_consent_endpoint: String,
 }
 
 impl Default for AiSettings {
@@ -135,6 +138,8 @@ impl Default for AiSettings {
             temperature: 0.3,
             providers,
             features: AiFeatures::default(),
+            mail_content_consent_provider: String::new(),
+            mail_content_consent_endpoint: String::new(),
         }
     }
 }
@@ -171,6 +176,9 @@ pub struct TranslationSettings {
     pub target_lang: String,
     pub auto_translate: bool,
     pub keys: TranslationKeys,
+    /// Consent is scoped to a provider and endpoint so changing either prompts again.
+    pub mail_content_consent_provider: String,
+    pub mail_content_consent_endpoint: String,
 }
 
 impl Default for TranslationSettings {
@@ -180,6 +188,8 @@ impl Default for TranslationSettings {
             target_lang: "zh-CN".into(),
             auto_translate: false,
             keys: TranslationKeys::default(),
+            mail_content_consent_provider: String::new(),
+            mail_content_consent_endpoint: String::new(),
         }
     }
 }
@@ -326,7 +336,7 @@ impl Default for NetworkSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     /// Whether MailMuse should launch when the current Windows user signs in.
@@ -339,6 +349,25 @@ pub struct Settings {
     pub oauth: OauthSettings,
     pub compose: ComposeSettings,
     pub network: NetworkSettings,
+    /// Indicates whether privacy-safe defaults have been applied to this file.
+    pub privacy_defaults_version: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            start_with_system: false,
+            appearance: Appearance::default(),
+            ai: AiSettings::default(),
+            translation: TranslationSettings::default(),
+            voice: VoiceSettings::default(),
+            sync: SyncSettings::default(),
+            oauth: OauthSettings::default(),
+            compose: ComposeSettings::default(),
+            network: NetworkSettings::default(),
+            privacy_defaults_version: 1,
+        }
+    }
 }
 
 /* --------------------------------------------------------------- persistence */
@@ -492,7 +521,63 @@ impl SettingsStore {
                 error.clone(),
             ));
         }
-        let next = self.merged(incoming);
+        let mut next = self.merged(incoming);
+        for config in next.ai.providers.values() {
+            if !config.base_url.trim().is_empty() {
+                crate::ai::providers::validate_endpoint_config(&config.base_url).map_err(
+                    |error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.message),
+                )?;
+            }
+        }
+        if !next.translation.keys.libretranslate_url.trim().is_empty() {
+            crate::ai::providers::validate_endpoint_config(
+                &next.translation.keys.libretranslate_url,
+            )
+            .map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, error.message)
+            })?;
+        }
+        // Requests may only persist consent for the exact current provider and
+        // validated endpoint that would receive mail data.
+        let ai_provider = next.ai.active_provider.clone();
+        if next.ai.mail_content_consent_provider.is_empty() {
+            next.ai.mail_content_consent_endpoint.clear();
+        } else {
+            let ai_config = next
+                .ai
+                .providers
+                .get(&ai_provider)
+                .cloned()
+                .unwrap_or_default();
+            let ai_endpoint = crate::ai::providers::endpoint_for(&ai_config, &ai_provider)
+                .map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, error.message)
+                })?;
+            if next.ai.mail_content_consent_provider != ai_provider
+                || next.ai.mail_content_consent_endpoint != ai_endpoint
+            {
+                next.ai.mail_content_consent_provider.clear();
+                next.ai.mail_content_consent_endpoint.clear();
+            }
+        }
+        if !next.translation.mail_content_consent_provider.is_empty() {
+            let translation_endpoint = crate::translate::consent_endpoint(
+                &next,
+                &next.translation.mail_content_consent_provider,
+            );
+            match translation_endpoint {
+                Ok(endpoint)
+                    if next.translation.mail_content_consent_provider
+                        == next.translation.provider
+                        && next.translation.mail_content_consent_endpoint == endpoint => {}
+                _ => {
+                    next.translation.mail_content_consent_provider.clear();
+                    next.translation.mail_content_consent_endpoint.clear();
+                }
+            }
+        } else {
+            next.translation.mail_content_consent_endpoint.clear();
+        }
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -609,6 +694,8 @@ impl SettingsStore {
             "ai": {
                 "activeProvider": s.ai.active_provider,
                 "temperature": s.ai.temperature,
+                "mailContentConsentProvider": s.ai.mail_content_consent_provider,
+                "mailContentConsentEndpoint": s.ai.mail_content_consent_endpoint,
                 "providers": providers,
                 "features": s.ai.features,
             },
@@ -616,6 +703,8 @@ impl SettingsStore {
                 "provider": s.translation.provider,
                 "targetLang": s.translation.target_lang,
                 "autoTranslate": s.translation.auto_translate,
+                "mailContentConsentProvider": s.translation.mail_content_consent_provider,
+                "mailContentConsentEndpoint": s.translation.mail_content_consent_endpoint,
                 "keys": {
                     "google": secret(&s.translation.keys.google),
                     "microsoft": secret(&s.translation.keys.microsoft),
@@ -649,6 +738,7 @@ impl SettingsStore {
                 "username": s.network.username,
                 "password": secret_without_hint(&s.network.password),
             },
+            "privacyDefaultsVersion": s.privacy_defaults_version,
         })
     }
 
@@ -677,10 +767,27 @@ fn decode_settings(raw: &str) -> Result<Settings, String> {
             .decode(payload)
             .map_err(|_| "设置文件中的加密载荷格式无效".to_string())?;
         let plain = crate::vault::decrypt(&encrypted, b"MailMuse settings v1")?;
-        serde_json::from_slice(&plain).map_err(|error| error.to_string())
+        let value: Value = serde_json::from_slice(&plain).map_err(|error| error.to_string())?;
+        decode_settings_value(value)
     } else {
-        serde_json::from_value(value).map_err(|error| error.to_string())
+        decode_settings_value(value)
     }
+}
+
+fn decode_settings_value(value: Value) -> Result<Settings, String> {
+    let legacy_privacy_defaults = value
+        .get("privacyDefaultsVersion")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        < 1;
+    let mut settings: Settings =
+        serde_json::from_value(value).map_err(|error| error.to_string())?;
+    if legacy_privacy_defaults {
+        settings.ai.features.auto_summary = false;
+        settings.ai.features.redact_pii = true;
+        settings.privacy_defaults_version = 1;
+    }
+    Ok(settings)
 }
 
 fn write_private_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -811,6 +918,35 @@ mod tests {
     #[test]
     fn edge_translation_is_the_default_provider() {
         assert_eq!(TranslationSettings::default().provider, "edge-free");
+    }
+
+    #[test]
+    fn legacy_settings_migrate_to_privacy_safe_ai_defaults() {
+        let migrated = decode_settings_value(json!({
+            "ai": {
+                "features": {
+                    "autoSummary": true,
+                    "redactPii": false
+                }
+            }
+        }))
+        .expect("legacy settings");
+        assert!(!migrated.ai.features.auto_summary);
+        assert!(migrated.ai.features.redact_pii);
+        assert_eq!(migrated.privacy_defaults_version, 1);
+
+        let opted_in = decode_settings_value(json!({
+            "privacyDefaultsVersion": 1,
+            "ai": {
+                "features": {
+                    "autoSummary": true,
+                    "redactPii": false
+                }
+            }
+        }))
+        .expect("current settings");
+        assert!(opted_in.ai.features.auto_summary);
+        assert!(!opted_in.ai.features.redact_pii);
     }
 
     #[test]

@@ -60,7 +60,20 @@ pub fn slug(text: &str) -> String {
 }
 
 pub fn now_iso() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    format_utc(time::OffsetDateTime::now_utc())
+}
+
+pub fn format_utc(value: time::OffsetDateTime) -> String {
+    value
+        .to_offset(time::UtcOffset::UTC)
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("current mail timestamps fit RFC 3339")
+}
+
+pub fn now_rfc2822() -> String {
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    now.format(&time::format_description::well_known::Rfc2822)
+        .unwrap_or_else(|_| format_utc(now))
 }
 
 pub fn truncate_chars(s: &str, max: usize) -> String {
@@ -281,7 +294,31 @@ pub fn format_address(addr: &Address) -> String {
 }
 
 pub fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+pub fn xml_event_text(event: quick_xml::events::Event<'_>) -> Option<String> {
+    match event {
+        quick_xml::events::Event::Text(text) => {
+            let text = std::str::from_utf8(text.as_ref()).ok()?;
+            quick_xml::escape::unescape(text)
+                .ok()
+                .map(|value| value.into_owned())
+        }
+        quick_xml::events::Event::GeneralRef(reference) => {
+            let reference_name = std::str::from_utf8(reference.as_ref()).ok()?;
+            let character = match reference_name {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "apos" => Some('\''),
+                "quot" => Some('"'),
+                _ => reference.resolve_char_ref().ok().flatten(),
+            }?;
+            Some(character.to_string())
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
