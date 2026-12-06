@@ -353,9 +353,7 @@ pub async fn oauth_start(
 
     crate::trace::log(&format!(
         "start | provider={} port={} opened={} authorize_url_prepared",
-        body.provider,
-        port,
-        opened,
+        body.provider, port, opened,
     ));
     Ok(json!({ "url": request.url, "opened": opened, "redirectUri": redirect }))
 }
