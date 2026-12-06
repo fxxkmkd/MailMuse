@@ -100,6 +100,12 @@ pub struct SyncReport {
     changes: PersistReport,
 }
 
+impl SyncReport {
+    pub fn new_messages(&self) -> usize {
+        self.changes.new_messages
+    }
+}
+
 #[derive(Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistReport {

@@ -682,7 +682,9 @@ async function init() {
 
   if (runtime.tauri && bootstrapData.vault?.status !== 'unlocked') {
     state.vault = bootstrapData.vault || { status: 'invalid_metadata' };
-    showVaultGate(state.vault, { chooseLanguage: !preferredLanguage });
+    showVaultGate(state.vault, {
+      chooseLanguage: shouldChooseVaultLanguage(state.vault, preferredLanguage),
+    });
     return;
   }
 
@@ -759,6 +761,10 @@ function getSavedLanguage() {
 
 function saveLanguagePreference(value) {
   try { localStorage.setItem('mailmuse.language', value); } catch { /* Session language still applies. */ }
+}
+
+function shouldChooseVaultLanguage(vault, preferredLanguage) {
+  return vault?.status === 'setup_required' && !preferredLanguage;
 }
 
 function showVaultGate(vault, { chooseLanguage = false } = {}) {
@@ -3870,10 +3876,14 @@ function chipsSet(field, values) {
   chipsAdd(field, (values || []).join(', '));
 }
 
-/** Committed pills + the address still being typed. Used by every send path. */
+/** Committed pills + the address still being typed, without changing the UI. */
 function recipientList(field) {
-  chipsCommit(field);
-  return chipState[field].slice();
+  const input = $(`#compose-${field}`);
+  const values = [...chipState[field]];
+  for (const value of splitRecipients(input?.value || '')) {
+    if (!values.some((existing) => existing.toLowerCase() === value.toLowerCase())) values.push(value);
+  }
+  return values;
 }
 
 function chipsReset() {
@@ -3938,6 +3948,10 @@ function bindChipField(field) {
   if (!input || !wrap || input.dataset.chipsBound) return;
   input.dataset.chipsBound = '1';
   input.addEventListener('keydown', (event) => {
+    // IME uses Enter to confirm the current composition. That key must not
+    // accept an autocomplete row or commit the unfinished text as a recipient.
+    // keyCode 229 covers WebView/IME combinations that report isComposing late.
+    if (event.isComposing || event.key === 'Process' || event.keyCode === 229) return;
     // A visible suggestion list owns Up/Down/Enter/Tab/Escape; without this the
     // Enter below would commit the half-typed address instead of the pick.
     if (acKeydown(field, event)) return;

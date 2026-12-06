@@ -396,6 +396,106 @@ async fn update_tray_tooltip(app: &AppHandle) {
     let _ = tray.set_tooltip(Some(&tooltip));
 }
 
+fn notify_tray_sync(app: &AppHandle, title: &str, body: &str) {
+    use tauri_plugin_notification::NotificationExt;
+
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+async fn sync_from_tray(app: AppHandle, state: Arc<AppState>) {
+    if !state.vault.is_unlocked() || state.vault_migration_error().is_some() {
+        show_main_window(&app);
+        notify_tray_sync(
+            &app,
+            "无法同步邮件",
+            "本地保险库已锁定或尚未完成迁移，请打开 MailMuse 检查。",
+        );
+        return;
+    }
+
+    let accounts = state.store.accounts.all();
+    if accounts.is_empty() {
+        show_main_window(&app);
+        notify_tray_sync(
+            &app,
+            "无法同步邮件",
+            "尚未添加邮箱账号。打开 MailMuse 添加账号后再试。",
+        );
+        return;
+    }
+
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_tooltip(Some("MailMuse（正在同步…）"));
+    }
+
+    let total = accounts.len();
+    notify_tray_sync(
+        &app,
+        "正在同步邮件",
+        &format!("正在检查 {total} 个邮箱账号。"),
+    );
+    let mut tasks = tokio::task::JoinSet::new();
+    for account in accounts {
+        let state = state.clone();
+        tasks.spawn(async move {
+            let result = crate::mail::sync::sync_account(state.clone(), &account.id, None).await;
+            (account, result)
+        });
+    }
+
+    let mut succeeded = 0;
+    let mut new_messages = 0;
+    let mut failures = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok((_account, Ok(report))) => {
+                succeeded += 1;
+                new_messages += report.new_messages();
+                crate::mail::sync::emit_sync(&state, &report);
+            }
+            Ok((account, Err(error))) => {
+                crate::trace::log(&format!("tray sync | {}: {}", account.id, error.message));
+                let detail: String = error.message.chars().take(120).collect();
+                failures.push(format!("{}：{}", account.email, detail));
+            }
+            Err(error) => failures.push(format!("同步任务异常：{error}")),
+        }
+    }
+
+    update_tray_tooltip(&app).await;
+    if failures.is_empty() {
+        if new_messages == 0 {
+            notify_tray_sync(
+                &app,
+                "同步完成",
+                &format!("已检查 {succeeded} 个邮箱账号，没有新邮件。"),
+            );
+        }
+    } else {
+        let shown: Vec<_> = failures.iter().take(3).cloned().collect();
+        let remainder = failures.len().saturating_sub(shown.len());
+        let suffix = if remainder > 0 {
+            format!("；另有 {remainder} 个账号同步失败")
+        } else {
+            String::new()
+        };
+        let body = format!(
+            "成功 {succeeded}/{total} 个账号。{}{}",
+            shown.join("；"),
+            suffix
+        );
+        notify_tray_sync(
+            &app,
+            if succeeded == 0 {
+                "同步失败"
+            } else {
+                "同步部分失败"
+            },
+            &body,
+        );
+    }
+}
+
 /// Build the system tray with its right-click menu.
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, TRAY_SHOW, "显示主窗口", true, None::<&str>)?;
@@ -416,17 +516,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 show_main_window(app);
             }
             TRAY_SYNC => {
+                let app = app.clone();
                 let state = app.state::<std::sync::Arc<AppState>>();
                 let state = state.inner().clone();
-                tauri::async_runtime::spawn(async move {
-                    for account in state.store.accounts.all() {
-                        if let Ok(report) =
-                            crate::mail::sync::sync_account(state.clone(), &account.id, None).await
-                        {
-                            crate::mail::sync::emit_sync(&state, &report);
-                        }
-                    }
-                });
+                tauri::async_runtime::spawn(sync_from_tray(app, state));
             }
             TRAY_QUIT => {
                 // Release every EWS subscription before the process goes away.
