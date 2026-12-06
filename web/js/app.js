@@ -7892,6 +7892,15 @@ async function handleComposeAction(action) {
 
 function onSettingsChange(event) {
   const id = event.target.id;
+  if (id === 'startup-enabled') {
+    const input = event.target;
+    const enabled = input.checked;
+    input.disabled = true;
+    return saveSettings({ startWithSystem: enabled }, { quiet: true })
+      .then(() => toast(enabled ? '已启用登录时自动启动' : '已关闭登录时自动启动'))
+      .catch(() => { input.checked = state.settings?.startWithSystem === true; })
+      .finally(() => { input.disabled = false; });
+  }
   if (id === 'model-base') {
     const consent = $('#ai-content-consent');
     if (consent) consent.checked = false;

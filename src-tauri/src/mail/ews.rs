@@ -280,16 +280,22 @@ pub fn find_items_body(role: &str, limit: u32) -> String {
     )
 }
 
-pub fn get_items_body(ids: &[String]) -> String {
+fn get_items_body_with_mime(ids: &[String], include_mime: bool) -> String {
     let item_ids = ids
         .iter()
         .map(|id| format!(r#"<t:ItemId Id="{}"/>"#, xml_escape(id)))
         .collect::<Vec<_>>()
         .join("");
+    let include_mime = if include_mime {
+        "<t:IncludeMimeContent>true</t:IncludeMimeContent>"
+    } else {
+        ""
+    };
     format!(
         r#"<m:GetItem>
       <m:ItemShape>
         <t:BaseShape>IdOnly</t:BaseShape>
+        {include_mime}
         <t:BodyType>HTML</t:BodyType>
         <t:AdditionalProperties>
           <t:FieldURI FieldURI="item:Subject"/>
@@ -301,10 +307,13 @@ pub fn get_items_body(ids: &[String]) -> String {
           <t:FieldURI FieldURI="message:From"/>
         </t:AdditionalProperties>
       </m:ItemShape>
-      <m:IncludeMimeContent>true</m:IncludeMimeContent>
       <m:ItemIds>{item_ids}</m:ItemIds>
     </m:GetItem>"#
     )
+}
+
+pub fn get_items_body(ids: &[String]) -> String {
+    get_items_body_with_mime(ids, true)
 }
 
 /// List the newest items in a folder (headers + received time, no body).
@@ -348,7 +357,16 @@ pub async fn get_items(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let xml = call(http, acc, cred, &get_items_body(ids)).await?;
+    let xml = match call(http, acc, cred, &get_items_body(ids)).await {
+        Ok(xml) => xml,
+        Err(err) if mime_content_unsupported(&err) => {
+            crate::trace::log(&format!(
+                "ews | GetItem 的 MimeContent 不受服务器支持，改用结构化正文: {err}"
+            ));
+            call(http, acc, cred, &get_items_body_with_mime(ids, false)).await?
+        }
+        Err(err) => return Err(err),
+    };
     Ok(parse_get_items(&xml))
 }
 
@@ -363,7 +381,15 @@ pub async fn get_item_ref(
     cred: &Credential,
     id: &str,
 ) -> Result<(String, String), String> {
-    let xml = call(http, acc, cred, &get_items_body(&[id.to_string()])).await?;
+    // This lookup only needs ItemId/ChangeKey; avoiding MimeContent keeps it
+    // compatible with EWS servers that do not expose the MIME property.
+    let xml = call(
+        http,
+        acc,
+        cred,
+        &get_items_body_with_mime(&[id.to_string()], false),
+    )
+    .await?;
     parse_get_items(&xml)
         .into_iter()
         .next()
@@ -1813,6 +1839,101 @@ mod tests {
         assert!(error.contains("Exchange.asmx"), "{error}");
     }
 
+    #[tokio::test]
+    async fn get_items_retries_without_mime_when_a_hosted_ews_server_rejects_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let account: Account = serde_json::from_value(serde_json::json!({
+            "id": "ews-test",
+            "providerId": "custom",
+            "email": "person@example.com",
+            "username": "person",
+            "ews": { "url": format!("http://{address}/EWS/Exchange.asmx") }
+        }))
+        .unwrap();
+        let server = tokio::spawn(async move {
+            for (include_mime, body) in [
+                (
+                    true,
+                    format!(
+                        r#"<s:Envelope xmlns:s="{NS_SOAP}" xmlns:m="{NS_M}" xmlns:t="{NS_T}">
+<s:Body><m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Error">
+<m:MessageText>IncludeMimeContent is not supported</m:MessageText>
+<m:ResponseCode>ErrorInvalidPropertySet</m:ResponseCode>
+</m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>"#
+                    ),
+                ),
+                (
+                    false,
+                    format!(
+                        r#"<s:Envelope xmlns:s="{NS_SOAP}" xmlns:m="{NS_M}" xmlns:t="{NS_T}">
+<s:Body><m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Success">
+<m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message>
+<t:ItemId Id="item-1" ChangeKey="key-1"/><t:Body BodyType="Text">hosted EWS body</t:Body>
+</t:Message></m:Items></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>"#
+                    ),
+                ),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut length = 0;
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("POST /EWS/Exchange.asmx "));
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                let mut request = vec![0; length];
+                socket.read_exact(&mut request).await.unwrap();
+                let request = String::from_utf8(request).unwrap();
+                assert_eq!(
+                    request.contains("<t:IncludeMimeContent>true</t:IncludeMimeContent>"),
+                    include_mime
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap();
+
+        let items = get_items(
+            &http,
+            &account,
+            &Credential::Password("password".into()),
+            &["item-1".into()],
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].item_id, "item-1");
+        assert_eq!(items[0].body, "hosted EWS body");
+    }
+
     fn find_response(flag: &str) -> String {
         format!(
             r#"<?xml version="1.0"?>
@@ -1939,6 +2060,20 @@ mod tests {
         assert!(find_items_body("inbox", 10).contains(r#"FieldURI="item:Flag""#));
         assert!(get_items_body(&["x".into()]).contains(r#"FieldURI="item:Flag""#));
         assert!(get_items_body(&["x".into()]).contains("<t:BodyType>HTML</t:BodyType>"));
+    }
+
+    #[test]
+    fn mime_content_is_requested_inside_the_item_shape() {
+        let body = get_items_body(&["x".into()]);
+        let shape = body
+            .split_once("<m:ItemShape>")
+            .unwrap()
+            .1
+            .split_once("</m:ItemShape>")
+            .unwrap()
+            .0;
+        assert!(shape.contains("<t:IncludeMimeContent>true</t:IncludeMimeContent>"));
+        assert!(!body.contains("<m:IncludeMimeContent>"));
     }
 
     #[test]
