@@ -1,73 +1,75 @@
 # MailMuse
 
-**Cliente de correo de escritorio de código abierto y centrado en el uso local.** Creado con Rust y Tauri v2, MailMuse guarda el correo y la configuración en tu dispositivo. Las funciones de IA usan el modelo que elijas (tu propia clave API u Ollama local); el contenido de los mensajes no pasa por ningún servidor de MailMuse.
+**Cliente de correo de escritorio de código abierto y con prioridad local.** MailMuse está creado con Rust y Tauri v2. Los correos y datos de las cuentas permanecen en tu dispositivo y se cifran según el nivel de seguridad que elijas durante la configuración inicial. La IA es opcional; cuando se activa, el contenido necesario se envía directamente al servicio que configures, sin pasar por un servidor de MailMuse.
 
-[简体中文](../README.md) · [繁體中文](README-zh-TW.md) · [English](README-en.md) · [日本語](README-ja.md) · [한국어](README-ko.md) · [Français](README-fr.md) · [Deutsch](README-de.md)
+[简体中文](../README.md) · [繁體中文](README-zh-TW.md) · [English](README-en.md) · [日本語](README-ja.md) · [한국어](README-ko.md) · [Français](README-fr.md) · [Deutsch](README-de.md) · [Español](README-es.md)
 
-[Descargar la última versión](https://github.com/fxxkmkd/MailMuse/releases/latest) · Windows 10/11 · Gratis y de código abierto
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](../LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey.svg)](https://github.com/fxxkmkd/MailMuse/releases/latest)
+[![Release](https://github.com/fxxkmkd/MailMuse/actions/workflows/release.yml/badge.svg)](https://github.com/fxxkmkd/MailMuse/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/fxxkmkd/MailMuse?label=latest)](https://github.com/fxxkmkd/MailMuse/releases/latest)
+
+**[Descargar MailMuse](https://github.com/fxxkmkd/MailMuse/releases/latest)** · Windows 10 / 11 · Licencia MIT
 
 ## Funciones
 
-- Interfaz inspirada en Gmail, conversaciones agrupadas, atajos de teclado, panel de lectura plegable y búsqueda local rápida.
-- Inicio de sesión con Google y Microsoft, además de IMAP/SMTP, POP3, Exchange EWS y Windows Simple MAPI.
-- Sincronización en tiempo real para IMAP y Exchange, con avisos de correo nuevo.
-- Borradores guardados automáticamente, firmas, alias de envío, aviso de archivos adjuntos y opción para deshacer el envío.
-- Resúmenes, extracción de tareas, borradores de respuesta y búsqueda semántica con tu proveedor de IA o Ollama local.
-- Traducción, lectura en voz alta y dictado con la voz del sistema.
-- Contactos locales, centro de archivos adjuntos, vista previa, etiquetas de importancia y sincronización bidireccional de lectura y favoritos.
+- Organiza mensajes en conversaciones y ofrece búsqueda local con filtros tipo Gmail, atajos de teclado y un panel de lectura ajustable.
+- Inicio de sesión con OAuth de Google / Microsoft y compatibilidad con IMAP/SMTP, POP3, Exchange EWS y Windows Simple MAPI.
+- IMAP IDLE y EWS StreamingSubscription reciben cambios cuando el servidor lo permite; si no, se utiliza la consulta periódica. POP3 siempre se consulta periódicamente.
+- Redacción con guardado automático de borradores, firmas, alias de remitente, aviso de adjuntos y cinco segundos para deshacer el envío. Incluye centro de adjuntos, contactos locales y exportación EML.
+- Resúmenes de IA, extracción de tareas, borradores de respuesta y búsqueda semántica opcionales; también traducción, lectura en voz alta y dictado del sistema.
+- En la primera configuración puedes elegir el cifrado de datos locales: desbloqueo automático con el almacén del sistema, modo portátil con contraseña maestra o bloqueo automático tras cinco minutos de inactividad.
+- Interfaz en chino simplificado y tradicional, inglés, japonés, coreano, francés, alemán y español.
 
-## Instalación e inicio rápido
+## Instalación y primeros pasos
 
-Descarga el instalador `.exe` desde [Releases](https://github.com/fxxkmkd/MailMuse/releases/latest) y sigue los pasos. Se instala solo para el usuario actual y no requiere permisos de administrador. Necesita Microsoft Edge WebView2 Runtime; el instalador te ayudará a instalarlo si falta.
+Descarga un instalador para Windows desde [Releases](https://github.com/fxxkmkd/MailMuse/releases/latest) y sigue las instrucciones. Se instala solo para el usuario actual y no requiere permisos de administrador. Se necesita Microsoft Edge WebView2 Runtime; el instalador te ayudará a instalarlo si falta.
 
-1. Añade una cuenta con Google/Microsoft o elige un proveedor e introduce tu dirección de correo y la contraseña de aplicación.
-2. Opcional: configura OpenAI, Anthropic, Gemini, Ollama o un servicio compatible con la API de OpenAI en **Configuración → Modelos de IA**.
-3. Lee, redacta, traduce y organiza tu correo. Las acciones de IA usan la conversación seleccionada.
+1. Al iniciar por primera vez, elige el idioma de la interfaz y el nivel de cifrado local. Los modos portátil y estricto requieren una contraseña maestra; guárdala en un lugar seguro.
+2. Añade una cuenta mediante el proceso de inicio de sesión del proveedor o selecciona un protocolo e introduce los datos del servidor. Lo habitual es usar IMAP/SMTP; algunos proveedores exigen una contraseña de aplicación.
+3. La IA y la traducción son opcionales. Configura un proveedor, un modelo o Ollama local en Ajustes.
 
-## Privacidad
+## Privacidad y seguridad
 
-MailMuse no tiene sistema de cuentas, telemetría ni sincronización en la nube. El correo y las credenciales se guardan localmente. Las solicitudes de IA se envían directamente al proveedor configurado; consulta sus condiciones de privacidad antes de usarlo.
+- Los mensajes, adjuntos, borradores, credenciales de las cuentas y ajustes se cifran en el dispositivo. Esto protege los datos locales, pero no ofrece cifrado de extremo a extremo OpenPGP / S/MIME entre remitente y destinatario.
+- MailMuse no puede restablecer la contraseña maestra de los modos portátil y estricto. Sin la contraseña ni una copia de seguridad, los datos cifrados no se pueden recuperar. Los mensajes y adjuntos exportados podrían no estar cifrados. Consulta [cifrado local y flujo de datos](security.md).
+- Las funciones de IA y traducción solicitan consentimiento explícito antes de enviar el contenido necesario al servicio configurado. Cada proveedor determina sus propias prácticas de tratamiento y conservación.
+- Los resúmenes automáticos están desactivados de forma predeterminada. La ocultación de direcciones de correo y algunos números de teléfono está activada, pero no elimina toda la información personal. Debes revisar los borradores de IA; nunca se envían automáticamente.
+- Ollama ejecuta la inferencia localmente. Las solicitudes a servicios alojados van directamente al proveedor configurado. MailMuse no tiene cuentas, telemetría ni sincronización en la nube.
 
-## Guía de uso detallada
+## Protocolos y limitaciones
 
-### Sincronización y búsqueda
+- Las notificaciones push dependen del servidor. IMAP usa IDLE; EWS puede usar StreamingSubscription si está disponible y, de lo contrario, consulta periódicamente. POP3 no admite push ni sincroniza el estado de lectura del servidor.
+- EWS utiliza autenticación Basic, que el servicio alojado debe permitir. Las notificaciones push de EWS también dependen de la implementación y las políticas del proveedor.
+- Simple MAPI solo cubre la bandeja de entrada, requiere Outlook en este equipo y la misma arquitectura de 32 o 64 bits para Outlook y MailMuse.
+- Los adjuntos tienen un límite de 20 MB por mensaje; los archivos de mensajes sin procesar, de 48 MB.
+- El envío programado requiere que MailMuse siga abierto. Los envíos programados que fallen no se reintentan automáticamente.
 
-MailMuse agrupa los mensajes relacionados usando las cabeceras Message-ID, In-Reply-To y References; si faltan, utiliza el asunto normalizado como alternativa. Cada cuenta IMAP mantiene una conexión IDLE y sincroniza los cambios de forma incremental. Exchange usa una StreamingSubscription renovable. POP3 consulta el servidor periódicamente y no proporciona el estado de lectura del servidor. La lista carga primero metadatos ligeros y obtiene el cuerpo cuando hace falta; al desplazarte se cargan mensajes anteriores.
+Actualmente se distribuyen instaladores para Windows 10/11. La autenticación, las carpetas, las notificaciones y las políticas del servidor varían según el proveedor y pueden afectar a las funciones disponibles.
 
-La búsqueda es local y admite filtros similares a Gmail: from:, subject:, has:attachment, is:unread, after: y larger:. La búsqueda semántica opcional envía al modelo configurado solo el remitente, la fecha, el asunto y un fragmento de los posibles resultados.
+## Ubicación de los datos
 
-### Redacción y gestión del correo
+De forma predeterminada, la carpeta de datos se encuentra junto a la aplicación. Si no se puede escribir allí, MailMuse usa la carpeta de datos de aplicaciones del usuario. Define `MAILMUSE_DATA_DIR` antes de iniciar la aplicación para elegir otra ubicación. Cierra MailMuse antes de hacer una copia de seguridad de toda la carpeta; contiene la caché de correo e información sensible. Al desinstalar la aplicación, la carpeta no se elimina automáticamente.
 
-El editor permite dar formato, añadir varios destinatarios y configurar firmas y alias de envío por cuenta; los borradores se guardan automáticamente. Puede avisar si el texto menciona un archivo adjunto pero no se ha seleccionado ninguno. Los mensajes enviados se pueden deshacer durante cinco segundos. Las respuestas y las respuestas a todos usan las cabeceras para determinar los destinatarios y excluyen tus propias direcciones.
-
-El centro de archivos adjuntos reúne los elementos no insertados en línea de todos los mensajes. Puedes filtrar por nombre, abrir o guardar un archivo sin buscar primero el mensaje original. Las imágenes y los PDF se previsualizan en el panel de lectura; otros formatos se abren con una aplicación del sistema. El mensaje original se puede exportar como EML.
-
-### Configuración de IA, traducción y voz
-
-La IA es opcional. Elige un proveedor y un modelo en Configuración → Modelos de IA. Introduce una clave solo para los servicios que la necesiten y prueba la conexión antes de usarla. Para Ollama local, inicia el servicio en http://127.0.0.1:11434 después de descargar un modelo. La lista de modelos consulta el servicio configurado; un nombre sugerido no garantiza que el proveedor lo ofrezca.
-
-Hay varios motores de traducción, incluidos Microsoft Edge y modelos de IA. La lectura en voz alta y el dictado usan los componentes de voz de Windows; las voces disponibles dependen de los idiomas instalados.
-
-### Ubicación de datos, copias de seguridad y privacidad
-
-De forma predeterminada, el perfil se guarda en la carpeta data junto al ejecutable. Define MAILMUSE_DATA_DIR antes de iniciar la aplicación para elegir otra ubicación. Cierra MailMuse y copia toda la carpeta de datos: contiene el correo local, la configuración y las credenciales. Al desinstalar la aplicación, esta carpeta se conserva. Protege las copias porque pueden contener secretos.
-
-MailMuse no ofrece sincronización en la nube ni recuperación de cuentas. Si configuras un proveedor de IA alojado, la información limitada descrita anteriormente se envía directamente a ese proveedor y queda sujeta a sus condiciones y política de conservación. Ollama procesa los modelos localmente, aunque descargarlos requiere conexión a Internet.
-
-### Otras limitaciones
-
-La versión distribuida actualmente está destinada a Windows 10/11. Simple MAPI solo cubre la bandeja de entrada y Outlook y MailMuse deben tener la misma arquitectura (ambos de 32 o ambos de 64 bits). Los adjuntos tienen un límite de 20 MB por mensaje y los mensajes originales, de 48 MB. El envío programado requiere que MailMuse siga abierto; los envíos fallidos no se reintentan automáticamente.
-
-## Notas de desarrollo
-
-web/ contiene el frontend de módulos ES sin paso de compilación; src-tauri/ contiene la aplicación Rust/Tauri. No hace falta instalar ni empaquetar dependencias del frontend. Al publicar una etiqueta de versión se inicia el flujo que crea los instaladores de Windows, pero dicho flujo no sustituye las pruebas locales.
-
-
-## Documentación
+## Documentación y desarrollo
 
 - [Arquitectura y funciones](architecture.md)
 - [Configuración de OAuth](oauth.md)
 - [Detección automática de servidores de correo](discovery.md)
+- [Seguridad, cifrado y flujo de datos de IA](security.md)
 - [Guía de la interfaz](ui.md)
 
-Licencia MIT; consulta [LICENSE](../LICENSE).
+El frontend usa módulos ES nativos en `web/`; la aplicación Rust/Tauri está en `src-tauri/`. Ejecuta estas comprobaciones:
+
+```bash
+cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
+node --test web/tests/to-command.test.mjs
+```
+
+Al subir una etiqueta de versión, GitHub Actions comprueba las políticas de dependencias y crea los instaladores de Windows.
+
+## Licencia
+
+MIT; consulta [LICENSE](../LICENSE).

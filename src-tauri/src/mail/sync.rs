@@ -53,6 +53,7 @@ pub struct RemoteRow {
     pub parsed: Option<mime::Parsed>,
     /// Present when the transport write-back needs an opaque id (EWS).
     pub remote: Option<RemoteRef>,
+    ews_body_pending: Option<bool>,
 }
 
 impl RemoteRow {
@@ -63,6 +64,7 @@ impl RemoteRow {
             flags,
             parsed: Some(parsed),
             remote: None,
+            ews_body_pending: None,
         }
     }
 
@@ -73,6 +75,7 @@ impl RemoteRow {
             flags,
             parsed: None,
             remote: None,
+            ews_body_pending: None,
         }
     }
 
@@ -84,6 +87,16 @@ impl RemoteRow {
                 change_key: change_key.to_string(),
             });
         }
+        self
+    }
+
+    fn pending_ews_body(mut self) -> Self {
+        self.ews_body_pending = Some(true);
+        self
+    }
+
+    fn complete_ews_body(mut self) -> Self {
+        self.ews_body_pending = Some(false);
         self
     }
 }
@@ -99,6 +112,8 @@ pub struct SyncReport {
     #[serde(flatten)]
     changes: PersistReport,
 }
+
+type FetchResult = (Vec<RemoteRow>, u32, String, Option<(u32, u32)>);
 
 impl SyncReport {
     pub fn new_messages(&self) -> usize {
@@ -160,7 +175,8 @@ async fn sync_account_locked(
         accounts::credential(&state, &account).await?
     };
 
-    let (remote, total, mailbox) = fetch_role(&state, &account, &cred, "inbox", limit).await?;
+    let (remote, total, mailbox, cursor) =
+        fetch_role(&state, &account, &cred, "inbox", limit).await?;
     if !state.vault.is_unlocked() {
         return Err(ApiError::bad("同步期间本地保险库已锁定；请解锁后重试"));
     }
@@ -174,17 +190,18 @@ async fn sync_account_locked(
     let mailbox_for_persist = mailbox.clone();
     let role_for_persist = role.clone();
     let changes = tokio::task::spawn_blocking(move || {
-        persist(
-            &state_for_persist,
+        persist_with_cursor(
+            &state_for_persist.store,
+            &state_for_persist.data_dir,
             &account_id_for_persist,
             &mailbox_for_persist,
             &role_for_persist,
             remote,
+            cursor,
         )
     })
     .await
-    .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))?;
-
+    .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))??;
     // 垃圾邮件 is the one folder the background pipeline must not skip: a
     // misfiled invoice never shows up in INBOX, so "sync everything the user
     // cares about" has to include it. Throttled per account to keep the 20 s
@@ -268,7 +285,7 @@ pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResu
     // UIDs from before a UIDVALIDITY bump name completely different messages.
     // Asking for `UID <huge>:*` then returns nothing forever, so the mailbox is
     // dropped and re-seeded rather than left silently stale.
-    if mailbox_was_renewed(&state, account_id, "INBOX", delta.uid_validity) {
+    if mailbox_was_renewed(&state, account_id, "INBOX", delta.uid_validity)? {
         return sync_account_locked(state, account_id, None).await;
     }
 
@@ -290,7 +307,7 @@ pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResu
             "INBOX",
             delta.uid_validity,
             delta.highest_uid.max(after),
-        );
+        )?;
     }
     spawn_junk(state.clone(), account.clone(), cred.clone(), 120);
     Ok(report)
@@ -329,15 +346,15 @@ pub(crate) fn mailbox_was_renewed(
     account_id: &str,
     mailbox: &str,
     remote_validity: u32,
-) -> bool {
+) -> ApiResult<bool> {
     if !state.vault.is_unlocked() {
-        return false;
+        return Err(ApiError::bad("同步期间本地保险库已锁定；请解锁后重试"));
     }
     let Some(stored) = state.store.mailbox_cursor(account_id, mailbox) else {
-        return false;
+        return Ok(false);
     };
     if !renewal_detected(Some(stored.uid_validity), remote_validity) {
-        return false;
+        return Ok(false);
     }
     // The wire name is what `Message.mailbox` holds; compare both so a cursor
     // recorded against a decoded name still matches its wire-named rows.
@@ -361,19 +378,19 @@ pub(crate) fn mailbox_was_renewed(
         .collect();
     let dropped = stale.len();
     if !stale.is_empty() {
-        let _ = state.store.messages.delete_many(&stale);
+        state.store.messages.delete_many(&stale)?;
         for id in &stale {
             crate::blob::remove(&state.data_dir, id);
         }
     }
     state
         .store
-        .put_mailbox_cursor(account_id, mailbox, remote_validity, 0);
+        .put_mailbox_cursor(account_id, mailbox, remote_validity, 0)?;
     crate::trace::log(&format!(
         "sync | {account_id} 的 {mailbox} 换了 UIDVALIDITY（{} → {remote_validity}），已清空 {dropped} 封本地邮件准备重建",
         stored.uid_validity
     ));
-    true
+    Ok(true)
 }
 
 /// Re-read the newest `limit` messages of INBOX so server-side flag and move
@@ -392,7 +409,8 @@ pub async fn refresh_window(
     }
     let account = accounts::get(&state, account_id)?;
     let cred = accounts::credential(&state, &account).await?;
-    let (remote, total, mailbox) = fetch_role(&state, &account, &cred, "inbox", limit).await?;
+    let (remote, total, mailbox, cursor) =
+        fetch_role(&state, &account, &cred, "inbox", limit).await?;
     if !state.vault.is_unlocked() {
         return Err(ApiError::bad("同步期间本地保险库已锁定；请解锁后重试"));
     }
@@ -401,17 +419,18 @@ pub async fn refresh_window(
     let account_id_for_persist = account.id.clone();
     let mailbox_for_persist = mailbox.clone();
     let changes = tokio::task::spawn_blocking(move || {
-        persist(
-            &state_for_persist,
+        persist_with_cursor(
+            &state_for_persist.store,
+            &state_for_persist.data_dir,
             &account_id_for_persist,
             &mailbox_for_persist,
             &role,
             remote,
+            cursor,
         )
     })
     .await
-    .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))?;
-
+    .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))??;
     // An IDLE wake-up that found nothing new is still a successful sync: the
     // settings page shows 尚未同步 whenever this is not touched, so a quiet
     // mailbox used to look like a broken one.
@@ -445,7 +464,7 @@ async fn fetch_role(
     cred: &imap::Credential,
     role: &str,
     limit: u32,
-) -> ApiResult<(Vec<RemoteRow>, u32, String)> {
+) -> ApiResult<FetchResult> {
     match account.usable_transport() {
         "ews" => {
             let items = ews::find_items(&state.http_ews(), account, cred, role, limit).await?;
@@ -464,17 +483,38 @@ async fn fetch_role(
             // fiftieth with a placeholder body, and it was never repaired because
             // the next sync saw the row and stopped asking.
             let known = known_uids_in(state, &account.id, name);
+            let pending: Vec<Message> = state
+                .store
+                .messages_for_account(&account.id)
+                .into_iter()
+                .filter(|m| {
+                    m.mailbox.eq_ignore_ascii_case(name)
+                        && m.ews_body_pending
+                        && !m.remote_id.is_empty()
+                })
+                .collect();
             const EWS_BODY_BATCH: usize = 50;
-            let ids: Vec<String> = items
+            let mut ids: Vec<String> = items
                 .iter()
-                .filter(|i| !known.contains(&stable_uid(&i.item_id)))
+                .filter(|i| {
+                    !known.contains(&stable_uid(&i.item_id))
+                        || pending.iter().any(|m| m.remote_id == i.item_id)
+                })
                 .map(|i| i.item_id.clone())
                 .collect();
+            ids.extend(pending.iter().map(|m| m.remote_id.clone()));
+            ids.sort();
+            ids.dedup();
             let mut bodies: HashMap<String, ews::EwsItem> = HashMap::new();
             for chunk in ids.chunks(EWS_BODY_BATCH) {
-                if let Ok(full) = ews::get_items(&state.http_ews(), account, cred, chunk).await {
-                    for item in full {
-                        bodies.insert(item.item_id.clone(), item);
+                match ews::get_items(&state.http_ews(), account, cred, chunk).await {
+                    Ok(full) => {
+                        for item in full {
+                            bodies.insert(item.item_id.clone(), item);
+                        }
+                    }
+                    Err(error) => {
+                        crate::trace::log(&format!("ews | 正文获取失败，将重试: {error}"))
                     }
                 }
             }
@@ -487,13 +527,20 @@ async fn fetch_role(
                 let uid = stable_uid(&item.item_id);
                 let full = bodies.get(&item.item_id);
                 let row = match full {
-                    Some(full) => RemoteRow::body(uid, ews::flags_for(full), ews::to_parsed(full)),
+                    Some(full) => RemoteRow::body(uid, ews::flags_for(full), ews::to_parsed(full))
+                        .complete_ews_body(),
                     None if known.contains(&uid) => {
-                        RemoteRow::flags_only(uid, ews::flags_for(item))
+                        let row = RemoteRow::flags_only(uid, ews::flags_for(item));
+                        if pending.iter().any(|m| m.remote_id == item.item_id) {
+                            row.pending_ews_body()
+                        } else {
+                            row
+                        }
                     }
                     // GetItem failed for a brand-new item: keep the row with the
                     // header-only shape so the list still shows it.
-                    None => RemoteRow::body(uid, ews::flags_for(item), ews::to_parsed(item)),
+                    None => RemoteRow::body(uid, ews::flags_for(item), ews::to_parsed(item))
+                        .pending_ews_body(),
                 };
                 // `FindItem` already returned the id and ChangeKey; the
                 // `GetItem` copy is newer when it exists (and is required when
@@ -501,7 +548,19 @@ async fn fetch_role(
                 let source = full.filter(|f| !f.change_key.is_empty()).unwrap_or(item);
                 converted.push(row.with_remote(&source.item_id, &source.change_key));
             }
-            Ok((converted, items.len() as u32, name.to_string()))
+            for old in pending
+                .iter()
+                .filter(|old| !items.iter().any(|i| i.item_id == old.remote_id))
+            {
+                if let Some(full) = bodies.get(&old.remote_id) {
+                    converted.push(
+                        RemoteRow::body(old.uid, ews::flags_for(full), ews::to_parsed(full))
+                            .complete_ews_body()
+                            .with_remote(&full.item_id, &full.change_key),
+                    );
+                }
+            }
+            Ok((converted, items.len() as u32, name.to_string(), None))
         }
         "mapi" => {
             // 惰性探测：只在用户手动同步 MAPI 账号时（首次）触发 MAPILogon。
@@ -533,7 +592,7 @@ async fn fetch_role(
                     )
                 })
                 .collect::<Vec<_>>();
-            Ok((converted, total, "Inbox".to_string()))
+            Ok((converted, total, "Inbox".to_string(), None))
         }
         "pop3" => {
             let acc = account.clone();
@@ -549,7 +608,7 @@ async fn fetch_role(
                 .into_iter()
                 .map(|r| RemoteRow::body(r.uid, r.flags, r.parsed))
                 .collect::<Vec<_>>();
-            Ok((converted, total, "INBOX".to_string()))
+            Ok((converted, total, "INBOX".to_string(), None))
         }
         _ => fetch_imap_window(state, account, cred, role, limit).await,
     }
@@ -582,7 +641,7 @@ async fn fetch_imap_window(
     cred: &imap::Credential,
     role: &str,
     limit: u32,
-) -> ApiResult<(Vec<RemoteRow>, u32, String)> {
+) -> ApiResult<FetchResult> {
     let acc = account.clone();
     let credential = cred.clone();
     let wanted = role.to_string();
@@ -596,7 +655,7 @@ async fn fetch_imap_window(
     // messages, so the local copy is dropped *before* phase 2 decides what is
     // new. The window itself was read under the new validity, so it stays
     // usable — no second round-trip is needed.
-    mailbox_was_renewed(state, &account.id, &window.mailbox, window.uid_validity);
+    mailbox_was_renewed(state, &account.id, &window.mailbox, window.uid_validity)?;
     finish_window(state, account, cred, window).await
 }
 
@@ -606,7 +665,7 @@ async fn finish_window(
     account: &crate::model::Account,
     cred: &imap::Credential,
     window: imap::Window,
-) -> ApiResult<(Vec<RemoteRow>, u32, String)> {
+) -> ApiResult<FetchResult> {
     let known = known_uids_in(state, &account.id, &window.mailbox);
     let need = uids_needing_bodies(&window, &known);
 
@@ -655,13 +714,8 @@ async fn finish_window(
         .max()
         .unwrap_or(0)
         .max(previous);
-    if window.uid_validity != 0 {
-        state
-            .store
-            .put_mailbox_cursor(&account.id, &window.mailbox, window.uid_validity, highest);
-    }
-
-    Ok((rows, window.total, window.mailbox))
+    let cursor = (window.uid_validity != 0).then_some((window.uid_validity, highest));
+    Ok((rows, window.total, window.mailbox, cursor))
 }
 
 /// Sync the spam folder as part of a normal inbox sync.
@@ -685,7 +739,7 @@ async fn pull_junk(
         return;
     }
     match fetch_role(state, account, cred, "spam", limit).await {
-        Ok((remote, _total, mailbox)) => {
+        Ok((remote, _total, mailbox, cursor)) => {
             if remote.is_empty() {
                 return;
             }
@@ -694,21 +748,27 @@ async fn pull_junk(
             let account_id = account.id.clone();
             let mailbox_for_persist = mailbox.clone();
             let persisted = tokio::task::spawn_blocking(move || {
-                persist(
-                    &state_for_persist,
+                persist_with_cursor(
+                    &state_for_persist.store,
+                    &state_for_persist.data_dir,
                     &account_id,
                     &mailbox_for_persist,
                     &role,
                     remote,
+                    cursor,
                 )
             })
             .await;
             match persisted {
-                Ok(report) if report.new_messages > 0 => {
+                Ok(Ok(report)) if report.new_messages > 0 => {
                     let count = report.new_messages;
                     crate::trace::log(&format!("sync | junk folder added {count} message(s)"));
                 }
-                Ok(_) => {}
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    state.release_folder_sync(&key);
+                    crate::trace::log(&format!("sync | 垃圾邮件持久化失败: {}", err.message));
+                }
                 Err(err) => {
                     crate::trace::log(&format!("sync | 垃圾邮件持久化失败: {err}"));
                 }
@@ -742,7 +802,7 @@ fn spawn_junk(
 /// scrolls to the end of a folder.
 pub async fn backfill(state: Arc<AppState>, account_id: &str, folder: &str) -> ApiResult<usize> {
     let account = accounts::get(&state, account_id)?;
-    if account.usable_transport() != "imap" {
+    if !matches!(account.usable_transport(), "imap" | "pop3" | "ews") {
         return Ok(0);
     }
     // Backfill writes whole `Message` rows (flags included). Serialise it with
@@ -750,6 +810,25 @@ pub async fn backfill(state: Arc<AppState>, account_id: &str, folder: &str) -> A
     // persist a pre-read snapshot right after the user marked it read.
     let lock = state.sync_lock(account_id);
     let _guard = lock.lock().await;
+    if account.usable_transport() == "ews" {
+        let role = providers::role_for_folder(folder);
+        return backfill_ews(state, &account, &role).await;
+    }
+    if account.usable_transport() == "pop3" {
+        let cred = accounts::credential(&state, &account).await?;
+        let (remote, _, mailbox, _) = fetch_role(&state, &account, &cred, "inbox", 200).await?;
+        let fetched = remote.len();
+        if fetched > 0 {
+            let state_for_persist = state.clone();
+            let account_id = account.id.clone();
+            tokio::task::spawn_blocking(move || {
+                persist(&state_for_persist, &account_id, &mailbox, "inbox", remote)
+            })
+            .await
+            .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))??;
+        }
+        return Ok(fetched);
+    }
     let role = providers::role_for_folder(folder);
     let wanted_name = providers::decode_modified_utf7(folder);
     // A custom folder has no role of its own (`role_for_folder` says "custom"
@@ -806,12 +885,116 @@ pub async fn backfill(state: Arc<AppState>, account_id: &str, folder: &str) -> A
         )
     })
     .await
-    .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))?;
+    .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))??;
     if is_inbox {
         let _ = state
             .events
             .send(serde_json::json!({ "type": "inbox_changed" }));
     }
+    Ok(fetched)
+}
+
+async fn backfill_ews(
+    state: Arc<AppState>,
+    account: &crate::model::Account,
+    role: &str,
+) -> ApiResult<usize> {
+    let mailbox = ews_mailbox(role).ok_or_else(|| ApiError::bad("不支持同步此 EWS 文件夹"))?;
+    let cred = accounts::credential(&state, account).await?;
+    let offset = state
+        .store
+        .mailbox_cursor(&account.id, mailbox)
+        .filter(|c| c.uid_validity == 0)
+        .map(|c| c.last_uid)
+        .unwrap_or(0);
+    const PAGE_SIZE: u32 = 200;
+    let page = ews::find_items_page(&state.http_ews(), account, &cred, role, PAGE_SIZE, offset)
+        .await
+        .map_err(ApiError::upstream)?;
+    let known = known_uids_in(&state, &account.id, mailbox);
+    let pending: Vec<Message> = state
+        .store
+        .messages_for_account(&account.id)
+        .into_iter()
+        .filter(|m| m.mailbox.eq_ignore_ascii_case(mailbox) && m.ews_body_pending)
+        .collect();
+    let mut ids: Vec<String> = page
+        .items
+        .iter()
+        .filter(|item| {
+            !known.contains(&stable_uid(&item.item_id))
+                || pending.iter().any(|m| m.remote_id == item.item_id)
+        })
+        .map(|item| item.item_id.clone())
+        .collect();
+    ids.extend(pending.iter().map(|m| m.remote_id.clone()));
+    ids.sort();
+    ids.dedup();
+    let mut bodies = HashMap::new();
+    for batch in ids.chunks(50) {
+        match ews::get_items(&state.http_ews(), account, &cred, batch).await {
+            Ok(items) => {
+                for item in items {
+                    bodies.insert(item.item_id.clone(), item);
+                }
+            }
+            Err(err) => crate::trace::log(&format!("ews | 回填正文失败，将重试: {err}")),
+        }
+    }
+
+    let mut rows = Vec::with_capacity(page.items.len() + pending.len());
+    for item in &page.items {
+        let uid = stable_uid(&item.item_id);
+        let full = bodies.get(&item.item_id);
+        let row =
+            match full {
+                Some(full) => RemoteRow::body(uid, ews::flags_for(full), ews::to_parsed(full))
+                    .complete_ews_body(),
+                None if known.contains(&uid) => {
+                    let row = RemoteRow::flags_only(uid, ews::flags_for(item));
+                    if pending.iter().any(|m| m.remote_id == item.item_id) {
+                        row.pending_ews_body()
+                    } else {
+                        row
+                    }
+                }
+                None => RemoteRow::body(uid, ews::flags_for(item), ews::to_parsed(item))
+                    .pending_ews_body(),
+            };
+        let reference = full
+            .filter(|item| !item.change_key.is_empty())
+            .unwrap_or(item);
+        rows.push(row.with_remote(&reference.item_id, &reference.change_key));
+    }
+    for old in pending
+        .iter()
+        .filter(|m| !page.items.iter().any(|item| item.item_id == m.remote_id))
+    {
+        if let Some(full) = bodies.get(&old.remote_id) {
+            rows.push(
+                RemoteRow::body(old.uid, ews::flags_for(full), ews::to_parsed(full))
+                    .complete_ews_body()
+                    .with_remote(&full.item_id, &full.change_key),
+            );
+        }
+    }
+
+    let fetched = rows.len();
+    if !rows.is_empty() {
+        let state_for_persist = state.clone();
+        let account_id = account.id.clone();
+        let mailbox = mailbox.to_owned();
+        let role = role.to_owned();
+        tokio::task::spawn_blocking(move || {
+            persist(&state_for_persist, &account_id, &mailbox, &role, rows)
+        })
+        .await
+        .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))??;
+    }
+    let next_offset = page.next_offset.unwrap_or(page.total.max(offset));
+    state
+        .store
+        .put_mailbox_cursor(&account.id, mailbox, 0, next_offset)?;
     Ok(fetched)
 }
 
@@ -846,7 +1029,7 @@ pub(crate) async fn ingest_remote(
             )
         })
         .await
-        .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))?;
+        .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))??;
     }
 
     let mut updated = account.clone();
@@ -893,10 +1076,17 @@ pub async fn sync_folder(
         return Err(ApiError::bad("本地保险库已锁定，无法同步邮件"));
     }
     let account = accounts::get(&state, account_id)?;
-    // POP3/EWS/MAPI expose a single inbox; there is no folder to open.
-    if account.usable_transport() != "imap" {
+    if !matches!(account.usable_transport(), "imap" | "ews") {
         return Ok(None);
     }
+    let folder = if account.usable_transport() == "ews" {
+        match providers::role_for_folder(folder).as_str() {
+            role @ ("inbox" | "sent" | "drafts" | "trash" | "spam" | "archive") => role.to_string(),
+            _ => return Ok(None),
+        }
+    } else {
+        folder.to_string()
+    };
     let key = format!("{account_id}\u{1}{folder}");
     if !state.claim_folder_sync(&key, FOLDER_SYNC_TTL) {
         return Ok(None);
@@ -905,7 +1095,7 @@ pub async fn sync_folder(
     let lock = state.sync_lock(account_id);
     let _guard = lock.lock().await;
 
-    let result = sync_folder_locked(state.clone(), account, folder).await;
+    let result = sync_folder_locked(state.clone(), account, &folder).await;
     if result.is_err() {
         // Let the next click retry instead of waiting out the window.
         state.release_folder_sync(&key);
@@ -933,8 +1123,8 @@ async fn sync_folder_locked(
     // label, and `fetch_window` resolves it against the server's LIST output.
     // Re-opening a folder the user keeps on screen therefore re-reads flags
     // only, instead of re-downloading its whole page every two minutes.
-    let (remote, total, mailbox) =
-        fetch_imap_window(&state, &account, &cred, folder, limit).await?;
+    let (remote, total, mailbox, cursor) =
+        fetch_role(&state, &account, &cred, folder, limit).await?;
     if !state.vault.is_unlocked() {
         return Err(ApiError::bad("同步期间本地保险库已锁定；请解锁后重试"));
     }
@@ -953,27 +1143,29 @@ async fn sync_folder_locked(
     let mailbox_for_persist = mailbox.clone();
     let role_for_persist = persisted_role.clone();
     let changes = tokio::task::spawn_blocking(move || {
-        persist(
-            &state_for_persist,
+        persist_with_cursor(
+            &state_for_persist.store,
+            &state_for_persist.data_dir,
             &account_id,
             &mailbox_for_persist,
             &role_for_persist,
             remote,
+            cursor,
         )
     })
     .await
-    .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))?;
-
+    .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))??;
     let mut updated = account.clone();
     updated.last_sync_at = Some(now_iso());
     updated.status = "ok".into();
     updated.status_message.clear();
     let _ = state.store.accounts.put(updated);
 
+    let transport = account.usable_transport().to_string();
     Ok(SyncReport {
         account_id: account.id,
         mailbox,
-        transport: "imap".into(),
+        transport,
         fetched,
         total,
         changes,
@@ -991,6 +1183,18 @@ pub(crate) fn stable_uid(id: &str) -> u32 {
         hash = hash.wrapping_mul(16_777_619);
     }
     hash
+}
+
+fn ews_mailbox(role: &str) -> Option<&'static str> {
+    match role {
+        "inbox" => Some("Inbox"),
+        "sent" => Some("Sent Items"),
+        "drafts" => Some("Drafts"),
+        "trash" => Some("Deleted Items"),
+        "spam" => Some("Junk Email"),
+        "archive" => Some("Archive"),
+        _ => None,
+    }
 }
 
 /// How long a local flag write may keep winning over a stale server snapshot
@@ -1175,7 +1379,7 @@ fn persist(
     mailbox: &str,
     role: &str,
     remote: Vec<RemoteRow>,
-) -> PersistReport {
+) -> ApiResult<PersistReport> {
     persist_rows(
         &state.store,
         &state.data_dir,
@@ -1186,6 +1390,22 @@ fn persist(
     )
 }
 
+fn persist_with_cursor(
+    store: &Store,
+    data_dir: &std::path::Path,
+    account_id: &str,
+    mailbox: &str,
+    role: &str,
+    remote: Vec<RemoteRow>,
+    cursor: Option<(u32, u32)>,
+) -> ApiResult<PersistReport> {
+    let report = persist_rows(store, data_dir, account_id, mailbox, role, remote)?;
+    if let Some((validity, uid)) = cursor {
+        store.put_mailbox_cursor(account_id, mailbox, validity, uid)?;
+    }
+    Ok(report)
+}
+
 fn persist_rows(
     store: &Store,
     data_dir: &std::path::Path,
@@ -1193,9 +1413,10 @@ fn persist_rows(
     mailbox: &str,
     role: &str,
     remote: Vec<RemoteRow>,
-) -> PersistReport {
+) -> ApiResult<PersistReport> {
     let mut report = PersistReport::default();
     let mut batch: Vec<Message> = Vec::with_capacity(remote.len());
+    let mut duplicate_ids = Vec::new();
     // Which snapshot may override a local flag depends on the transport: IMAP
     // and EWS can write flags back, POP3/MAPI cannot. See [`FlagAuthority`].
     let authority = store
@@ -1236,6 +1457,7 @@ fn persist_rows(
             flags,
             parsed,
             remote,
+            ews_body_pending,
         } = row;
         let id = format!("{account_id}::{mailbox}::{uid}");
         let existing = store.messages.get(&id);
@@ -1290,6 +1512,9 @@ fn persist_rows(
             row.folder_role = folder_role;
             row.local_move_at = local_move_at;
             row.priority = priority;
+            if let Some(pending) = ews_body_pending {
+                row.ews_body_pending = pending;
+            }
             if let Some(reference) = reference {
                 row.remote_id = reference.id;
                 row.change_key = reference.change_key;
@@ -1392,8 +1617,7 @@ fn persist_rows(
                     priority_source = "manual".to_string();
                 }
             }
-            let _ = store.messages.delete(&dup_id);
-            crate::blob::remove(data_dir, &dup_id);
+            duplicate_ids.push(dup_id);
         }
         if !mid.is_empty() {
             mid_index.insert(mid, id.clone());
@@ -1442,6 +1666,7 @@ fn persist_rows(
             flagged_updated_at,
             remote_id,
             change_key,
+            ews_body_pending: ews_body_pending.unwrap_or(false),
             priority,
             priority_source,
             bulk_hint: parsed.bulk,
@@ -1451,11 +1676,12 @@ fn persist_rows(
         });
     }
 
-    if let Err(err) = store.messages.put_many(batch) {
-        eprintln!("[sync] 写入本地存储失败: {err}");
-        return PersistReport::default();
+    store.messages.put_many(batch)?;
+    for id in duplicate_ids {
+        store.messages.delete(&id)?;
+        crate::blob::remove(data_dir, &id);
     }
-    report
+    Ok(report)
 }
 
 /// Publish successful syncs, including flag-only updates, for the tray count.
@@ -1480,15 +1706,25 @@ pub(crate) fn emit_sync(state: &Arc<AppState>, report: &SyncReport) {
     }));
 }
 
-/// Folder list straight from the server (IMAP only; others report presets).
+/// Folder list straight from the server where supported, otherwise presets.
 pub async fn folders(state: &AppState, account_id: &str) -> ApiResult<Vec<serde_json::Value>> {
     use serde_json::json;
     let account = accounts::get(state, account_id)?;
     if account.usable_transport() != "imap" {
+        if account.usable_transport() != "ews" {
+            return Ok(vec![
+                json!({ "name": "INBOX", "role": "inbox" }),
+                json!({ "name": "Sent Items", "role": "sent" }),
+                json!({ "name": "Deleted Items", "role": "trash" }),
+            ]);
+        }
         return Ok(vec![
             json!({ "name": "INBOX", "role": "inbox" }),
             json!({ "name": "Sent Items", "role": "sent" }),
+            json!({ "name": "Drafts", "role": "drafts" }),
+            json!({ "name": "Junk Email", "role": "spam" }),
             json!({ "name": "Deleted Items", "role": "trash" }),
+            json!({ "name": "Archive", "role": "archive" }),
         ]);
     }
     let cred = accounts::credential(state, &account).await?;
@@ -1541,6 +1777,7 @@ mod tests {
             flagged_updated_at: None,
             remote_id: String::new(),
             change_key: String::new(),
+            ews_body_pending: false,
             priority: crate::classifier::NORMAL,
             priority_source: "auto".into(),
             bulk_hint: false,
@@ -1548,6 +1785,89 @@ mod tests {
             list_unsubscribe: String::new(),
             list_unsubscribe_post: false,
         }
+    }
+
+    #[test]
+    fn failed_persistence_returns_an_error_without_advancing_the_cursor() {
+        let dir =
+            std::env::temp_dir().join(format!("mailmuse-sync-fail-{}", rand::random::<u64>()));
+        let store = Store::open(&dir);
+        let account = serde_json::from_value(serde_json::json!({
+            "id": "a", "email": "a@example.test", "providerId": "", "transport": "imap"
+        }))
+        .unwrap();
+        store.accounts.put(account).unwrap();
+        std::fs::create_dir(dir.join("messages.jsonl")).unwrap();
+
+        let result = persist_with_cursor(
+            &store,
+            &dir,
+            "a",
+            "INBOX",
+            "inbox",
+            vec![RemoteRow::body(
+                1,
+                Flags::default(),
+                mime::parse(b"Subject: x\r\n\r\nbody"),
+            )],
+            Some((123, 1)),
+        );
+        assert!(result.is_err());
+        assert!(store.mailbox_cursor("a", "INBOX").is_none());
+        assert_eq!(store.messages.count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_ews_body_is_marked_for_a_later_retry() {
+        let dir =
+            std::env::temp_dir().join(format!("mailmuse-ews-pending-{}", rand::random::<u64>()));
+        let store = Store::open(&dir);
+        let account = serde_json::from_value(serde_json::json!({
+            "id": "ews", "email": "a@example.test", "providerId": "", "transport": "ews"
+        }))
+        .unwrap();
+        store.accounts.put(account).unwrap();
+        let header =
+            mime::parse(b"Subject: Header\r\nMessage-ID: <ews-pending@example.test>\r\n\r\n");
+        let pending = RemoteRow::body(7, Flags::default(), header)
+            .pending_ews_body()
+            .with_remote("ews-item-7", "ck-1");
+        persist_rows(&store, &dir, "ews", "Inbox", "inbox", vec![pending]).unwrap();
+        let id = "ews::Inbox::7";
+        assert!(store.messages.get(id).unwrap().ews_body_pending);
+
+        persist_rows(
+            &store,
+            &dir,
+            "ews",
+            "Inbox",
+            "inbox",
+            vec![RemoteRow::flags_only(7, Flags::default())
+                .pending_ews_body()
+                .with_remote("ews-item-7", "ck-2")],
+        )
+        .unwrap();
+        assert!(store.messages.get(id).unwrap().ews_body_pending);
+
+        let complete = mime::parse(
+            b"Subject: Full\r\nMessage-ID: <ews-pending@example.test>\r\n\r\nreceived body",
+        );
+        persist_rows(
+            &store,
+            &dir,
+            "ews",
+            "Inbox",
+            "inbox",
+            vec![RemoteRow::body(7, Flags::default(), complete)
+                .complete_ews_body()
+                .with_remote("ews-item-7", "ck-3")],
+        )
+        .unwrap();
+        let saved = store.messages.get(id).unwrap();
+        assert!(!saved.ews_body_pending);
+        assert_eq!(saved.text, "received body");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1574,7 +1894,8 @@ mod tests {
                 "INBOX",
                 "inbox",
                 vec![RemoteRow::body(1, flags(seen), body())],
-            );
+            )
+            .unwrap();
             assert_eq!(report.new_messages, 1);
             assert_eq!(report.new_read_messages, usize::from(seen));
             assert!(report.messages_changed);
@@ -1585,7 +1906,8 @@ mod tests {
                 "INBOX",
                 "inbox",
                 vec![RemoteRow::flags_only(1, flags(true))],
-            );
+            )
+            .unwrap();
             assert_eq!(report.new_messages, 0);
             assert_eq!(report.new_read_messages, 0);
             assert_eq!(report.messages_changed, !seen);
@@ -1635,7 +1957,8 @@ mod tests {
                 parsed,
             )
             .with_remote("ews-item-123", "change-2")],
-        );
+        )
+        .unwrap();
         assert_eq!(report.new_messages, 0);
         assert_eq!(store.messages_for_account("ews-account").len(), 1);
         assert_eq!(

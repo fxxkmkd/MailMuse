@@ -1,73 +1,75 @@
 # MailMuse
 
-**開源、以本機為優先的桌面郵件用戶端。** 使用 Rust 與 Tauri v2 建置，郵件與設定保存在你的裝置上。AI 功能使用你自行選擇的模型（自備 API 金鑰或在本機執行 Ollama）；郵件內容不會經由 MailMuse 伺服器轉送。
+**開源、本機優先的桌面郵件用戶端。** MailMuse 使用 Rust 與 Tauri v2 建置。郵件和帳號資料保存在您的裝置上，並依首次設定時選擇的安全等級加密。AI 為選用功能；啟用後，相關內容會直接傳送到您設定的服務，不會經過 MailMuse 伺服器轉送。
 
-[简体中文](../README.md) · [English](README-en.md) · [日本語](README-ja.md) · [한국어](README-ko.md) · [Français](README-fr.md) · [Deutsch](README-de.md) · [Español](README-es.md)
+[简体中文](../README.md) · [繁體中文](README-zh-TW.md) · [English](README-en.md) · [日本語](README-ja.md) · [한국어](README-ko.md) · [Français](README-fr.md) · [Deutsch](README-de.md) · [Español](README-es.md)
 
-[下載最新版](https://github.com/fxxkmkd/MailMuse/releases/latest) · Windows 10/11 · 免費開源
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](../LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey.svg)](https://github.com/fxxkmkd/MailMuse/releases/latest)
+[![Release](https://github.com/fxxkmkd/MailMuse/actions/workflows/release.yml/badge.svg)](https://github.com/fxxkmkd/MailMuse/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/fxxkmkd/MailMuse?label=latest)](https://github.com/fxxkmkd/MailMuse/releases/latest)
 
-## 特色
+**[下載 MailMuse](https://github.com/fxxkmkd/MailMuse/releases/latest)** · Windows 10 / 11 · MIT 授權
 
-- Gmail 風格的版面、郵件對話串、鍵盤快捷鍵、可收合閱讀窗格與快速本機搜尋。
-- 支援 Google 與 Microsoft 登入，也可使用 IMAP/SMTP、POP3、Exchange EWS 及 Windows Simple MAPI。
-- IMAP 與 Exchange 即時同步，並提供新郵件通知。
-- 草稿自動儲存；撰寫時支援簽名、寄件別名、附件提醒與短暫撤回寄送。
-- 使用自選 AI 服務或本機 Ollama 摘要郵件、擷取待辦、草擬回覆及語意搜尋。
-- 翻譯郵件，並使用系統語音朗讀或聽寫。
-- 本機通訊錄、附件中心、郵件預覽、重要度標記，以及已讀狀態與星號雙向同步。
+## 功能特色
+
+- 以對話串整理郵件，支援本機搜尋、Gmail 風格搜尋條件、鍵盤快捷鍵及可調整的閱讀窗格。
+- 支援 Google / Microsoft OAuth 登入，以及 IMAP/SMTP、POP3、Exchange EWS 和 Windows Simple MAPI。
+- IMAP IDLE 與 EWS StreamingSubscription 可在伺服器支援時提供更新；不支援推播時會改用輪詢。POP3 使用輪詢。
+- 撰寫郵件時自動儲存草稿，支援簽名、寄件別名、附件提醒及 5 秒內撤銷寄送；另有附件中心、本機通訊錄及 EML 匯出。
+- 可選 AI 摘要、待辦擷取、回覆草稿和語意搜尋；也支援翻譯、系統語音朗讀與聽寫。
+- 首次設定可選擇本機資料加密等級：系統憑據庫自動解鎖、主密碼便攜模式，或閒置 5 分鐘後自動鎖定。
+- 介面提供簡體中文、繁體中文、English、日本語、한국어、Français、Deutsch 和 Español。
 
 ## 安裝與開始使用
 
-從 [Releases](https://github.com/fxxkmkd/MailMuse/releases/latest) 下載 `.exe` 安裝程式並依照指示安裝。程式只會安裝給目前使用者，不需要系統管理員權限。需要 Microsoft Edge WebView2 Runtime；若電腦尚未安裝，安裝程式會提供協助。
+從 [Releases](https://github.com/fxxkmkd/MailMuse/releases/latest) 下載 Windows 安裝程式並依照提示安裝。安裝僅適用目前使用者，不需管理員權限。MailMuse 需要 Microsoft Edge WebView2 Runtime；若尚未安裝，安裝程式會提供引導。
 
-1. 新增帳號：使用 Google/Microsoft 登入，或選擇郵件服務商並輸入電子郵件與應用程式密碼。
-2. 可選：前往「設定 → AI 模型」設定 OpenAI、Anthropic、Gemini、Ollama 或相容 OpenAI API 的服務。
-3. 開始閱讀、撰寫、翻譯與整理郵件。AI 操作會使用目前選取的郵件對話串。
+1. 首次啟動時選擇介面語言及本機資料加密等級。便攜與嚴格模式需要設定主密碼，請妥善保存。
+2. 依服務商登入流程新增帳號，或選擇協定並輸入伺服器資料。一般可使用 IMAP/SMTP；部分服務商要求使用應用程式專用密碼。
+3. AI 與翻譯皆為選用功能，可在設定中配置服務商、模型或本機 Ollama。
 
-## 隱私
+## 隱私與安全
 
-MailMuse 沒有帳號系統、遙測或雲端同步。郵件與憑證儲存在本機。AI 請求會直接送至你設定的服務商，使用前請查看該服務商的隱私條款。
+- 郵件、附件、草稿、帳號憑據與設定會在本機加密保存。此功能保護本機資料，不提供寄件者與收件者之間的 OpenPGP / S/MIME 端對端加密。
+- MailMuse 無法重設便攜或嚴格模式的主密碼。若忘記密碼且沒有備份，加密資料便無法復原。匯出的郵件與附件可能未加密。詳見[本機加密與資料流](security.md)。
+- AI 與翻譯功能會先取得明確同意，才將所需內容傳送到目前設定的服務。各服務商自行決定其資料處理與保留方式。
+- 自動摘要預設關閉；電子郵件地址和部分電話號碼的遮蔽預設開啟，但無法移除所有個人資訊。AI 草稿需由您檢查，絕不會自動寄出。
+- Ollama 在本機執行推論。雲端服務請求會直接傳送至您設定的服務商。MailMuse 沒有帳號系統、遙測或雲端同步。
 
-## 使用功能補充說明
+## 郵件協定與限制
 
-### 郵件同步與搜尋
+- 推播能力取決於伺服器：IMAP 使用 IDLE；EWS 在支援 StreamingSubscription 時可推播，否則會改用輪詢。POP3 不支援推播，也無法同步伺服器端已讀狀態。
+- EWS 使用 Basic 驗證，託管服務必須允許此驗證方式。EWS 推播也取決於服務商實作與政策。
+- Simple MAPI 僅支援收件匣，需要在本機安裝 Outlook，且 MailMuse 與 Outlook 必須使用相同的 32 位元或 64 位元架構。
+- 每封郵件的附件上限為 20 MB；原始郵件檔案上限為 48 MB。
+- 定時寄送需要 MailMuse 持續執行；失敗的定時郵件不會自動重試。
 
-MailMuse 會根據 Message-ID、In-Reply-To、References 標頭整理對話串；缺少標頭時，會以標準化主旨作為備援。IMAP 帳號會維持 IDLE 長連線並增量同步，Exchange 使用可續訂的 StreamingSubscription。POP3 以輪詢方式收信，無法取得伺服器端已讀狀態。清單先讀取較輕量的郵件中繼資料，需要時才載入正文；捲動清單可繼續載入更早郵件。
+MailMuse 目前提供 Windows 10/11 安裝程式。不同服務商的驗證方式、資料夾、推播支援及伺服器政策可能影響可用功能。
 
-搜尋在本機執行，支援 Gmail 類似條件，例如 from:、subject:、has:attachment、is:unread、after:、larger:。選用語意搜尋時，只會把候選郵件的寄件者、日期、主旨與摘錄交給你設定的模型。
+## 資料位置
 
-### 撰寫與管理郵件
+預設資料夾位於應用程式旁邊；若該位置無法寫入，MailMuse 會改用使用者的應用程式資料目錄。啟動前設定 `MAILMUSE_DATA_DIR` 可指定其他位置。備份整個資料目錄前請先關閉 MailMuse；其中含有郵件快取和敏感資訊。解除安裝不會自動刪除該資料夾。
 
-撰寫器提供格式工具列、多收件者標籤、依帳號設定的簽名與寄件別名，以及草稿自動儲存。若內文提到附件但沒有選擇檔案，可顯示提醒；寄出後五秒內可撤銷。回覆與全部回覆會依郵件標頭組成收件者，並排除你自己的地址。
-
-附件中心彙整各帳號郵件中的非內嵌附件，可依檔名篩選，不必先找到原始郵件。圖片與 PDF 可在閱讀窗格預覽，其他格式交由系統程式開啟。原始郵件可匯出為 EML 檔。
-
-### AI、翻譯與語音設定
-
-AI 功能為選用。到「設定 → AI 模型」選擇服務商與模型；需要金鑰的服務才填入 API Key，使用功能前可先測試連線。本機 Ollama 可在下載模型後以 http://127.0.0.1:11434 設定。拉取模型會查詢實際設定的服務；建議模型名稱不代表遠端一定有提供該模型。
-
-翻譯有多種可切換後端，包含 Microsoft Edge 翻譯與模型服務。朗讀與聽寫使用作業系統提供的語音服務；可用語音取決於 Windows 已安裝的語言元件。
-
-### 資料位置、備份與隱私
-
-預設使用執行檔旁的資料目錄。啟動前設定 MAILMUSE_DATA_DIR 可改用其他位置。建議在關閉程式後備份整個資料目錄，其中包含本機郵件快取、設定與憑證；解除安裝不會刪除此資料夾。備份可能含有帳號機密，請妥善保管。
-
-MailMuse 不提供雲端同步或帳號復原。若使用雲端 AI 服務，有限的資料會依前述範圍直接送至該服務商，並受其條款與資料保留政策規範。本機 Ollama 在電腦上執行推論，但下載模型仍需要網路。
-
-### 其他限制
-
-目前提供 Windows 10/11 版本。Simple MAPI 僅支援收件匣，而且 Outlook 與 MailMuse 必須同為 32 位元或同為 64 位元。每封郵件附件上限 20 MB，原始郵件上限 48 MB。定時寄送需要 MailMuse 持續開啟；失敗的排程不會自動重試。
-
-## 開發補充
-
-web/ 是原生 ES 模組前端，src-tauri/ 是 Rust/Tauri 應用程式，不需要安裝前端套件或執行打包步驟。推送版本標籤會觸發 Windows 安裝包工作流程；發佈工作流程不會取代本機測試。
-
-
-## 文件
+## 文件與開發
 
 - [架構與功能](architecture.md)
 - [OAuth 設定](oauth.md)
 - [郵件伺服器自動探索](discovery.md)
+- [安全、加密與 AI 資料流](security.md)
 - [介面指南](ui.md)
 
-MIT 授權；詳見 [LICENSE](../LICENSE)。
+前端是 `web/` 中的原生 ES 模組；Rust/Tauri 應用程式位於 `src-tauri/`。可執行以下檢查：
+
+```bash
+cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
+node --test web/tests/to-command.test.mjs
+```
+
+推送版本標籤後，GitHub Actions 會檢查依賴政策並建置 Windows 安裝程式。
+
+## License
+
+MIT 授權，詳見 [LICENSE](../LICENSE)。

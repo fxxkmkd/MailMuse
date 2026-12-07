@@ -3170,6 +3170,7 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
             .as_ref()
             .map(|r| r.change_key.clone())
             .unwrap_or_default(),
+        ews_body_pending: false,
         // Sent mail is normal by definition: it never goes through the
         // classifier, there is nobody to protect the user from.
         priority: crate::classifier::NORMAL,
@@ -5473,6 +5474,7 @@ mod list_filter_tests {
             flagged_updated_at: None,
             remote_id: String::new(),
             change_key: String::new(),
+            ews_body_pending: false,
             priority: crate::classifier::NORMAL,
             priority_source: "auto".into(),
             bulk_hint: false,

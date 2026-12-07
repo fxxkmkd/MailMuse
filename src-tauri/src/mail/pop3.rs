@@ -107,6 +107,9 @@ fn send(conn: &mut dyn Stream, line: &str) -> Result<(), String> {
 /// bytes (legacy charsets, binary attachment boundaries). Decoding to
 /// `String` would fail on the first non-UTF-8 byte and lose the whole message;
 /// reading bytes sidesteps that entirely.
+const MAX_POP3_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_POP3_RESPONSE_BYTES: usize = crate::blob::MAX_BLOB;
+
 fn read_line_bytes(conn: &mut dyn Stream) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     loop {
@@ -120,6 +123,9 @@ fn read_line_bytes(conn: &mut dyn Stream) -> Result<Vec<u8>, String> {
         if one[0] == b'\n' {
             break;
         }
+        if buf.len() >= MAX_POP3_LINE_BYTES {
+            return Err("POP3 响应行超过 8 MiB 大小限制".into());
+        }
         buf.push(one[0]);
     }
     // Strip a trailing CR if present.
@@ -132,11 +138,27 @@ fn read_line_bytes(conn: &mut dyn Stream) -> Result<Vec<u8>, String> {
 /// Read a multi-line response (RETR / UIDL / LIST) until the lone `.`
 /// terminator, as raw bytes per line so message bodies survive intact.
 fn read_multiline_bytes(conn: &mut dyn Stream) -> Result<Vec<Vec<u8>>, String> {
+    read_multiline_bytes_limited(conn, MAX_POP3_LINE_BYTES, MAX_POP3_RESPONSE_BYTES)
+}
+
+fn read_multiline_bytes_limited(
+    conn: &mut dyn Stream,
+    line_limit: usize,
+    response_limit: usize,
+) -> Result<Vec<Vec<u8>>, String> {
     let mut lines = Vec::new();
+    let mut total_bytes = 0usize;
     loop {
         let line = read_line_bytes(conn)?;
         if line == b"." {
             break;
+        }
+        if line.len() > line_limit {
+            return Err(format!("POP3 响应行超过 {line_limit} 字节限制"));
+        }
+        total_bytes = total_bytes.saturating_add(line.len()).saturating_add(2);
+        if total_bytes > response_limit {
+            return Err(format!("POP3 多行响应超过 {response_limit} 字节限制"));
         }
         // RFC 1939 dot-stuffing: a leading `..` in a line represents a single
         // `.` in the original. Strip exactly one leading dot.
@@ -148,6 +170,20 @@ fn read_multiline_bytes(conn: &mut dyn Stream) -> Result<Vec<Vec<u8>>, String> {
         lines.push(unescaped.to_vec());
     }
     Ok(lines)
+}
+
+fn newest_unknown_entries(
+    entries: &[(u32, u32, String)],
+    known: &std::collections::HashSet<u32>,
+    limit: usize,
+) -> Vec<(u32, u32)> {
+    entries
+        .iter()
+        .rev()
+        .filter(|(_, uid, _)| !known.contains(uid))
+        .take(limit)
+        .map(|(seq, uid, _)| (*seq, *uid))
+        .collect()
 }
 
 fn expect_ok<S: Read + ?Sized>(conn: &mut S, what: &str) -> Result<String, String> {
@@ -164,6 +200,9 @@ fn expect_ok<S: Read + ?Sized>(conn: &mut S, what: &str) -> Result<String, Strin
             break;
         }
         if one[0] != b'\r' {
+            if buf.len() >= 4 * 1024 {
+                return Err(format!("{what} 失败: POP3 状态行超过 4 KiB 限制"));
+            }
             buf.push(one[0]);
         }
     }
@@ -233,12 +272,11 @@ pub fn fetch_recent(
     }
 
     let mut out = Vec::new();
-    for (seq, uid, _uidl) in entries.iter().rev().take(limit as usize) {
+    // Filter known UIDs before applying the batch limit. Otherwise a stable
+    // newest window can permanently hide older, newly-arrived mail.
+    for (seq, uid) in newest_unknown_entries(&entries, known, limit as usize) {
         // Already stored and POP3 has no flags to refresh: skip the transfer
         // entirely instead of downloading the message again.
-        if known.contains(uid) {
-            continue;
-        }
         send(&mut *conn, &format!("RETR {seq}"))?;
         match expect_ok(&mut *conn, "POP3 RETR") {
             Ok(_) => {}
@@ -253,7 +291,7 @@ pub fn fetch_recent(
             bytes.extend_from_slice(b"\r\n");
         }
         out.push(RemoteMessage {
-            uid: *uid,
+            uid,
             flags: Flags::default(),
             parsed: mime::parse(&bytes),
         });
@@ -330,5 +368,38 @@ mod tests {
         assert!(expect_ok(&mut ok, "greeting").is_ok());
         let mut err: &[u8] = b"-ERR nope\r\n";
         assert!(expect_ok(&mut err, "greeting").is_err());
+    }
+
+    #[test]
+    fn unknown_uidls_are_filtered_before_the_batch_limit() {
+        let entries: Vec<_> = (1..=125)
+            .map(|seq| (seq, seq, format!("uid-{seq}")))
+            .collect();
+        let mut known = std::collections::HashSet::new();
+        let first = newest_unknown_entries(&entries, &known, 60);
+        assert_eq!(first.len(), 60);
+        for (_, uid) in &first {
+            known.insert(*uid);
+        }
+        let second = newest_unknown_entries(&entries, &known, 60);
+        assert_eq!(second.len(), 60);
+        for (_, uid) in &second {
+            known.insert(*uid);
+        }
+        let third = newest_unknown_entries(&entries, &known, 60);
+        assert_eq!(third.len(), 5);
+        for (_, uid) in third {
+            known.insert(uid);
+        }
+        assert!(newest_unknown_entries(&entries, &known, 60).is_empty());
+    }
+
+    #[test]
+    fn oversized_pop_multiline_responses_are_rejected() {
+        let mut line = std::io::Cursor::new(b"12345\r\n.\r\n".to_vec());
+        assert!(read_multiline_bytes_limited(&mut line, 4, 100).is_err());
+
+        let mut body = std::io::Cursor::new(b"123\r\n456\r\n.\r\n".to_vec());
+        assert!(read_multiline_bytes_limited(&mut body, 100, 8).is_err());
     }
 }

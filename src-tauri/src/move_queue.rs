@@ -531,6 +531,7 @@ mod tests {
             flagged_updated_at: None,
             remote_id: String::new(),
             change_key: String::new(),
+            ews_body_pending: false,
             priority: crate::classifier::NORMAL,
             priority_source: "auto".into(),
             bulk_hint: false,

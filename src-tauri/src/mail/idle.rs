@@ -365,26 +365,27 @@ async fn watch(state: Arc<AppState>, account_id: String, stop: Arc<IdleStop>) {
                         // A renewed UIDVALIDITY invalidates the cursor: drop the
                         // local copy and let the next round re-seed it instead
                         // of waiting for mail that will never match.
-                        if sync::mailbox_was_renewed(
+                        let renewed = match sync::mailbox_was_renewed(
                             &state,
                             &account_id,
                             "INBOX",
                             delta.uid_validity,
                         ) {
+                            Ok(value) => value,
+                            Err(err) => {
+                                crate::trace::log(&format!(
+                                    "idle | {account_id} cursor reset failed: {}",
+                                    err.message
+                                ));
+                                continue;
+                            }
+                        };
+                        if renewed {
                             last_uid = 0;
                             continue;
                         }
-                        if delta.highest_uid > last_uid {
-                            last_uid = delta.highest_uid;
-                        }
-                        if delta.uid_validity != 0 {
-                            state.store.put_mailbox_cursor(
-                                &account_id,
-                                "INBOX",
-                                delta.uid_validity,
-                                last_uid,
-                            );
-                        }
+                        let next_uid = delta.highest_uid.max(last_uid);
+                        let validity = delta.uid_validity;
                         if !delta.messages.is_empty() {
                             let converted = delta
                                 .messages
@@ -392,12 +393,40 @@ async fn watch(state: Arc<AppState>, account_id: String, stop: Arc<IdleStop>) {
                                 .map(|m| sync::RemoteRow::body(m.uid, m.flags, m.parsed))
                                 .collect();
                             match sync::ingest_remote(state.clone(), &account_id, "INBOX", converted).await {
-                                Ok(report) => sync::emit_sync(&state, &report),
+                                Ok(report) => {
+                                    sync::emit_sync(&state, &report);
+                                    if validity != 0 {
+                                        match state.store.put_mailbox_cursor(
+                                            &account_id, "INBOX", validity, next_uid,
+                                        ) {
+                                            Ok(()) => last_uid = next_uid,
+                                            Err(err) => crate::trace::log(&format!(
+                                                "idle | {account_id} cursor write failed: {err}"
+                                            )),
+                                        }
+                                    } else {
+                                        last_uid = next_uid;
+                                    }
+                                }
                                 Err(err) => crate::trace::log(&format!(
                                     "idle | {account_id} ingest failed, falling back to full sync: {}",
                                     err.message
                                 )),
                             }
+                        } else if validity != 0 {
+                            match state.store.put_mailbox_cursor(
+                                &account_id,
+                                "INBOX",
+                                validity,
+                                next_uid,
+                            ) {
+                                Ok(()) => last_uid = next_uid,
+                                Err(err) => crate::trace::log(&format!(
+                                    "idle | {account_id} cursor write failed: {err}"
+                                )),
+                            }
+                        } else {
+                            last_uid = next_uid;
                         }
                     }
                     // Incremental path unavailable (uid_search rejected, server

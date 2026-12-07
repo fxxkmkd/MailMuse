@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 /// A single message is capped so a 2 GB newsletter cannot fill the disk.
-const MAX_BLOB: usize = 48 * 1024 * 1024;
+pub(crate) const MAX_BLOB: usize = 48 * 1024 * 1024;
 const PROTECTED_BLOB: &[u8] = b"MM-DPAPI1\0";
 const VAULT_BLOB: &[u8] = b"MM-VAULT1\0";
 

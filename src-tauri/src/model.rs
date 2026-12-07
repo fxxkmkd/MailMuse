@@ -228,6 +228,9 @@ pub struct Message {
     /// which is why a failed write re-reads the item instead of retrying blind.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub change_key: String,
+    /// EWS header-only fallback; retried even when the message is already indexed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ews_body_pending: bool,
     /// 0 = 低优/推广/垃圾, 1 = 普通, 2 = 重要. Decided by `crate::classifier`
     /// on ingest, or by the user through `update_message_priority`.
     #[serde(default = "default_priority")]
@@ -256,6 +259,10 @@ pub struct Message {
     /// `List-Unsubscribe-Post: List-Unsubscribe=One-Click`.
     #[serde(default)]
     pub list_unsubscribe_post: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Message {

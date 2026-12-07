@@ -289,7 +289,7 @@ fn distinguished_folder(role: &str) -> &'static str {
     }
 }
 
-pub fn find_items_body(role: &str, limit: u32) -> String {
+pub(super) fn find_items_page_body(role: &str, limit: u32, offset: u32) -> String {
     let folder = distinguished_folder(role);
     format!(
         r#"<m:FindItem Traversal="Shallow">
@@ -304,7 +304,7 @@ pub fn find_items_body(role: &str, limit: u32) -> String {
           <t:FieldURI FieldURI="message:From"/>
         </t:AdditionalProperties>
       </m:ItemShape>
-      <m:IndexedPageItemView MaxEntriesReturned="{limit}" Offset="0" BasePoint="Beginning"/>
+      <m:IndexedPageItemView MaxEntriesReturned="{limit}" Offset="{offset}" BasePoint="Beginning"/>
       <m:SortOrder><t:FieldOrder Order="Descending"><t:FieldURI FieldURI="item:DateTimeReceived"/></t:FieldOrder></m:SortOrder>
       <m:ParentFolderIds><t:DistinguishedFolderId Id="{folder}"/></m:ParentFolderIds>
     </m:FindItem>"#
@@ -355,7 +355,26 @@ pub async fn find_items(
     role: &str,
     limit: u32,
 ) -> Result<Vec<EwsItem>, String> {
-    let body = find_items_body(role, limit);
+    Ok(find_items_page(http, acc, cred, role, limit, 0)
+        .await?
+        .items)
+}
+
+pub(super) struct ItemPage {
+    pub items: Vec<EwsItem>,
+    pub total: u32,
+    pub next_offset: Option<u32>,
+}
+
+pub(super) async fn find_items_page(
+    http: &reqwest::Client,
+    acc: &Account,
+    cred: &Credential,
+    role: &str,
+    limit: u32,
+    offset: u32,
+) -> Result<ItemPage, String> {
+    let body = find_items_page_body(role, limit, offset);
     let mut response = post(http, acc, cred, &body).await?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED
         && !redirected_to_another_origin(acc, &response)
@@ -375,7 +394,41 @@ pub async fn find_items(
             "服务器没有返回有效的 EWS 邮件列表，请检查 EWS 地址是否指向 Exchange.asmx。".into(),
         );
     }
-    Ok(parse_find_items(&xml))
+    parse_item_page(&xml, offset, limit)
+}
+
+fn parse_item_page(xml: &str, offset: u32, limit: u32) -> Result<ItemPage, String> {
+    let items = parse_find_items(xml);
+    let mut reader = Reader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) if local_name(&e) == "RootFolder" => {
+                let total = attr(&e, "TotalItemsInView")
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .unwrap_or_else(|| offset.saturating_add(items.len() as u32));
+                let next_offset = match attr(&e, "IncludesLastItemInRange").as_deref() {
+                    Some("false" | "0") => Some(
+                        attr(&e, "IndexedPagingOffset")
+                            .and_then(|n| n.parse::<u32>().ok())
+                            .filter(|&n| n > offset)
+                            .ok_or("EWS 返回了无效的下一页索引")?,
+                    ),
+                    Some("true" | "1") => None,
+                    _ => {
+                        let next = offset.saturating_add(items.len() as u32);
+                        (next < total || items.len() >= limit as usize).then_some(next)
+                    }
+                };
+                return Ok(ItemPage {
+                    items,
+                    total,
+                    next_offset,
+                });
+            }
+            Ok(Event::Eof) | Err(_) => return Err("EWS 响应缺少有效的邮件列表".into()),
+            _ => {}
+        }
+    }
 }
 
 /// Fetch full bodies for a batch of item ids.
@@ -2053,6 +2106,21 @@ mod tests {
     }
 
     #[test]
+    fn find_item_pages_use_the_server_next_offset() {
+        let body = find_items_page_body("inbox", 50, 100);
+        assert!(body.contains("MaxEntriesReturned=\"50\" Offset=\"100\""));
+
+        let xml = find_response("Flagged").replace(
+            "<m:RootFolder>",
+            "<m:RootFolder TotalItemsInView=\"250\" IncludesLastItemInRange=\"false\" IndexedPagingOffset=\"150\">",
+        );
+        let page = parse_item_page(&xml, 100, 50).unwrap();
+        assert_eq!(page.total, 250);
+        assert_eq!(page.next_offset, Some(150));
+        assert_eq!(page.items.len(), 1);
+    }
+
+    #[test]
     fn every_generated_body_is_well_formed_soap() {
         let update = update_items_body(&[FlagUpdate {
             item_id: "ID&1".into(),
@@ -2064,7 +2132,7 @@ mod tests {
             subscribe_body(),
             get_streaming_events_body("S1", 30),
             unsubscribe_body("S1"),
-            find_items_body("inbox", 10),
+            find_items_page_body("inbox", 10, 0),
             get_items_body(&["ID1".into()]),
             create_item_mime_body(b"Subject: x\r\n\r\nbody"),
             move_item_body("ID1", "CK1", "archive"),
@@ -2138,7 +2206,7 @@ mod tests {
     fn the_flag_field_uri_is_requested() {
         // Without `item:Flag` in both shapes the server never sends FlagStatus,
         // and the star silently stops syncing.
-        assert!(find_items_body("inbox", 10).contains(r#"FieldURI="item:Flag""#));
+        assert!(find_items_page_body("inbox", 10, 0).contains(r#"FieldURI="item:Flag""#));
         assert!(get_items_body(&["x".into()]).contains(r#"FieldURI="item:Flag""#));
         assert!(get_items_body(&["x".into()]).contains("<t:BodyType>HTML</t:BodyType>"));
     }

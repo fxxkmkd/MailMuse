@@ -439,7 +439,7 @@ where
             file.flush()?;
             // fsync so a crash right after the batch does not lose the whole
             // sync worth of mail. The cost is one syscall per sync, not per row.
-            let _ = file.sync_all();
+            file.sync_all()?;
         }
 
         {
@@ -814,7 +814,7 @@ impl Store {
         mailbox: &str,
         uid_validity: u32,
         last_uid: u32,
-    ) {
+    ) -> std::io::Result<()> {
         let row = MailboxState {
             id: MailboxState::key(account_id, mailbox),
             account_id: account_id.to_string(),
@@ -823,7 +823,7 @@ impl Store {
             last_uid,
             updated: crate::util::now_iso(),
         };
-        let _ = self.mailbox_state.put(row);
+        self.mailbox_state.put(row)
     }
 
     pub fn messages_for_account(&self, account_id: &str) -> Vec<Message> {

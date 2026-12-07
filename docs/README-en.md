@@ -1,75 +1,75 @@
 # MailMuse
 
-**An open-source, local-first desktop email client.** Built with Rust and Tauri v2, MailMuse keeps your mail and settings on your device. AI features use a model you choose (bring your own key or run Ollama locally); message content is not sent through a MailMuse server.
+**An open-source, local-first desktop email client.** MailMuse is built with Rust and Tauri v2. Mail and account data stay on your device and are encrypted according to the security level you choose during setup. AI is optional; when enabled, relevant content is sent directly to the service you configure, not through a MailMuse server.
 
-[简体中文](../README.md) · [繁體中文](README-zh-TW.md) · [日本語](README-ja.md) · [한국어](README-ko.md) · [Français](README-fr.md) · [Deutsch](README-de.md) · [Español](README-es.md)
+[简体中文](../README.md) · [繁體中文](README-zh-TW.md) · [English](README-en.md) · [日本語](README-ja.md) · [한국어](README-ko.md) · [Français](README-fr.md) · [Deutsch](README-de.md) · [Español](README-es.md)
 
-[Download the latest release](https://github.com/fxxkmkd/MailMuse/releases/latest) · Windows 10/11 · Free and open source
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](../LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey.svg)](https://github.com/fxxkmkd/MailMuse/releases/latest)
+[![Release](https://github.com/fxxkmkd/MailMuse/actions/workflows/release.yml/badge.svg)](https://github.com/fxxkmkd/MailMuse/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/fxxkmkd/MailMuse?label=latest)](https://github.com/fxxkmkd/MailMuse/releases/latest)
 
-## Highlights
+**[Download MailMuse](https://github.com/fxxkmkd/MailMuse/releases/latest)** · Windows 10 / 11 · MIT licensed
 
-- A Gmail-inspired layout with conversation threading, keyboard shortcuts, a collapsible reading pane, and fast local search.
-- Sign in with Google or Microsoft, or connect accounts over IMAP/SMTP, POP3, Exchange EWS, and Windows Simple MAPI.
-- Live mail updates for IMAP and Exchange, plus notifications for new messages.
-- Drafts are saved automatically. Compose with signatures, aliases, attachment reminders, and a short undo-send window.
-- Summarize a conversation, extract tasks, draft replies, and search semantically with your own AI provider or local Ollama.
-- Translate messages and use system speech for read-aloud and dictation.
-- Local contacts, attachment center, message previews, importance labels, and two-way read/star sync.
+## Features
 
-## Install
+- Conversation threading, local search with Gmail-style operators, keyboard shortcuts, and an adjustable reading pane.
+- Google / Microsoft OAuth sign-in, plus IMAP/SMTP, POP3, Exchange EWS, and Windows Simple MAPI.
+- IMAP IDLE and EWS StreamingSubscription provide updates when supported; unsupported push services fall back to polling. POP3 is polled.
+- Compose with automatic drafts, signatures, From aliases, attachment reminders, and a five-second undo-send window. Includes an attachment center, local contacts, and EML export.
+- Optional AI summaries, task extraction, reply drafts, and semantic search; optional translation, system read-aloud, and dictation.
+- Choose local-data encryption during first-run setup: OS credential-store auto-unlock, master-password portable mode, or five-minute idle auto-lock.
+- Interface available in Simplified Chinese, Traditional Chinese, English, Japanese, Korean, French, German, and Spanish.
 
-Download the `.exe` setup installer from [Releases](https://github.com/fxxkmkd/MailMuse/releases/latest) and follow the installer. It installs for the current user and does not require administrator access. Microsoft Edge WebView2 Runtime is required; the installer can help install it if missing.
+## Install and get started
 
-## Quick start
+Download a Windows installer from [Releases](https://github.com/fxxkmkd/MailMuse/releases/latest) and follow the prompts. Installation is per-user and does not require administrator rights. MailMuse requires Microsoft Edge WebView2 Runtime; the installer guides you through installing it if needed.
 
-1. Add an account. Use Google/Microsoft sign-in, or choose a mail provider and enter your email and app password.
-2. Optional: open **Settings → AI models** and configure OpenAI, Anthropic, Gemini, Ollama, or an OpenAI-compatible endpoint.
-3. Read, compose, translate, and organize mail. AI actions use the currently selected thread.
+1. On first launch, choose the interface language and local-data encryption level. Portable and strict modes require a master password; keep it safe.
+2. Add an account using its sign-in flow, or choose a protocol and enter the server details. IMAP/SMTP is the usual option; some providers require an app-specific password.
+3. AI and translation are optional. Configure a provider, model, or local Ollama in Settings.
 
-## Privacy
+## Privacy and security
 
-MailMuse has no account system, telemetry, or cloud sync. Mail and credentials are stored locally. AI requests go directly to the provider you configure; review that provider's privacy terms before use.
+- Mail, attachments, drafts, account credentials, and settings are encrypted on this device. This protects local data; it does not provide OpenPGP / S/MIME end-to-end encryption between correspondents.
+- MailMuse cannot reset a portable or strict-mode master password. Without the password or a backup, encrypted data cannot be recovered. Exported messages and attachments may be unencrypted. See [local encryption and data flows](security.md).
+- AI and translation features ask for explicit consent before sending the required content to the currently configured service. Each provider controls its own data handling and retention.
+- Automatic summaries are off by default. Email-address and partial phone-number redaction are on by default but cannot remove all personal information. AI drafts require your review and are never sent automatically.
+- Ollama runs inference locally. Requests to hosted services go directly to the provider you configure. MailMuse has no account system, telemetry, or cloud sync.
 
-## Using MailMuse in more detail
+## Mail protocols and limitations
 
-### Mail sync and search
+- Push depends on the server: IMAP uses IDLE; EWS can push when StreamingSubscription is supported, otherwise it falls back to polling. POP3 has no push and cannot sync server-side read state.
+- EWS uses Basic authentication, which must be allowed by the hosted service. EWS push also depends on the provider's implementation and policy.
+- Simple MAPI covers the inbox only, requires Outlook on this PC, and requires Outlook and MailMuse to use the same 32-bit or 64-bit architecture.
+- Attachments are limited to 20 MB per message; raw message files are limited to 48 MB.
+- Scheduled send requires MailMuse to remain running. Failed scheduled sends are not retried automatically.
 
-MailMuse groups related messages into conversations using Message-ID, In-Reply-To, and References headers, with a normalized subject as a fallback. IMAP sync keeps a long-lived IDLE connection per account and fetches changes incrementally. Exchange uses a renewable StreamingSubscription. POP3 is polled and cannot report server-side read state. The list first loads lightweight message metadata and fetches bodies as needed; scrolling loads older mail.
+MailMuse currently provides installers for Windows 10/11. Provider-specific authentication, folders, push support, and server policies can affect available features.
 
-Search runs locally and understands Gmail-style filters such as from:, subject:, has:attachment, is:unread, after:, and larger:. Semantic search is an optional fallback that sends only candidate sender, date, subject, and excerpt details to your selected model.
+## Data location
 
-### Writing and managing messages
+The default data folder is beside the application. If that location is not writable, MailMuse falls back to the user's application-data folder. Set `MAILMUSE_DATA_DIR` before launch to choose another location. Close MailMuse before backing up the entire data folder; it contains cached mail and sensitive information. Uninstalling the app does not automatically remove this folder.
 
-The composer supports rich-text formatting, multiple recipient chips, account-specific signatures and From aliases, and automatic draft saving. A warning can appear when the text mentions an attachment but no file is attached. Sent messages can be undone for five seconds. Replies and reply-all use message headers and remove your own addresses from the recipient list.
-
-The attachment center gathers non-inline attachments from across accounts so you can filter by filename and open or save a file without locating the original message. Images and PDFs can be previewed in the reading pane; other file types open with a system application. The original message can be exported as EML.
-
-### AI and translation setup
-
-AI is optional. Configure a provider and model under Settings → AI models, enter a key only for services that require one, and explicitly consent before mail content can be sent. Consent is tied to that provider and service URL. Automatic summaries are off by default, and email/phone redaction is on by default; redaction is best-effort and does not remove all personal information. Ollama can be configured at http://127.0.0.1:11434 after pulling a model locally. Model discovery queries the configured service; suggested model names are not proof that a remote model is available.
-
-Translation has multiple selectable backends, including Microsoft Edge translation and model-backed options. Mail content is sent only after explicit consent for the selected provider and service URL. Translation sends only the selected text from the current message, not the full thread. Voice read-aloud and dictation use the speech services installed by the operating system. Availability and supported voices depend on the Windows language components.
-
-### Data, backups, and privacy
-
-MailMuse stores its profile beside the executable by default. Set MAILMUSE_DATA_DIR before launching to use another folder. Back up the data folder while the app is closed; it contains your local mail cache, settings, and credentials. Uninstalling the app preserves this folder. Keep backups private because they may contain account secrets.
-
-MailMuse does not provide cloud sync or account recovery. Hosted AI and translation providers receive relevant message content only after you consent, and their own terms and retention policies apply. MailMuse accepts HTTPS or local loopback HTTP for AI/translation service URLs and disables redirects on requests carrying mail content. Local Ollama keeps model inference on your machine, though downloading a model requires network access. See [Security and encryption](security.md) for the full data-flow and encryption details.
-
-### Additional limitations
-
-The app is currently distributed for Windows 10/11. Simple MAPI is limited to the inbox and requires Outlook and MailMuse to use the same 32-bit or 64-bit architecture. Attachment size is limited to 20 MB per message, and raw message files to 48 MB. Scheduled send only runs while MailMuse is open; failed scheduled sends are not retried automatically.
-
-## Development notes
-
-The repository contains a plain ES-module frontend in web/ and the Rust/Tauri application in src-tauri/. There is no frontend package installation or bundling step. The release workflow builds Windows installers when a version tag is pushed; it does not replace running local checks.
-
-
-## Documentation
+## Documentation and development
 
 - [Architecture and capabilities](architecture.md)
 - [OAuth setup](oauth.md)
 - [Automatic mail-server discovery](discovery.md)
+- [Security, encryption, and AI data flows](security.md)
 - [Interface guide](ui.md)
 
-For source builds and development tests, see [From source](../README.md#从源码运行). Licensed under MIT; see [LICENSE](../LICENSE).
+The frontend is plain ES modules in `web/`; the Rust/Tauri app is in `src-tauri/`. Run checks with:
+
+```bash
+cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
+node --test web/tests/to-command.test.mjs
+```
+
+Pushing a version tag triggers GitHub Actions to check dependency policy and build Windows installers.
+
+## License
+
+MIT; see [LICENSE](../LICENSE).
