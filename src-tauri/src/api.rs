@@ -223,6 +223,22 @@ pub async fn set_window_theme(window: tauri::Window, theme: String) -> ApiResult
     )
 }
 
+/// Keep native notifications in step with the language selected by the web UI.
+/// Chinese is used for Chinese locales; English is the fallback for the other
+/// supported UI languages until native notification translations are added.
+#[tauri::command]
+pub async fn set_ui_language(
+    state: tauri::State<'_, Arc<AppState>>,
+    language: String,
+) -> ApiResult<Value> {
+    const SUPPORTED: &[&str] = &["zh-CN", "zh-TW", "en", "ja", "ko", "fr", "de", "es"];
+    if !SUPPORTED.contains(&language.as_str()) {
+        return Err(ApiError::bad("不支持的界面语言"));
+    }
+    state.set_ui_language(&language);
+    Ok(json!({ "ok": true }))
+}
+
 /* ------------------------------------------------------------------ oauth */
 
 #[derive(Deserialize, Serialize)]
@@ -411,7 +427,7 @@ pub async fn oauth_complete_manual(
             callback = recovered;
         }
     }
-    if !callback.route_matches(route) {
+    if !callback.route_matches(route) && !callback.recovered {
         let expected = if route == "/" {
             "根路径（http://localhost:端口/…）".to_string()
         } else {
@@ -432,8 +448,9 @@ pub async fn oauth_complete_manual(
         ..
     } = callback;
 
-    // Same rule as the listener: a recovered callback has no `state` to compare
-    // (the mangler cut it off), but a *present* one must still match.
+    // Manual completion is an explicit user action in the app, so it may accept
+    // the narrow proxy-mangled format whose state was cut off. Any state that is
+    // present must still match this live sign-in.
     let state_ok = match got_state.as_deref() {
         Some(s) => s == pending.state.as_str(),
         None => recovered,
@@ -1267,23 +1284,27 @@ where
         ..
     } = callback;
 
-    // A recovered callback lost its `state` to the mangler, so there is nothing
-    // to compare — the recovery signature itself is the identity check. A
-    // *present* state must still match, recovered or not.
-    let state_ok = match got_state.as_deref() {
-        Some(s) => s == expected.state,
-        None => recovered,
-    };
+    // The automatic loopback listener must never infer OAuth state from the
+    // shape of a request. If a proxy removed it, leave the sign-in pending and
+    // ask the user to paste the callback URL into the app instead.
+    let state_ok = got_state
+        .as_deref()
+        .is_some_and(|got_state| got_state == expected.state);
     if !state_ok {
         // Keep listening: this belongs to another (probably older) sign-in, and
         // the redirect we are waiting for may still be on its way.
         crate::trace::log("conn | state MISMATCH, keeping the listener open");
+        let message = if recovered && got_state.is_none() {
+            "代理改写了浏览器回调，无法安全验证 state。请回到 MailMuse，使用「浏览器卡住未自动返回」粘贴地址栏中的完整 localhost 链接。\n\
+             A proxy changed the callback, so its state could not be verified. Return to MailMuse and paste the full localhost URL using “Browser did not return”."
+        } else {
+            "这次回调的 state 与当前登录请求不一致。请回到 MailMuse 重新点一次登录。\n\
+             This callback state does not match the current sign-in. Return to MailMuse and start sign-in again."
+        };
         let body = page(
             400,
-            "state 不匹配",
-            "这次回调的 state 与当前登录请求不一致。\n\
-             常见原因：打开了一个旧的授权标签页，或同时点了两次登录。\n\
-             请回到 MailMuse 重新点一次登录 —— 每个授权窗口都有独立的 state 和端口。",
+            "无法验证授权回调 / Callback could not be verified",
+            message,
         );
         respond(&mut stream, 400, &body).await;
         return Outcome::KeepWaiting;
@@ -1382,12 +1403,10 @@ async fn respond(stream: &mut tokio::net::TcpStream, status: u16, body: &str) {
         _ => "OK",
     };
     let response = if body.is_empty() {
-        format!(
-            "HTTP/1.1 {status} {reason}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
     } else {
         format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
     };
@@ -4712,6 +4731,10 @@ mod callback_tests {
             "the browser must be given a document to navigate to"
         );
         assert!(seen[1].contains("Connection: close"));
+        assert!(seen.iter().all(|response| {
+            !response.contains("Access-Control-Allow-Origin")
+                && !response.contains("Access-Control-Allow-Private-Network")
+        }));
 
         let outcomes = server.await.expect("server");
         assert!(
@@ -4810,7 +4833,7 @@ mod callback_tests {
     /// observed in the wild (a proxy's "absolute → origin" rewrite slices at
     /// the slash *inside* Google's `4/…` code, so Microsoft never trips it).
     #[tokio::test]
-    async fn a_proxy_mangled_absolute_form_callback_is_recovered() {
+    async fn a_proxy_mangled_callback_requires_manual_completion_without_state() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -4834,17 +4857,13 @@ mod callback_tests {
         );
 
         let response = send_in_pieces(addr, &request, 3).await;
-        assert!(
-            response.starts_with("HTTP/1.1 200"),
-            "a recovered callback must be answered with a document, not a 204: {:?}",
-            &response[..response.len().min(40)]
-        );
-        assert!(response.contains("授权成功"));
-
-        match server.await.expect("server") {
-            Outcome::Done(Ok(got)) => assert_eq!(got, format!("4/{body}")),
-            other => panic!("expected the recovered code to complete the sign-in, got {other:?}"),
-        }
+        assert!(response.starts_with("HTTP/1.1 400"));
+        assert!(response.contains("无法安全验证 state"));
+        assert!(response.contains("paste the full localhost URL"));
+        assert!(matches!(
+            server.await.expect("server"),
+            Outcome::KeepWaiting
+        ));
     }
 
     /// Recovery must stay narrow: intact queries, plain probes and short or
@@ -5054,7 +5073,7 @@ mod callback_tests {
         }
 
         assert!(stale.starts_with("HTTP/1.1 400"));
-        assert!(stale.contains("state 不匹配"));
+        assert!(stale.contains("state 与当前登录请求不一致"));
         let outcomes = server.await.expect("server");
         assert!(matches!(outcomes[0], Outcome::KeepWaiting));
         assert!(matches!(outcomes[1], Outcome::Done(Ok(ref code)) if code == "new"));
@@ -5278,6 +5297,17 @@ mod wire_args {
                 if theme != "light" && theme != "dark" {
                     return Err(format!("{command}: expected light or dark, got {theme:?}"));
                 }
+                Ok(())
+            }
+            "set_ui_language" => {
+                let language = args
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("{command}: arguments have no string `language`"))?;
+                assert!(
+                    ["zh-CN", "zh-TW", "en", "ja", "ko", "fr", "de", "es"].contains(&language),
+                    "{command}: unsupported language {language:?}"
+                );
                 Ok(())
             }
             "create_account" => parse::<accounts::NewAccount>(wrapped("body")?, command),

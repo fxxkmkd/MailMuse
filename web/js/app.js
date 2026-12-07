@@ -6137,6 +6137,9 @@ function applyLanguage(value) {
   const language = setLanguage(value);
   document.documentElement.lang = language;
   updateStaticLabels?.();
+  if (runtime.tauri) {
+    api('/ui/language', { method: 'PUT', body: { language } }).catch(() => {});
+  }
 }
 
 function renderLanguageSettings(body) {

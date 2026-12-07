@@ -40,7 +40,7 @@ const STREAMING_SAFETY_INTERVAL: Duration = Duration::from_secs(300);
 
 /// How many accounts may fetch at the same time during a focus-triggered
 /// "sync everything" burst.
-const MAX_CONCURRENT_SYNCS: usize = 4;
+pub(crate) const MAX_CONCURRENT_SYNCS: usize = 4;
 
 /// Spawn one poller task per account that needs one.
 pub fn ensure(state: &Arc<AppState>) {

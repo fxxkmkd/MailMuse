@@ -30,6 +30,7 @@ export const calls = [
 
   // Native title bar follows the CSS theme (light palettes → light chrome).
   ['/ui/theme', { method: 'PUT', body: { theme: 'dark' } }],
+  ['/ui/language', { method: 'PUT', body: { language: 'en' } }],
 
   ['/accounts'],
   [

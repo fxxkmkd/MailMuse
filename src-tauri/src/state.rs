@@ -75,6 +75,9 @@ pub struct AppState {
     /// 20 s intervals while the user is actively looking (and right after a
     /// send), 45 s while the app sits in the tray.
     pub foreground: std::sync::atomic::AtomicBool,
+    /// Native notifications use the selected UI locale (English for non-Chinese
+    /// locales until equivalent native translations are available).
+    ui_language_english: AtomicBool,
     /// When the last mail was sent. For three minutes afterwards the poller
     /// keeps the fast cadence: replies tend to come in a burst.
     pub last_send_at: Mutex<Option<Instant>>,
@@ -288,6 +291,7 @@ impl AppState {
             removing_accounts: Mutex::new(HashSet::new()),
             account_setup_lock: tokio::sync::Mutex::new(()),
             foreground: std::sync::atomic::AtomicBool::new(true),
+            ui_language_english: AtomicBool::new(false),
             last_send_at: Mutex::new(None),
             folder_sync: Mutex::new(HashMap::new()),
             dropped_files: Mutex::new(HashMap::new()),
@@ -332,6 +336,15 @@ impl AppState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub fn set_ui_language(&self, language: &str) {
+        self.ui_language_english
+            .store(!language.starts_with("zh"), Ordering::Relaxed);
+    }
+
+    pub fn ui_language_is_english(&self) -> bool {
+        self.ui_language_english.load(Ordering::Relaxed)
     }
 
     pub fn lock_vault(self: &Arc<Self>) {

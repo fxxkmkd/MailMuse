@@ -242,6 +242,7 @@ pub fn run() {
             api::vault_lock,
             api::vault_touch,
             api::set_window_theme,
+            api::set_ui_language,
             api::oauth_start,
             api::oauth_complete_manual,
             api::list_accounts,
@@ -317,24 +318,34 @@ async fn forward_event(app: &AppHandle, value: &Value) {
         if let Some(new) = value.get("newMessages").and_then(|v| v.as_u64()) {
             if new > 0 {
                 use tauri_plugin_notification::NotificationExt;
+                let app_state = app.state::<std::sync::Arc<AppState>>();
+                let english = app_state.ui_language_is_english();
                 let account = value
                     .get("accountEmail")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .or_else(|| value.get("accountId").and_then(|v| v.as_str()))
-                    .unwrap_or("账号");
+                    .unwrap_or(if english { "Account" } else { "账号" });
                 let mailbox = value
                     .get("mailbox")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("收件箱");
+                    .unwrap_or(if english { "Inbox" } else { "收件箱" });
                 let title = format!("{account} · {mailbox}");
                 let read = value
                     .get("newReadMessages")
                     .and_then(Value::as_u64)
                     .unwrap_or_default();
-                let mut body = format!("收到 {new} 封新邮件");
+                let mut body = if english {
+                    format!("{new} new email(s) received")
+                } else {
+                    format!("收到 {new} 封新邮件")
+                };
                 if read > 0 {
-                    body.push_str(&format!("（{read} 封同步时已读）"));
+                    if english {
+                        body.push_str(&format!(" ({read} already read during sync)"));
+                    } else {
+                        body.push_str(&format!("（{read} 封同步时已读）"));
+                    }
                 }
                 let notification = app.notification().builder().title(title).body(body);
                 // The Windows backend emits a silent toast unless a sound is supplied.
@@ -375,6 +386,7 @@ async fn update_tray_tooltip(app: &AppHandle) {
         return;
     };
     let state = app.state::<std::sync::Arc<AppState>>().inner().clone();
+    let english = state.ui_language_is_english();
     let Ok(unread) = tauri::async_runtime::spawn_blocking(move || {
         let mut unread = 0;
         state.store.messages.for_each(|message| {
@@ -388,7 +400,9 @@ async fn update_tray_tooltip(app: &AppHandle) {
     else {
         return;
     };
-    let tooltip = if unread > 0 {
+    let tooltip = if unread > 0 && english {
+        format!("MailMuse ({unread} unread)")
+    } else if unread > 0 {
         format!("MailMuse（{unread} 封未读）")
     } else {
         "MailMuse".to_string()
@@ -403,12 +417,21 @@ fn notify_tray_sync(app: &AppHandle, title: &str, body: &str) {
 }
 
 async fn sync_from_tray(app: AppHandle, state: Arc<AppState>) {
+    let english = state.ui_language_is_english();
     if !state.vault.is_unlocked() || state.vault_migration_error().is_some() {
         show_main_window(&app);
         notify_tray_sync(
             &app,
-            "无法同步邮件",
-            "本地保险库已锁定或尚未完成迁移，请打开 MailMuse 检查。",
+            if english {
+                "Unable to sync mail"
+            } else {
+                "无法同步邮件"
+            },
+            if english {
+                "The local vault is locked or migration is incomplete. Open MailMuse to check."
+            } else {
+                "本地保险库已锁定或尚未完成迁移，请打开 MailMuse 检查。"
+            },
         );
         return;
     }
@@ -418,26 +441,51 @@ async fn sync_from_tray(app: AppHandle, state: Arc<AppState>) {
         show_main_window(&app);
         notify_tray_sync(
             &app,
-            "无法同步邮件",
-            "尚未添加邮箱账号。打开 MailMuse 添加账号后再试。",
+            if english {
+                "Unable to sync mail"
+            } else {
+                "无法同步邮件"
+            },
+            if english {
+                "No email accounts have been added. Add an account in MailMuse and try again."
+            } else {
+                "尚未添加邮箱账号。打开 MailMuse 添加账号后再试。"
+            },
         );
         return;
     }
 
     if let Some(tray) = app.tray_by_id("main-tray") {
-        let _ = tray.set_tooltip(Some("MailMuse（正在同步…）"));
+        let _ = tray.set_tooltip(Some(if english {
+            "MailMuse (syncing…)"
+        } else {
+            "MailMuse（正在同步…）"
+        }));
     }
 
     let total = accounts.len();
     notify_tray_sync(
         &app,
-        "正在同步邮件",
-        &format!("正在检查 {total} 个邮箱账号。"),
+        if english {
+            "Syncing mail"
+        } else {
+            "正在同步邮件"
+        },
+        &if english {
+            format!("Checking {total} email account(s).")
+        } else {
+            format!("正在检查 {total} 个邮箱账号。")
+        },
     );
+    let permits = Arc::new(tokio::sync::Semaphore::new(
+        crate::mail::poll::MAX_CONCURRENT_SYNCS,
+    ));
     let mut tasks = tokio::task::JoinSet::new();
     for account in accounts {
         let state = state.clone();
+        let permits = permits.clone();
         tasks.spawn(async move {
+            let _permit = permits.acquire_owned().await.ok();
             let result = crate::mail::sync::sync_account(state.clone(), &account.id, None).await;
             (account, result)
         });
@@ -467,26 +515,48 @@ async fn sync_from_tray(app: AppHandle, state: Arc<AppState>) {
         if new_messages == 0 {
             notify_tray_sync(
                 &app,
-                "同步完成",
-                &format!("已检查 {succeeded} 个邮箱账号，没有新邮件。"),
+                if english {
+                    "Sync complete"
+                } else {
+                    "同步完成"
+                },
+                &if english {
+                    format!("Checked {succeeded} email account(s); no new messages.")
+                } else {
+                    format!("已检查 {succeeded} 个邮箱账号，没有新邮件。")
+                },
             );
         }
     } else {
         let shown: Vec<_> = failures.iter().take(3).cloned().collect();
         let remainder = failures.len().saturating_sub(shown.len());
-        let suffix = if remainder > 0 {
+        let suffix = if remainder > 0 && english {
+            format!("; {remainder} more account(s) failed")
+        } else if remainder > 0 {
             format!("；另有 {remainder} 个账号同步失败")
         } else {
             String::new()
         };
-        let body = format!(
-            "成功 {succeeded}/{total} 个账号。{}{}",
-            shown.join("；"),
-            suffix
-        );
+        let body = if english {
+            format!(
+                "{succeeded}/{total} accounts succeeded. {}{}",
+                shown.join("; "),
+                suffix
+            )
+        } else {
+            format!(
+                "成功 {succeeded}/{total} 个账号。{}{}",
+                shown.join("；"),
+                suffix
+            )
+        };
         notify_tray_sync(
             &app,
-            if succeeded == 0 {
+            if english && succeeded == 0 {
+                "Sync failed"
+            } else if english {
+                "Sync partially complete"
+            } else if succeeded == 0 {
                 "同步失败"
             } else {
                 "同步部分失败"
