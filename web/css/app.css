@@ -482,6 +482,8 @@ a { color: var(--accent); }
 }
 .icon-btn:hover { background: var(--hover); color: var(--text); }
 .icon-btn:active { background: var(--hover-strong); }
+.icon-btn.is-busy { cursor: wait; opacity: .72; }
+.icon-btn.is-busy svg { animation: spin .8s linear infinite; }
 .icon-btn.sm { width: 28px; height: 28px; border-radius: var(--radius-xs); }
 .icon-btn.sm svg { width: 16px; height: 16px; }
 .icon-btn.on { background: var(--accent-soft); color: var(--accent); }

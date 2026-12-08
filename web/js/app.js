@@ -2113,6 +2113,10 @@ async function openThread(id, { silent = false } = {}) {
       renderList();
     }
     if (request !== threadRequest || state.activeId !== id) return;
+    if (state.settings?.translation?.autoTranslate && !state.cloudDraftPreview && thread.messages.length) {
+      const newest = thread.messages.at(-1);
+      if (newest) void autoTranslateOnOpen(newest.id, id, request);
+    }
     if (state.settings?.ai?.features?.autoSummary && isAiConfigured() && !state.demo) {
       const panel = $('#ai-panel');
       if (!panel.hidden) loadSummary({ quiet: true });
@@ -3327,7 +3331,9 @@ async function translateHtmlMessage(frame, block, target, provider) {
       item.node._transText = item.translated;
     });
     frame._translationNodes = nodes;
-    frame._translationProvider = result.providerLabel || '翻译';
+    frame._translationProvider = result.fallbackFrom
+      ? `${result.providerLabel || '翻译'} · 首选服务不可用，已自动回退`
+      : result.providerLabel || '翻译';
     frame._translationMode = 'original';
   }
 
@@ -3342,7 +3348,7 @@ async function translateMessage(messageId) {
   const block = $(`[data-translation-for="${CSS.escape(messageId)}"]`);
   const original = $(`[data-original-for="${CSS.escape(messageId)}"]`);
   const toggle = $(`[data-translation-toggle="${CSS.escape(messageId)}"]`);
-  if (!block || !original || !toggle || toggle.disabled) return;
+  if (!block || !original || !toggle || toggle.disabled) return false;
   const toolbar = state.thread?.messages.at(-1)?.id === messageId ? $('#btn-translate') : null;
   const setLabel = (label) => {
     const html = `${icon('globe')}${label}`;
@@ -3357,23 +3363,24 @@ async function translateMessage(messageId) {
     if (!frame._translationNodes) setLabel('翻译中…');
     try {
       setLabel(await translateHtmlMessage(frame, block, target, provider));
+      return true;
     } catch (err) {
       block.hidden = false;
       block.innerHTML = `<div class="label">${icon('alert')}${esc(err.message)}</div>`;
       setLabel('翻译');
+      return false;
     } finally {
       toggle.disabled = false;
     }
-    return;
   }
   if (block.dataset.translated === 'true') {
     block.hidden = !block.hidden;
     original.hidden = !block.hidden;
     setLabel(block.hidden ? '显示译文' : '显示原文');
-    return;
+    return true;
   }
   const message = state.thread?.messages.find((m) => m.id === messageId);
-  if (!message) return;
+  if (!message) return false;
   block.hidden = false;
   toggle.disabled = true;
   setLabel('翻译中…');
@@ -3394,12 +3401,32 @@ async function translateMessage(messageId) {
     block.dataset.translated = 'true';
     original.hidden = true;
     setLabel('显示原文');
+    return true;
   } catch (err) {
     block.innerHTML = `<div class="label">${icon('alert')}${esc(err.message)}</div>`;
     setLabel('翻译');
+    return false;
   } finally {
     toggle.disabled = false;
   }
+}
+
+async function autoTranslateOnOpen(messageId, threadId, request) {
+  const frame = $(`[data-msg-frame="${CSS.escape(messageId)}"]`);
+  if (frame && !frame.contentDocument?.body) {
+    await new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      frame.addEventListener('load', finish, { once: true });
+      setTimeout(finish, 3000);
+    });
+  }
+  if (request !== threadRequest || state.activeId !== threadId) return;
+  await translateMessage(messageId);
 }
 
 /* -------------------------------------------------------------------- voice */
@@ -7831,9 +7858,11 @@ function onSettingsClick(event) {
     saveAccountIdentity(signSave.dataset.signSave);
     return;
   }
-  const accAction = event.target.closest('[data-acc-action]')?.dataset.accAction;
+  const accountActionButton = event.target.closest('[data-acc-action]');
+  const accAction = accountActionButton?.dataset.accAction;
   if (accAction) {
-    handleAccountAction(accAction, event.target.closest('[data-id]')?.dataset.id);
+    void handleAccountAction(accAction, accountActionButton.dataset.id, accountActionButton)
+      .catch((err) => toast(err?.message || String(err), 'error', 6000));
     return;
   }
   const modelProvider = event.target.closest('[data-model-provider]');
@@ -8021,7 +8050,26 @@ async function completeManualOauth() {
   }
 }
 
-async function handleAccountAction(action, id) {
+function setAccountActionBusy(button, busy, title) {
+  if (!button) return;
+  if (busy) {
+    if (!button.classList.contains('is-busy')) {
+      button.dataset.previousTitle = button.title;
+    }
+    button.disabled = true;
+    button.classList.add('is-busy');
+    button.setAttribute('aria-busy', 'true');
+    button.title = title;
+    return;
+  }
+  button.disabled = false;
+  button.classList.remove('is-busy');
+  button.removeAttribute('aria-busy');
+  button.title = button.dataset.previousTitle || button.title;
+  delete button.dataset.previousTitle;
+}
+
+async function handleAccountAction(action, id, actionButton = null) {
   if (action === 'save-security') {
     const level = $('#security-level')?.value || state.vault?.level || 'convenient';
     const current = state.vault?.level || 'convenient';
@@ -8155,6 +8203,10 @@ async function handleAccountAction(action, id) {
     return;
   }
   if (action === 'sync') {
+    if (actionButton?.disabled) return;
+    const account = state.accounts.find((item) => item.id === id);
+    setAccountActionBusy(actionButton, true, '正在同步…');
+    toast(`正在同步 ${account?.email || '邮箱'}…`, 'ok', 6000);
     try {
       const report = await api(`/accounts/${id}/sync`, { method: 'POST' });
       toast(`同步完成：${report.fetched} 封，新增 ${report.newMessages}`);
@@ -8162,7 +8214,10 @@ async function handleAccountAction(action, id) {
       await refreshBootstrap();
     } catch (err) {
       toast(err.message, 'error', 6000);
+    } finally {
+      setAccountActionBusy(actionButton, false);
     }
+    return;
   }
   if (action === 'test') {
     try {
@@ -8227,15 +8282,18 @@ async function handleAccountAction(action, id) {
     return;
   }
   if (action === 'delete') {
+    if (actionButton?.disabled) return;
     const account = state.accounts.find((a) => a.id === id);
-    const confirmed = await askConfirm(
-      `确定要移除 ${account?.email || '该账号'} 及其本地缓存数据吗？\n删除后需要重新登录才能恢复。`,
-      { title: '确认移除账号', kind: 'warning' },
-    );
-    // No await on the dialog = the Promise is truthy = the account was gone
-    // before the user could answer. This guard is the whole point of `askConfirm`.
-    if (!confirmed) return;
+    setAccountActionBusy(actionButton, true, '等待确认…');
+    toast('请在确认窗口中确认是否移除此邮箱', 'ok', 6000);
     try {
+      const confirmed = await askConfirm(
+        `确定要移除 ${account?.email || '该账号'} 及其本地缓存数据吗？\n删除后需要重新登录才能恢复。`,
+        { title: '确认移除账号', kind: 'warning' },
+      );
+      if (!confirmed) return;
+      setAccountActionBusy(actionButton, true, '正在等待同步结束…');
+      toast('正在移除邮箱；如同步正在进行，会在同步结束后继续…', 'ok', 8000);
       await api(`/accounts/${id}`, { method: 'DELETE' });
       // Repaint immediately from the local removal, then reconcile with the
       // backend — a slow bootstrap must not leave the deleted card on screen.
@@ -8243,7 +8301,9 @@ async function handleAccountAction(action, id) {
       toast('账号已移除');
       await refreshBootstrap({ dropAccountId: id });
     } catch (err) {
-      toast(err.message, 'error');
+      toast(err?.message || String(err), 'error', 6000);
+    } finally {
+      setAccountActionBusy(actionButton, false);
     }
   }
 }

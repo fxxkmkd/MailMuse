@@ -295,12 +295,16 @@ pub async fn translate_many(
     require_mail_content_consent(state, &provider_id)?;
     if provider_id != "edge-free" {
         let mut translated = Vec::with_capacity(texts.len());
+        let mut fallback_used = false;
         for text in texts {
             if text.trim().is_empty() {
                 translated.push(text.clone());
                 continue;
             }
             let result = translate(state, text, Some(&target_lang), Some(&provider_id)).await?;
+            fallback_used |= result
+                .get("fallbackFrom")
+                .is_some_and(|value| !value.is_null());
             translated.push(
                 result
                     .get("text")
@@ -311,13 +315,19 @@ pub async fn translate_many(
         }
         return Ok(json!({
             "texts": translated,
-            "provider": provider_id,
-            "providerLabel": metadata.label,
+            "provider": if fallback_used { "llm" } else { &provider_id },
+            "providerLabel": if fallback_used {
+                "当前 AI 模型（部分内容自动回退）"
+            } else {
+                metadata.label
+            },
+            "fallbackFrom": if fallback_used { Some(provider_id) } else { None::<String> },
             "target": target_lang,
         }));
     }
 
     let mut translated = vec![String::new(); texts.len()];
+    let mut fallback_used = false;
     let mut batch = Vec::new();
     let mut batch_indices = Vec::new();
     let mut batch_chars = 0usize;
@@ -329,8 +339,17 @@ pub async fn translate_many(
         }
         let text_chars = text.chars().count();
         if !batch.is_empty() && batch_chars + text_chars > MAX_CHUNK {
-            translate_edge_batch(state, &batch, &batch_indices, &target_lang, &mut translated)
-                .await?;
+            if let Err(edge_error) =
+                translate_edge_batch(state, &batch, &batch_indices, &target_lang, &mut translated)
+                    .await
+            {
+                for (text, index) in batch.iter().zip(&batch_indices) {
+                    translated[*index] =
+                        translate_with_llm_fallback(state, text, &target_lang, &edge_error.message)
+                            .await?;
+                }
+                fallback_used = true;
+            }
             batch.clear();
             batch_indices.clear();
             batch_chars = 0;
@@ -338,7 +357,19 @@ pub async fn translate_many(
 
         if text_chars > MAX_CHUNK {
             for chunk in chunk_text(text, MAX_CHUNK) {
-                let (_, piece) = translate_chunk(state, &chunk, &target_lang, "edge-free").await?;
+                let piece = match translate_chunk(state, &chunk, &target_lang, "edge-free").await {
+                    Ok((_, piece)) => piece,
+                    Err(edge_error) => {
+                        fallback_used = true;
+                        translate_with_llm_fallback(
+                            state,
+                            &chunk,
+                            &target_lang,
+                            &edge_error.message,
+                        )
+                        .await?
+                    }
+                };
                 translated[index].push_str(&piece);
             }
             continue;
@@ -349,15 +380,59 @@ pub async fn translate_many(
     }
 
     if !batch.is_empty() {
-        translate_edge_batch(state, &batch, &batch_indices, &target_lang, &mut translated).await?;
+        if let Err(edge_error) =
+            translate_edge_batch(state, &batch, &batch_indices, &target_lang, &mut translated).await
+        {
+            for (text, index) in batch.iter().zip(&batch_indices) {
+                translated[*index] =
+                    translate_with_llm_fallback(state, text, &target_lang, &edge_error.message)
+                        .await?;
+            }
+            fallback_used = true;
+        }
     }
 
     Ok(json!({
         "texts": translated,
-        "provider": provider_id,
-        "providerLabel": metadata.label,
+        "provider": if fallback_used { "llm" } else { &provider_id },
+        "providerLabel": if fallback_used {
+            "当前 AI 模型（Edge 不可用时自动回退）"
+        } else {
+            metadata.label
+        },
+        "fallbackFrom": if fallback_used { Some(provider_id) } else { None::<String> },
         "target": target_lang,
     }))
+}
+
+/// HTML email translation uses the batch endpoint, so explicitly mirror the
+/// single-text path's model fallback when Edge is unavailable. The model is
+/// used only when configured and the user has separately consented to send
+/// mail text to its current endpoint.
+async fn translate_with_llm_fallback(
+    state: &AppState,
+    text: &str,
+    target: &str,
+    edge_error: &str,
+) -> ApiResult<String> {
+    if !model_ready(state) {
+        return Err(ApiError::upstream(edge_error.to_string()));
+    }
+    if let Err(consent_error) = require_mail_content_consent(state, "llm") {
+        return Err(ApiError::upstream(format!(
+            "Edge 翻译失败（{edge_error}）；未回退到 AI 模型：{}",
+            consent_error.message
+        )));
+    }
+    translate_all(state, text, target, "llm")
+        .await
+        .map(|(_, translated)| translated)
+        .map_err(|model_error| {
+            ApiError::upstream(format!(
+                "Edge 翻译失败（{edge_error}）；AI 模型回退也失败：{}",
+                model_error.message
+            ))
+        })
 }
 
 async fn translate_edge_batch(

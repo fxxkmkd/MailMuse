@@ -29,20 +29,18 @@ use native_tls::TlsStream;
 
 use crate::proxy::{ProxyKind, ProxySpec};
 
-/// Budget for dialing the proxy itself and for the tunnel handshake.
+/// Budget for dialing a mail endpoint or proxy and for the tunnel handshake.
 const TUNNEL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Dial `host:port`, through `proxy` when one is set.
 ///
-/// `host` stays a hostname end to end: direct dials hand it to `TcpStream`
-/// (which resolves locally), tunnels hand it to the proxy (which resolves
-/// remotely for SOCKS5, or relays CONNECT as a name). No code path here ever
-/// resolves the target host first and dials an IP.
+/// `host` stays a hostname until the selected transport resolves it: direct
+/// dials use the system resolver, while tunnels send the name to the proxy
+/// (SOCKS5 remote DNS or HTTP CONNECT).
 pub fn dial(host: &str, port: u16, proxy: Option<&ProxySpec>) -> Result<TcpStream, String> {
     match proxy {
         None => {
-            let stream = std::net::TcpStream::connect((host, port))
-                .map_err(|e| format!("连接 {host}:{port} 失败: {e}"))?;
+            let stream = connect_direct(host, port)?;
             set_timeouts(&stream);
             Ok(stream)
         }
@@ -52,6 +50,35 @@ pub fn dial(host: &str, port: u16, proxy: Option<&ProxySpec>) -> Result<TcpStrea
             Ok(stream)
         }
     }
+}
+
+/// Resolve a direct endpoint and bound each TCP connect attempt. The previous
+/// `TcpStream::connect((host, port))` used the OS's potentially long SYN retry
+/// window, so a filtered mail endpoint could hold a sync task (and its
+/// per-account lock) long enough to make both Sync and Remove look frozen.
+fn connect_direct(host: &str, port: u16) -> Result<TcpStream, String> {
+    let target = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let addresses = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("解析邮件服务器 {target} 失败: {e}"))?;
+    let mut last_error = None;
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, TUNNEL_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(format!(
+        "连接邮件服务器 {target} 失败（每个地址最多等待 {} 秒）: {}",
+        TUNNEL_TIMEOUT.as_secs(),
+        last_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "服务器地址没有解析到可连接的 IP".into())
+    ))
 }
 
 /// Establish the tunnel and return the raw stream that now behaves as a
@@ -390,6 +417,23 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         (listener, port)
+    }
+
+    #[test]
+    fn direct_connection_uses_resolved_socket_address() {
+        let (listener, port) = free_listener();
+        let peer = thread::spawn(move || listener.accept().expect("accept").0.peer_addr());
+
+        let stream = connect_direct("127.0.0.1", port).expect("direct connection");
+        assert_eq!(stream.peer_addr().expect("peer address").port(), port);
+        let accepted_peer = peer
+            .join()
+            .expect("listener thread")
+            .expect("accepted peer");
+        assert_eq!(
+            accepted_peer.ip(),
+            stream.local_addr().expect("local address").ip()
+        );
     }
 
     fn http_proxy_spec(port: u16, auth: Option<(&str, &str)>) -> ProxySpec {
