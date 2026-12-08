@@ -941,7 +941,10 @@ fn fetch_sized_bodies(
             .map(|item| item.uid.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let query = format!("(UID FLAGS INTERNALDATE BODY.PEEK[]<0,{request_bytes}>)");
+        let query = format!(
+            "(UID FLAGS INTERNALDATE {})",
+            partial_body_peek("", request_bytes)
+        );
         let fetches = session
             .uid_fetch(uid_set, query)
             .map_err(|e| format!("拉取邮件正文失败: {e}"))?;
@@ -1047,6 +1050,12 @@ fn body_group_end(metadata: &[BodyMetadata], start: usize, remaining: usize) -> 
     end
 }
 
+/// Build an RFC 3501 partial BODY.PEEK item. The origin and octet count are
+/// separated by a period, e.g. `<0.32768>`.
+fn partial_body_peek(section: &str, max_bytes: usize) -> String {
+    format!("BODY.PEEK[{section}]<0.{max_bytes}>")
+}
+
 fn fetch_oversized_stub(
     session: &mut Session,
     item: &BodyMetadata,
@@ -1058,7 +1067,10 @@ fn fetch_oversized_stub(
     let fetches = session
         .uid_fetch(
             item.uid.to_string(),
-            format!("(UID FLAGS INTERNALDATE BODY.PEEK[HEADER]<0,{MAX_IMAP_HEADER_BYTES}>)"),
+            format!(
+                "(UID FLAGS INTERNALDATE {})",
+                partial_body_peek("HEADER", MAX_IMAP_HEADER_BYTES)
+            ),
         )
         .map_err(|e| format!("读取超大邮件头失败: {e}"))?;
     let Some(fetch) = fetches.iter().find(|fetch| fetch.uid == Some(item.uid)) else {
@@ -1946,6 +1958,15 @@ mod tests {
 
         let unknown_size = vec![BodyMetadata { uid: 1, size: None }];
         assert_eq!(body_group_end(&unknown_size, 0, 100), 1);
+    }
+
+    #[test]
+    fn partial_body_peek_uses_rfc3501_dot_separator() {
+        assert_eq!(partial_body_peek("", 32 * 1024), "BODY.PEEK[]<0.32768>");
+        assert_eq!(
+            partial_body_peek("HEADER", MAX_IMAP_HEADER_BYTES),
+            "BODY.PEEK[HEADER]<0.32768>"
+        );
     }
 
     /// RFC 6154: an attribute-marked folder wins over its display name, so a
