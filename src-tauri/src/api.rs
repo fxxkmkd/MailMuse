@@ -1479,8 +1479,9 @@ async fn finish_sign_in(
         }
     };
     ensure_mail_scope(provider, &tokens)?;
-    let account =
-        accounts::upsert_oauth_account(state, provider, tokens, profile, None).map_err(|e| {
+    let account = accounts::upsert_oauth_account(state, provider, tokens, profile, None)
+        .await
+        .map_err(|e| {
             crate::trace::log("account | OAuth account storage failed");
             e.message
         })?;
@@ -1565,6 +1566,13 @@ pub async fn patch_account(
     id: String,
     body: Value,
 ) -> ApiResult<Value> {
+    // Settings are based on the persisted row, so serialize the read-modify-
+    // write with syncs and OAuth refresh persistence to avoid restoring an old
+    // token or account snapshot.
+    let sync_lock = state.sync_lock(&id);
+    let _sync_guard = sync_lock.lock().await;
+    let write_lock = state.account_write_lock(&id);
+    let _write_guard = write_lock.lock().await;
     let account = accounts::update(&state, &id, body)?;
     // The URL, password or transport may have changed; an existing streaming
     // watcher is authenticated against the old settings and would keep failing
@@ -1588,6 +1596,8 @@ pub async fn delete_account(
     // account row back after remove() has tombstoned it.
     let sync_lock = state.sync_lock(&id);
     let _sync_guard = sync_lock.lock().await;
+    let write_lock = state.account_write_lock(&id);
+    let _write_guard = write_lock.lock().await;
     // Stop the watcher first: it holds a credential and would otherwise keep
     // its subscription (and its socket) alive for up to 30 minutes after the
     // account is gone.
@@ -1607,6 +1617,8 @@ pub async fn test_account(state: tauri::State<'_, Arc<AppState>>, id: String) ->
     let account = accounts::get(&state, &id)?;
     let transport = account.usable_transport();
     let outcome = check_account_connection(&state, &account).await;
+    let write_lock = state.account_write_lock(&id);
+    let _write_guard = write_lock.lock().await;
     let mut updated = accounts::get(&state, &id)?;
     match &outcome {
         Ok(_) => {
@@ -1633,6 +1645,14 @@ async fn check_account_connection(state: &AppState, account: &Account) -> ApiRes
     };
     let cred = if transport == "mapi" {
         crate::mail::imap::Credential::Password(String::new())
+    } else if state.store.accounts.get(&account.id).is_none() && account.auth != "oauth2" {
+        // Account setup verifies credentials before the row is committed. For
+        // every persisted account, `credential` re-reads the current row and
+        // rejects an account deleted while an operation was in flight.
+        if account.password.is_empty() {
+            return Err(ApiError::unauthorized("该账号没有保存密码，请重新填写"));
+        }
+        crate::mail::imap::Credential::Password(account.password.clone())
     } else {
         accounts::credential(state, account)
             .await
@@ -2583,6 +2603,7 @@ pub async fn delete_messages(
 
     let mut removed = 0usize;
     let mut queued: Vec<&str> = Vec::new();
+    let mut removed_messages = Vec::new();
     let mut account_id = String::new();
     for id in &body.ids {
         let Some(message) = state.store.messages.get(id) else {
@@ -2592,13 +2613,17 @@ pub async fn delete_messages(
             crate::trace::log(&format!("purge | 本地删除失败 {id}: {err}"));
             continue;
         }
-        crate::blob::remove(&state.data_dir, id);
         MoveQueue::enqueue(state.inner(), MoveJob::purge(&message));
         if account_id.is_empty() {
             account_id = message.account_id.clone();
         }
         removed += 1;
         queued.push(id);
+        removed_messages.push(message);
+    }
+    if !queued.is_empty() {
+        let live_messages = state.store.messages.all();
+        crate::blob::remove_messages(&state.data_dir, &removed_messages, &live_messages);
     }
     if !queued.is_empty() {
         let _ = state.events.send(json!({
@@ -2959,6 +2984,7 @@ pub struct UploadedAttachment {
 }
 
 const MAX_ATTACHMENT_TOTAL: usize = 50 * 1024 * 1024;
+const MAX_SINGLE_ATTACHMENT: usize = crate::blob::MAX_BLOB;
 
 #[tauri::command]
 pub async fn send_mail(
@@ -2978,12 +3004,30 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
     if body.to.is_empty() && body.cc.is_empty() && body.bcc.is_empty() {
         return Err(ApiError::bad("至少需要一个收件人"));
     }
+    let encoded_total = body
+        .attachments
+        .iter()
+        .fold(0usize, |sum, file| sum.saturating_add(file.data.len()));
+    if encoded_total > MAX_ATTACHMENT_TOTAL.saturating_mul(2) {
+        return Err(ApiError::bad("附件总大小超过 50 MB，请改用网盘链接"));
+    }
+    let max_encoded_single = MAX_SINGLE_ATTACHMENT.saturating_add(2) / 3 * 4;
+    if body
+        .attachments
+        .iter()
+        .any(|file| file.data.len() > max_encoded_single)
+    {
+        return Err(ApiError::bad("单个附件超过 48 MiB 上限"));
+    }
     let mut attachments: Vec<mime::OutAttachment> = Vec::new();
     let mut total_bytes = 0usize;
     for file in &body.attachments {
         let data = crate::util::unb64(&file.data)
             .map_err(|e| ApiError::bad(format!("附件「{}」{e}", file.filename)))?;
-        total_bytes += data.len();
+        if data.len() > MAX_SINGLE_ATTACHMENT {
+            return Err(ApiError::bad("单个附件超过 48 MiB 上限"));
+        }
+        total_bytes = total_bytes.saturating_add(data.len());
         if total_bytes > MAX_ATTACHMENT_TOTAL {
             return Err(ApiError::bad("附件总大小超过 50 MB，请改用网盘链接"));
         }
@@ -3020,6 +3064,9 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
         .map(|a| crate::util::parse_address(a))
         .filter(|a| !a.email.is_empty())
         .collect::<Vec<_>>();
+    if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+        return Err(ApiError::bad("至少需要一个有效收件人地址"));
+    }
 
     // An alias is only honoured when the account actually owns it; anything
     // else falls back to the primary address silently rather than failing a
@@ -3055,6 +3102,10 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
         attachments: attachments.clone(),
         message_id: None,
     };
+    crate::mail::smtp::validate_address(&outgoing.from.email, "发件人").map_err(ApiError::bad)?;
+    for recipient in outgoing.to.iter().chain(&outgoing.cc).chain(&outgoing.bcc) {
+        crate::mail::smtp::validate_address(&recipient.email, "收件人").map_err(ApiError::bad)?;
+    }
     let sent_message_id = mime::new_message_id(&outgoing.from.email);
     outgoing.message_id = Some(sent_message_id.clone());
 
@@ -3239,6 +3290,9 @@ pub async fn schedule_mail(
     for attachment in &body.mail.attachments {
         let decoded = crate::util::unb64(&attachment.data)
             .map_err(|error| ApiError::bad(format!("附件「{}」{error}", attachment.filename)))?;
+        if decoded.len() > MAX_SINGLE_ATTACHMENT {
+            return Err(ApiError::bad("单个待发附件超过 48 MiB 上限"));
+        }
         total = total.saturating_add(decoded.len());
         if total > MAX_ATTACHMENT_TOTAL {
             return Err(ApiError::bad("待发附件总大小超过 50 MB，请改用网盘链接"));
@@ -3388,6 +3442,16 @@ fn attachment_bytes(
             }
             None => {
                 let bytes = crate::blob::load_attachment(&state.data_dir, message_id, index)
+                    .or_else(|| {
+                        message.remote_id.strip_prefix("mapi:entry:").and_then(|_| {
+                            crate::blob::load_attachment(&state.data_dir, &message.remote_id, index)
+                        })
+                    })
+                    .or_else(|| {
+                        // MAPI has no raw RFC 822 blob; older builds keyed its
+                        // decoded attachment parts by the parsed Message-ID.
+                        crate::blob::load_attachment(&state.data_dir, &message.message_id, index)
+                    })
                     .ok_or_else(|| {
                         ApiError::not_found("本地还没有缓存这封邮件的附件；请重新同步该账号")
                     })?;

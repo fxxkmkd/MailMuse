@@ -209,6 +209,8 @@ pub async fn save_verified(state: &AppState, mut account: Account) -> ApiResult<
             account.signature = existing.signature;
         }
     }
+    let write_lock = state.account_write_lock(&account.id);
+    let _write_guard = write_lock.lock().await;
     state
         .store
         .accounts
@@ -287,9 +289,8 @@ pub fn remove(state: &AppState, id: &str) -> ApiResult<()> {
     let messages = state.store.messages_for_account(id);
     let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
     let _ = state.store.messages.delete_many(&ids);
-    for message in &messages {
-        crate::blob::remove(&state.data_dir, &message.id);
-    }
+    let live_messages = state.store.messages.all();
+    crate::blob::remove_messages(&state.data_dir, &messages, &live_messages);
     let draft_ids: Vec<String> = state
         .store
         .drafts
@@ -331,32 +332,25 @@ pub fn remove(state: &AppState, id: &str) -> ApiResult<()> {
         .map(|row| row.id)
         .collect();
     let _ = state.store.mailbox_state.delete_many(&cursors);
-    // Sweep any blob left behind by a message that is no longer indexed. Every
-    // message keeps its RFC 822 bytes now (not only the ones with attachments),
-    // so the keep-set is every remaining message — filtering by attachments
-    // here would delete the other accounts' attachment-less raw messages.
-    let live: std::collections::HashSet<String> = state
-        .store
-        .messages
-        .all()
-        .iter()
-        .map(|m| crate::blob::key_of(&m.id))
-        .collect();
-    let _ = crate::blob::prune(&state.data_dir, &live);
     Ok(())
 }
 
 /// Resolve (and if needed refresh) the credential a transport should use.
 pub async fn credential(state: &AppState, account: &Account) -> ApiResult<Credential> {
-    if account.auth != "oauth2" {
-        if account.password.is_empty() {
+    let current = state
+        .store
+        .accounts
+        .get(&account.id)
+        .ok_or_else(|| ApiError::unauthorized("该邮箱账号已被删除，请重新添加"))?;
+    if current.auth != "oauth2" {
+        if current.password.is_empty() {
             return Err(ApiError::unauthorized("该账号没有保存密码，请重新填写"));
         }
-        return Ok(Credential::Password(account.password.clone()));
+        return Ok(Credential::Password(current.password));
     }
 
     // Fast path: cached token still fresh — no network, no lock.
-    let tokens = account.oauth.clone().unwrap_or_default();
+    let tokens = current.oauth.clone().unwrap_or_default();
     if tokens.is_fresh() {
         return Ok(Credential::OAuth(tokens.access_token));
     }
@@ -370,26 +364,43 @@ pub async fn credential(state: &AppState, account: &Account) -> ApiResult<Creden
 
     // Re-read after acquiring the lock: a concurrent caller that won the lock
     // first may have already refreshed and persisted the new token.
-    if let Some(refreshed) = state.store.accounts.get(&account.id) {
-        if let Some(t) = &refreshed.oauth {
-            if t.is_fresh() {
-                return Ok(Credential::OAuth(t.access_token.clone()));
-            }
-        }
+    let current = state
+        .store
+        .accounts
+        .get(&account.id)
+        .ok_or_else(|| ApiError::unauthorized("该邮箱账号已被删除，请重新添加"))?;
+    let tokens = current.oauth.clone().unwrap_or_default();
+    if tokens.is_fresh() {
+        return Ok(Credential::OAuth(tokens.access_token));
     }
 
     let Some(refresh_token) = tokens.refresh_token.clone().filter(|t| !t.is_empty()) else {
         return Err(ApiError::unauthorized("登录已过期，请重新授权该账号"));
     };
-    let provider = account
+    let provider = current
         .oauth_provider
         .clone()
-        .or_else(|| providers::provider_by_id(&account.provider_id).oauth)
+        .or_else(|| providers::provider_by_id(&current.provider_id).oauth)
         .ok_or_else(|| ApiError::bad("该账号缺少 OAuth 提供方信息"))?;
 
     match auth::refresh(&state.http_sensitive(), &provider, &refresh_token).await {
         Ok(fresh) => {
-            let mut updated = account.clone();
+            let write_lock = state.account_write_lock(&account.id);
+            let _write_guard = write_lock.lock().await;
+            let Some(mut updated) = state.store.accounts.get(&account.id) else {
+                return Err(ApiError::unauthorized("该邮箱账号已被删除，请重新添加"));
+            };
+            if let Some(latest) = &updated.oauth {
+                if latest.is_fresh() {
+                    return Ok(Credential::OAuth(latest.access_token.clone()));
+                }
+                if latest.refresh_token.as_deref() != Some(refresh_token.as_str()) {
+                    return Err(ApiError::unauthorized("账号授权已更新，请重试连接"));
+                }
+            }
+            if updated.auth != "oauth2" {
+                return Err(ApiError::unauthorized("该邮箱账号的登录方式已更改，请重试"));
+            }
             updated.oauth = Some(OauthTokens {
                 access_token: fresh.access_token.clone(),
                 refresh_token: fresh.refresh_token.or(Some(refresh_token)),
@@ -402,7 +413,19 @@ pub async fn credential(state: &AppState, account: &Account) -> ApiResult<Creden
             Ok(Credential::OAuth(fresh.access_token))
         }
         Err(err) => {
-            let mut failed = account.clone();
+            let write_lock = state.account_write_lock(&account.id);
+            let _write_guard = write_lock.lock().await;
+            let Some(mut failed) = state.store.accounts.get(&account.id) else {
+                return Err(ApiError::unauthorized("该邮箱账号已被删除，请重新添加"));
+            };
+            if let Some(latest) = &failed.oauth {
+                if latest.is_fresh() {
+                    return Ok(Credential::OAuth(latest.access_token.clone()));
+                }
+                if latest.refresh_token.as_deref() != Some(refresh_token.as_str()) {
+                    return Err(ApiError::unauthorized("账号授权已更新，请重试连接"));
+                }
+            }
             failed.status = "auth-error".into();
             failed.status_message = err.clone();
             let _ = state.store.accounts.put(failed);
@@ -414,13 +437,14 @@ pub async fn credential(state: &AppState, account: &Account) -> ApiResult<Creden
 }
 
 /// Called from the OAuth callback once tokens and profile are known.
-pub fn upsert_oauth_account(
+pub async fn upsert_oauth_account(
     state: &AppState,
     provider: &str,
     tokens: OauthTokens,
     profile: Option<Value>,
     fallback_email: Option<&str>,
 ) -> ApiResult<Account> {
+    let _setup = state.account_setup_lock.lock().await;
     let subject = profile
         .as_ref()
         .and_then(|claims| claims.get("sub"))
@@ -456,6 +480,14 @@ pub fn upsert_oauth_account(
             "此邮箱已绑定到另一个 OAuth 身份。为避免账号混淆，请先确认现有账号身份后再继续。",
         ));
     }
+    let sync_lock = existing
+        .as_ref()
+        .map(|account| state.sync_lock(&account.id));
+    let _sync_guard = match &sync_lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    let existing = existing.and_then(|account| state.store.accounts.get(&account.id));
     let mut account = existing.unwrap_or_else(|| Account {
         id: new_id("acc_"),
         provider_id: preset.id.clone(),
@@ -496,6 +528,8 @@ pub fn upsert_oauth_account(
             .to_string();
     }
 
+    let write_lock = state.account_write_lock(&account.id);
+    let _write_guard = write_lock.lock().await;
     state
         .store
         .accounts
@@ -595,6 +629,93 @@ mod setup_tests {
         assert_eq!(repaired.status, "ok");
         assert_ne!(ews.id, repaired.id);
         assert_eq!(get(&state, &ews.id).unwrap().password, "exchange-password");
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn credential_uses_latest_saved_secret_and_rejects_deleted_accounts() {
+        let dir = std::env::temp_dir().join(new_id("mailmuse-credential-"));
+        let state = AppState::new(dir.clone()).unwrap();
+        let saved = save_verified(&state, discovered("imap", "old-password"))
+            .await
+            .unwrap();
+        let stale_snapshot = saved.clone();
+        let mut patch = serde_json::Map::new();
+        patch.insert("password".into(), Value::String("new-password".into()));
+        update(&state, &saved.id, Value::Object(patch)).unwrap();
+
+        assert!(matches!(
+            credential(&state, &stale_snapshot).await,
+            Ok(Credential::Password(password)) if password == "new-password"
+        ));
+        remove(&state, &saved.id).unwrap();
+        assert!(credential(&state, &stale_snapshot).await.is_err());
+
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn removing_one_account_keeps_other_mapi_attachment_blobs() {
+        let dir = std::env::temp_dir().join(new_id("mailmuse-mapi-blobs-"));
+        let state = AppState::new(dir.clone()).unwrap();
+        for (id, email) in [("mapi-a", "a@example.com"), ("mapi-b", "b@example.com")] {
+            let account: Account = serde_json::from_value(json!({
+                "id": id,
+                "providerId": "custom",
+                "email": email,
+                "transport": "mapi"
+            }))
+            .unwrap();
+            state.store.accounts.put(account).unwrap();
+        }
+        let message = |id: &str, account_id: &str, remote_id: &str, message_id: &str| {
+            serde_json::from_value(json!({
+                "id": id,
+                "accountId": account_id,
+                "mailbox": "Inbox",
+                "uid": 1,
+                "from": {},
+                "subject": "MAPI message",
+                "date": "2026-12-08T00:00:00Z",
+                "messageId": message_id,
+                "remoteId": remote_id
+            }))
+            .unwrap()
+        };
+        let remote_a = "mapi:entry:mapi-a:entry-a";
+        let remote_b = "mapi:entry:mapi-b:entry-b";
+        let legacy_a = "mapi-a::MAPI::old-message";
+        let legacy_b = "mapi-b::MAPI::old-message";
+        state
+            .store
+            .messages
+            .put(message("mapi-a::Inbox::1", "mapi-a", remote_a, legacy_a))
+            .unwrap();
+        state
+            .store
+            .messages
+            .put(message("mapi-b::Inbox::1", "mapi-b", remote_b, legacy_b))
+            .unwrap();
+        crate::blob::save_attachment(&dir, remote_a, 0, b"removed account").unwrap();
+        crate::blob::save_attachment(&dir, legacy_a, 0, b"removed legacy").unwrap();
+        crate::blob::save_attachment(&dir, remote_b, 0, b"live account").unwrap();
+        crate::blob::save_attachment(&dir, legacy_b, 0, b"live legacy").unwrap();
+
+        remove(&state, "mapi-a").unwrap();
+
+        assert!(crate::blob::load_attachment(&dir, remote_a, 0).is_none());
+        assert!(crate::blob::load_attachment(&dir, legacy_a, 0).is_none());
+        assert_eq!(
+            crate::blob::load_attachment(&dir, remote_b, 0).unwrap(),
+            b"live account"
+        );
+        assert_eq!(
+            crate::blob::load_attachment(&dir, legacy_b, 0).unwrap(),
+            b"live legacy"
+        );
+
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
     }

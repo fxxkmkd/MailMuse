@@ -65,6 +65,10 @@ pub struct AppState {
     /// account (the last writer would resurrect stale flags). Same pattern as
     /// `refresh_locks` — tokio mutexes, held across awaits.
     pub sync_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes read-modify-write updates to one account row. Sync status and
+    /// OAuth refreshes must merge into the latest row so neither can restore a
+    /// stale credential or overwrite settings edited by the user.
+    pub account_write_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Accounts being removed. Used to discard notifications from syncs that
     /// were already in flight when the user requested deletion.
     removing_accounts: Mutex<HashSet<String>>,
@@ -258,6 +262,10 @@ impl AppState {
                 "startup | folded {folded} duplicate message row(s)"
             ));
         }
+        if is_unlocked {
+            let live_messages = store.messages.all();
+            let _ = crate::blob::prune_unreferenced(&data_dir, &live_messages);
+        }
         let proxy = crate::proxy::resolve(&settings.get().network);
         // Publish for the blocking mail transports (spawn_blocking threads
         // never see AppState) and log what the HTTP clients will use.
@@ -288,6 +296,7 @@ impl AppState {
             streaming_live: Mutex::new(HashSet::new()),
             refresh_locks: Mutex::new(HashMap::new()),
             sync_locks: Mutex::new(HashMap::new()),
+            account_write_locks: Mutex::new(HashMap::new()),
             removing_accounts: Mutex::new(HashSet::new()),
             account_setup_lock: tokio::sync::Mutex::new(()),
             foreground: std::sync::atomic::AtomicBool::new(true),
@@ -589,6 +598,17 @@ impl AppState {
     /// and a background poll cannot interleave on one account.
     pub fn sync_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.sync_locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(account_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Per-account lock for read-modify-write updates to the account record.
+    pub fn account_write_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .account_write_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         map.entry(account_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()

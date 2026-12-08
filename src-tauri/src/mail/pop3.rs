@@ -10,6 +10,7 @@
 //! server advertises `STLS`), and no TLS at all (a relay on localhost or a
 //! trusted LAN, where the account explicitly opts in).
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
@@ -97,6 +98,9 @@ fn connect(acc: &Account) -> Result<Conn, String> {
 }
 
 fn send(conn: &mut dyn Stream, line: &str) -> Result<(), String> {
+    if line.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err("POP3 命令包含无效控制字符".into());
+    }
     conn.write_all(format!("{line}\r\n").as_bytes())
         .map_err(|e| format!("POP3 写入失败: {e}"))?;
     conn.flush().map_err(|e| format!("POP3 写入失败: {e}"))
@@ -109,6 +113,7 @@ fn send(conn: &mut dyn Stream, line: &str) -> Result<(), String> {
 /// reading bytes sidesteps that entirely.
 const MAX_POP3_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_POP3_RESPONSE_BYTES: usize = crate::blob::MAX_BLOB;
+const MAX_POP3_DRAIN_BYTES: usize = MAX_POP3_RESPONSE_BYTES.saturating_mul(2);
 
 fn read_line_bytes(conn: &mut dyn Stream) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
@@ -148,6 +153,7 @@ fn read_multiline_bytes_limited(
 ) -> Result<Vec<Vec<u8>>, String> {
     let mut lines = Vec::new();
     let mut total_bytes = 0usize;
+    let mut wire_bytes = 0usize;
     loop {
         let line = read_line_bytes(conn)?;
         if line == b"." {
@@ -156,33 +162,96 @@ fn read_multiline_bytes_limited(
         if line.len() > line_limit {
             return Err(format!("POP3 响应行超过 {line_limit} 字节限制"));
         }
-        total_bytes = total_bytes.saturating_add(line.len()).saturating_add(2);
-        if total_bytes > response_limit {
-            return Err(format!("POP3 多行响应超过 {response_limit} 字节限制"));
+        wire_bytes = wire_bytes.saturating_add(line.len()).saturating_add(2);
+        if wire_bytes > response_limit.saturating_mul(2) {
+            return Err("POP3 多行响应超过安全传输限制".into());
         }
-        // RFC 1939 dot-stuffing: a leading `..` in a line represents a single
-        // `.` in the original. Strip exactly one leading dot.
+        // RFC 1939 dot-stuffing adds one byte on the wire. Count the decoded
+        // message size so an exactly-at-limit RFC822 message is not rejected
+        // merely because one or more body lines start with a dot.
         let unescaped = if line.starts_with(b"..") {
             &line[1..]
         } else {
             &line[..]
         };
+        total_bytes = total_bytes
+            .saturating_add(unescaped.len())
+            .saturating_add(2);
+        if total_bytes > response_limit {
+            return Err(format!("POP3 多行响应超过 {response_limit} 字节限制"));
+        }
         lines.push(unescaped.to_vec());
     }
     Ok(lines)
 }
 
-fn newest_unknown_entries(
-    entries: &[(u32, u32, String)],
-    known: &std::collections::HashSet<u32>,
-    limit: usize,
-) -> Vec<(u32, u32)> {
-    entries
+enum RetrievedMessage {
+    Complete(Vec<u8>),
+    Oversized,
+}
+
+/// Read a RETR response into one bounded buffer. If LIST underreported size,
+/// drain a limited amount through the terminator so the next RETR stays in
+/// sync, but retain no bytes after the configured message cap.
+fn read_message_limited(conn: &mut dyn Stream) -> Result<RetrievedMessage, String> {
+    read_message_limited_with(conn, MAX_POP3_RESPONSE_BYTES, MAX_POP3_DRAIN_BYTES)
+}
+
+fn read_message_limited_with(
+    conn: &mut dyn Stream,
+    response_limit: usize,
+    drain_limit: usize,
+) -> Result<RetrievedMessage, String> {
+    let mut bytes = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut wire_bytes = 0usize;
+    let mut oversized = false;
+    loop {
+        let line = read_line_bytes(conn)?;
+        if line == b"." {
+            return Ok(if oversized {
+                RetrievedMessage::Oversized
+            } else {
+                RetrievedMessage::Complete(bytes)
+            });
+        }
+        if line.len() > MAX_POP3_LINE_BYTES {
+            return Err("POP3 邮件行超过大小限制".into());
+        }
+        wire_bytes = wire_bytes.saturating_add(line.len()).saturating_add(2);
+        if wire_bytes > drain_limit {
+            return Err("POP3 超大邮件超过安全排空限制，已关闭本次同步".into());
+        }
+        let unescaped = if line.starts_with(b"..") {
+            &line[1..]
+        } else {
+            &line[..]
+        };
+        total_bytes = total_bytes
+            .saturating_add(unescaped.len())
+            .saturating_add(2);
+        if total_bytes > response_limit {
+            oversized = true;
+            bytes.clear();
+            continue;
+        }
+        if !oversized {
+            bytes.extend_from_slice(unescaped);
+            bytes.extend_from_slice(b"\r\n");
+        }
+    }
+}
+
+fn parse_list_sizes(lines: &[Vec<u8>]) -> HashMap<u32, usize> {
+    lines
         .iter()
-        .rev()
-        .filter(|(_, uid, _)| !known.contains(uid))
-        .take(limit)
-        .map(|(seq, uid, _)| (*seq, *uid))
+        .filter_map(|line| {
+            let line = std::str::from_utf8(line).ok()?;
+            let mut parts = line.split_ascii_whitespace();
+            let seq = parts.next()?.parse::<u32>().ok()?;
+            let size = parts.next()?.parse::<usize>().ok()?;
+            (seq > 0).then_some((seq, size))
+        })
         .collect()
 }
 
@@ -224,6 +293,85 @@ fn hash_uidl(uidl: &str) -> u32 {
     hash
 }
 
+fn hash_uidl_with_salt(uidl: &str, salt: u32) -> u32 {
+    if salt == 0 {
+        return hash_uidl(uidl);
+    }
+    hash_uidl(&format!("{uidl}\0{salt}"))
+}
+
+fn newest_unknown_entries(
+    entries: &[(u32, u32, String)],
+    known_uidls: &std::collections::HashSet<String>,
+    known_uids: &std::collections::HashSet<u32>,
+    legacy_uids: &std::collections::HashSet<u32>,
+    limit: usize,
+) -> Vec<(u32, u32, String)> {
+    // A broken server can repeat one UIDL for multiple sequence numbers. Keep
+    // only its newest occurrence so one stable local id cannot be overwritten
+    // by a different RETR response later in the same batch.
+    let mut seen_uidls = std::collections::HashSet::new();
+    let mut unknown = Vec::new();
+    for entry in entries.iter().rev() {
+        let uidl = &entry.2;
+        if !uidl.is_empty() && !known_uidls.contains(uidl) && seen_uidls.insert(uidl.clone()) {
+            unknown.push(entry.clone());
+        }
+    }
+
+    // Rows written by older versions did not persist UIDL. Reuse their local
+    // number for one matching server UIDL so the first migration refreshes the
+    // existing row instead of duplicating it. If two UIDLs hash to that same
+    // number, only the newest one gets it; the rest are assigned free stable
+    // numbers and are still fetched.
+    let mut assigned_legacy = std::collections::HashSet::new();
+    let mut resolved = std::collections::HashMap::<String, u32>::new();
+    for (_, hash, uidl) in entries.iter().rev() {
+        if known_uidls.contains(uidl) || !legacy_uids.contains(hash) {
+            continue;
+        }
+        if assigned_legacy.insert(*hash) {
+            resolved.insert(uidl.clone(), *hash);
+        }
+    }
+
+    let mut occupied = known_uids.clone();
+    occupied.extend(resolved.values().copied());
+    let mut to_allocate = unknown
+        .iter()
+        .filter(|(_, _, uidl)| !resolved.contains_key(uidl))
+        .map(|(_, _, uidl)| uidl.clone())
+        .collect::<Vec<_>>();
+    to_allocate.sort();
+    to_allocate.dedup();
+    for uidl in to_allocate {
+        let mut salt = 0u32;
+        let uid = loop {
+            let candidate = hash_uidl_with_salt(&uidl, salt);
+            if occupied.insert(candidate) {
+                break candidate;
+            }
+            salt = salt.wrapping_add(1);
+            if salt == 0 {
+                // Exhausting the entire u32 space is not realistic, but fail
+                // closed rather than loop forever if the assumption changes.
+                return Vec::new();
+            }
+        };
+        resolved.insert(uidl, uid);
+    }
+
+    unknown
+        .into_iter()
+        .filter_map(|(seq, _, uidl)| resolved.get(&uidl).map(|uid| (seq, *uid, uidl)))
+        .take(limit)
+        .collect()
+}
+
+pub struct FetchBatch {
+    pub messages: Vec<(String, RemoteMessage)>,
+}
+
 /// Download the newest `limit` messages, skipping any UID in `known`.
 ///
 /// `UIDL` is one cheap command that lists every message on the server, so the
@@ -235,8 +383,10 @@ pub fn fetch_recent(
     acc: &Account,
     cred: &Credential,
     limit: u32,
-    known: &std::collections::HashSet<u32>,
-) -> Result<Vec<RemoteMessage>, String> {
+    known_uidls: &std::collections::HashSet<String>,
+    known_uids: &std::collections::HashSet<u32>,
+    legacy_uids: &std::collections::HashSet<u32>,
+) -> Result<FetchBatch, String> {
     let password = match cred {
         Credential::Password(p) => p.clone(),
         Credential::OAuth(_) => return Err("POP3 仅支持密码/授权码登录，请改用 IMAP".into()),
@@ -266,39 +416,104 @@ pub fn fetch_recent(
         let mut parts = text.split_whitespace();
         let seq = parts.next().and_then(|s| s.parse::<u32>().ok());
         let uidl = parts.next().unwrap_or_default().to_string();
-        if let Some(seq) = seq {
+        if let Some(seq) = seq.filter(|seq| *seq > 0 && !uidl.is_empty()) {
             entries.push((seq, hash_uidl(&uidl), uidl));
         }
     }
 
-    let mut out = Vec::new();
-    // Filter known UIDs before applying the batch limit. Otherwise a stable
+    send(&mut *conn, "LIST")?;
+    expect_ok(&mut *conn, "POP3 LIST")?;
+    let sizes = parse_list_sizes(&read_multiline_bytes(&mut *conn)?);
+    let mut skipped_uidls = std::collections::HashSet::new();
+    let eligible: Vec<_> = entries
+        .iter()
+        .filter(|(seq, _, uidl)| {
+            if known_uidls.contains(uidl) {
+                return false;
+            }
+            match sizes.get(seq) {
+                Some(size) if *size <= MAX_POP3_RESPONSE_BYTES => true,
+                _ => {
+                    skipped_uidls.insert(uidl.clone());
+                    false
+                }
+            }
+        })
+        .cloned()
+        .collect();
+
+    // Filter known UIDLs before applying the batch limit. Otherwise a stable
     // newest window can permanently hide older, newly-arrived mail.
-    for (seq, uid) in newest_unknown_entries(&entries, known, limit as usize) {
+    let mut messages = Vec::new();
+    let mut body_bytes = 0usize;
+    let mut connection_usable = true;
+    for (seq, uid, uidl) in newest_unknown_entries(
+        &eligible,
+        known_uidls,
+        known_uids,
+        legacy_uids,
+        limit as usize,
+    ) {
+        let Some(size) = sizes.get(&seq).copied() else {
+            skipped_uidls.insert(uidl);
+            continue;
+        };
+        if size > MAX_POP3_RESPONSE_BYTES {
+            skipped_uidls.insert(uidl);
+            continue;
+        }
+        let remaining = MAX_POP3_RESPONSE_BYTES.saturating_sub(body_bytes);
+        if remaining == 0 || size > remaining {
+            break;
+        }
         // Already stored and POP3 has no flags to refresh: skip the transfer
         // entirely instead of downloading the message again.
         send(&mut *conn, &format!("RETR {seq}"))?;
         match expect_ok(&mut *conn, "POP3 RETR") {
             Ok(_) => {}
-            Err(_) => continue,
+            Err(error) if error.contains("失败: -ERR") => continue,
+            Err(error) => return Err(error),
         }
-        // Assemble the message as raw bytes — the body may be in a legacy
-        // charset or contain binary attachment boundaries that are not valid
-        // UTF-8. `mime::parse` takes `&[u8]` and handles decoding itself.
-        let mut bytes: Vec<u8> = Vec::new();
-        for line in read_multiline_bytes(&mut *conn)? {
-            bytes.extend_from_slice(&line);
-            bytes.extend_from_slice(b"\r\n");
+        let bytes = match read_message_limited(&mut *conn) {
+            Ok(RetrievedMessage::Complete(bytes)) => bytes,
+            Ok(RetrievedMessage::Oversized) => {
+                skipped_uidls.insert(uidl);
+                continue;
+            }
+            Err(error) if error.contains("安全排空限制") => {
+                skipped_uidls.insert(uidl);
+                crate::trace::log("pop3 | 邮件大小与 LIST 不符，连接已关闭以避免协议错位");
+                connection_usable = false;
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        if bytes.len() > remaining {
+            // LIST may be inaccurate. The whole response was drained safely,
+            // and this UIDL remains unknown so the next bounded batch can retry.
+            break;
         }
-        out.push(RemoteMessage {
-            uid,
-            flags: Flags::default(),
-            parsed: mime::parse(&bytes),
-        });
+        body_bytes = body_bytes.saturating_add(bytes.len());
+        messages.push((
+            uidl,
+            RemoteMessage {
+                uid,
+                flags: Flags::default(),
+                parsed: mime::parse(&bytes),
+            },
+        ));
     }
 
-    let _ = send(&mut *conn, "QUIT");
-    Ok(out)
+    if !skipped_uidls.is_empty() {
+        crate::trace::log(&format!(
+            "pop3 | 跳过 {} 封超过 48 MiB 或无法确认大小的邮件",
+            skipped_uidls.len()
+        ));
+    }
+    if connection_usable {
+        let _ = send(&mut *conn, "QUIT");
+    }
+    Ok(FetchBatch { messages })
 }
 
 pub fn test(acc: &Account, cred: &Credential) -> Result<(), String> {
@@ -376,22 +591,79 @@ mod tests {
             .map(|seq| (seq, seq, format!("uid-{seq}")))
             .collect();
         let mut known = std::collections::HashSet::new();
-        let first = newest_unknown_entries(&entries, &known, 60);
+        let mut used_uids = std::collections::HashSet::new();
+        let legacy = std::collections::HashSet::new();
+        let first = newest_unknown_entries(&entries, &known, &used_uids, &legacy, 60);
         assert_eq!(first.len(), 60);
-        for (_, uid) in &first {
-            known.insert(*uid);
+        for (_, uid, uidl) in &first {
+            known.insert(uidl.clone());
+            used_uids.insert(*uid);
         }
-        let second = newest_unknown_entries(&entries, &known, 60);
+        let second = newest_unknown_entries(&entries, &known, &used_uids, &legacy, 60);
         assert_eq!(second.len(), 60);
-        for (_, uid) in &second {
-            known.insert(*uid);
+        for (_, uid, uidl) in &second {
+            known.insert(uidl.clone());
+            used_uids.insert(*uid);
         }
-        let third = newest_unknown_entries(&entries, &known, 60);
+        let third = newest_unknown_entries(&entries, &known, &used_uids, &legacy, 60);
         assert_eq!(third.len(), 5);
-        for (_, uid) in third {
-            known.insert(uid);
+        for (_, uid, uidl) in third {
+            known.insert(uidl);
+            used_uids.insert(uid);
         }
-        assert!(newest_unknown_entries(&entries, &known, 60).is_empty());
+        assert!(newest_unknown_entries(&entries, &known, &used_uids, &legacy, 60).is_empty());
+    }
+
+    #[test]
+    fn colliding_short_uids_do_not_hide_distinct_uidls() {
+        let entries = vec![(1, 42, "uidl-a".to_string()), (2, 42, "uidl-b".to_string())];
+        let known = std::collections::HashSet::from(["uidl-a".to_string()]);
+        let used_uids = std::collections::HashSet::from([42]);
+        let legacy = std::collections::HashSet::new();
+        let fetched = newest_unknown_entries(&entries, &known, &used_uids, &legacy, 60);
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].0, 2);
+        assert_eq!(fetched[0].2, "uidl-b");
+        assert_ne!(
+            fetched[0].1, 42,
+            "a collision must not overwrite the known row"
+        );
+    }
+
+    #[test]
+    fn legacy_uid_hash_collision_fetches_both_and_keeps_one_old_key() {
+        let entries = vec![(1, 42, "uidl-a".to_string()), (2, 42, "uidl-b".to_string())];
+        let known = std::collections::HashSet::new();
+        let used_uids = std::collections::HashSet::from([42]);
+        let legacy = std::collections::HashSet::from([42]);
+        let fetched = newest_unknown_entries(&entries, &known, &used_uids, &legacy, 60);
+        assert_eq!(fetched.len(), 2);
+        assert_eq!(fetched[0].1, 42);
+        assert_ne!(fetched[0].1, fetched[1].1);
+    }
+
+    #[test]
+    fn repeated_server_uidls_fetch_only_the_newest_sequence() {
+        let entries = vec![
+            (1, hash_uidl("broken-uidl"), "broken-uidl".to_string()),
+            (2, hash_uidl("broken-uidl"), "broken-uidl".to_string()),
+        ];
+        let fetched = newest_unknown_entries(
+            &entries,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            60,
+        );
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].0, 2);
+    }
+
+    #[test]
+    fn pop3_commands_reject_embedded_line_breaks_before_writing() {
+        let mut wire = std::io::Cursor::new(Vec::<u8>::new());
+        assert!(send(&mut wire, "USER alice\r\nDELE 1").is_err());
+        assert!(wire.get_ref().is_empty());
     }
 
     #[test]
@@ -401,5 +673,37 @@ mod tests {
 
         let mut body = std::io::Cursor::new(b"123\r\n456\r\n.\r\n".to_vec());
         assert!(read_multiline_bytes_limited(&mut body, 100, 8).is_err());
+    }
+
+    #[test]
+    fn list_sizes_are_parsed_per_sequence_number() {
+        let lines = vec![b"1 123".to_vec(), b"2 456".to_vec(), b"bad size".to_vec()];
+        assert_eq!(
+            parse_list_sizes(&lines),
+            HashMap::from([(1, 123), (2, 456)])
+        );
+    }
+
+    #[test]
+    fn retr_reader_unstuffs_before_counting_and_drains_oversized_messages() {
+        let mut exact = std::io::Cursor::new(b"..\r\n.\r\nNEXT\r\n".to_vec());
+        let RetrievedMessage::Complete(bytes) =
+            read_message_limited_with(&mut exact, 3, 20).unwrap()
+        else {
+            panic!("dot-stuffed three-byte message must fit");
+        };
+        assert_eq!(bytes, b".\r\n");
+        let mut next_line = Vec::new();
+        exact.read_to_end(&mut next_line).unwrap();
+        assert_eq!(next_line, b"NEXT\r\n");
+
+        let mut too_large = std::io::Cursor::new(b"1234\r\n.\r\nNEXT\r\n".to_vec());
+        assert!(matches!(
+            read_message_limited_with(&mut too_large, 3, 20).unwrap(),
+            RetrievedMessage::Oversized
+        ));
+        let mut next_line = Vec::new();
+        too_large.read_to_end(&mut next_line).unwrap();
+        assert_eq!(next_line, b"NEXT\r\n");
     }
 }

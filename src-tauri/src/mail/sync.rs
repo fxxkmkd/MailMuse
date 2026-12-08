@@ -51,7 +51,7 @@ pub struct RemoteRow {
     pub uid: u32,
     pub flags: Flags,
     pub parsed: Option<mime::Parsed>,
-    /// Present when the transport write-back needs an opaque id (EWS).
+    /// Opaque transport identity (EWS ItemId, POP3 UIDL, or MAPI EntryId).
     pub remote: Option<RemoteRef>,
     ews_body_pending: Option<bool>,
 }
@@ -113,7 +113,20 @@ pub struct SyncReport {
     changes: PersistReport,
 }
 
+async fn mark_sync_success(state: &AppState, account_id: &str) {
+    let write_lock = state.account_write_lock(account_id);
+    let _write_guard = write_lock.lock().await;
+    let Some(mut account) = state.store.accounts.get(account_id) else {
+        return;
+    };
+    account.last_sync_at = Some(now_iso());
+    account.status = "ok".into();
+    account.status_message.clear();
+    let _ = state.store.accounts.put(account);
+}
+
 type FetchResult = (Vec<RemoteRow>, u32, String, Option<(u32, u32)>);
+const EWS_PAGE_SIZE: u32 = 50;
 
 impl SyncReport {
     pub fn new_messages(&self) -> usize {
@@ -210,11 +223,7 @@ async fn sync_account_locked(
     // an unrelated junk-folder round trip.
     spawn_junk(state.clone(), account.clone(), cred.clone(), limit);
 
-    let mut updated = account.clone();
-    updated.last_sync_at = Some(now_iso());
-    updated.status = "ok".into();
-    updated.status_message.clear();
-    let _ = state.store.accounts.put(updated);
+    mark_sync_success(&state, &account.id).await;
 
     Ok(SyncReport {
         account_id: account_id.to_string(),
@@ -244,7 +253,16 @@ pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResu
     // incremental — POP3 diffs `UIDL`, EWS diffs item ids — but they need a
     // window to compare against, so the poll asks for a bounded page.
     if account.usable_transport() != "imap" {
-        let local = state.store.messages_for_account(account_id).len();
+        let local = state
+            .store
+            .messages_for_account(account_id)
+            .into_iter()
+            .filter(|message| match account.usable_transport() {
+                "ews" | "mapi" => message.mailbox.eq_ignore_ascii_case("Inbox"),
+                "pop3" => message.mailbox.eq_ignore_ascii_case("INBOX"),
+                _ => false,
+            })
+            .count();
         let limit = if local == 0 { None } else { Some(60) };
         return sync_account_locked(state, account_id, limit).await;
     }
@@ -363,7 +381,7 @@ pub(crate) fn mailbox_was_renewed(
     // old mailbox generation, but the message itself is now logically in
     // 归档 / 垃圾邮件 / 回收站 and deleting it here would silently empty those
     // views. Its stale UID is harmless — nothing addresses it any more.
-    let stale: Vec<String> = state
+    let stale: Vec<Message> = state
         .store
         .messages_for_account(account_id)
         .into_iter()
@@ -374,14 +392,13 @@ pub(crate) fn mailbox_was_renewed(
         // Only rows that still claim to live *in* this mailbox generation. A
         // row the user filed elsewhere is logically somewhere else now.
         .filter(|m| m.local_move_at.is_none() && folder_is_mailbox(m, mailbox))
-        .map(|m| m.id)
-        .collect();
+        .collect::<Vec<_>>();
+    let stale_ids: Vec<String> = stale.iter().map(|message| message.id.clone()).collect();
     let dropped = stale.len();
     if !stale.is_empty() {
-        state.store.messages.delete_many(&stale)?;
-        for id in &stale {
-            crate::blob::remove(&state.data_dir, id);
-        }
+        state.store.messages.delete_many(&stale_ids)?;
+        let live_messages = state.store.messages.all();
+        crate::blob::remove_messages(&state.data_dir, &stale, &live_messages);
     }
     state
         .store
@@ -434,11 +451,7 @@ pub async fn refresh_window(
     // An IDLE wake-up that found nothing new is still a successful sync: the
     // settings page shows 尚未同步 whenever this is not touched, so a quiet
     // mailbox used to look like a broken one.
-    let mut updated = account.clone();
-    updated.last_sync_at = Some(now_iso());
-    updated.status = "ok".into();
-    updated.status_message.clear();
-    let _ = state.store.accounts.put(updated);
+    mark_sync_success(&state, account_id).await;
 
     Ok(SyncReport {
         account_id: account.id,
@@ -467,7 +480,6 @@ async fn fetch_role(
 ) -> ApiResult<FetchResult> {
     match account.usable_transport() {
         "ews" => {
-            let items = ews::find_items(&state.http_ews(), account, cred, role, limit).await?;
             let name = match role {
                 "spam" => "Junk Email",
                 "sent" => "Sent Items",
@@ -476,13 +488,32 @@ async fn fetch_role(
                 "archive" => "Archive",
                 _ => "Inbox",
             };
-            // Only items the store has not seen *in this folder* need a body.
-            // `FindItem` already answered with headers, so a quiet mailbox costs
-            // one SOAP call and no MIME transfer at all. New items are batched
-            // instead of capped: the old `.take(50)` left every message past the
-            // fiftieth with a placeholder body, and it was never repaired because
-            // the next sync saw the row and stopped asking.
-            let known = known_uids_in(state, &account.id, name);
+            let known = known_remote_uids_in(state, &account.id, name);
+            let legacy_uids = legacy_hashed_uids_in(state, &account.id, name);
+            let occupied = known_uids_in(state, &account.id, name);
+            // Keep every sync response to one page. Older items remain
+            // reachable through `backfill_ews`, which persists its offset
+            // after each page instead of retaining a whole catch-up in memory.
+            let page = ews::find_items_page(
+                &state.http_ews(),
+                account,
+                cred,
+                role,
+                limit.clamp(1, EWS_PAGE_SIZE),
+                0,
+            )
+            .await?;
+            let next_offset = page.next_offset;
+            let items = page.items;
+            let item_ids = items
+                .iter()
+                .map(|item| item.item_id.clone())
+                .collect::<Vec<_>>();
+            let item_id_set: HashSet<String> = item_ids.iter().cloned().collect();
+            let uid_map = stable_uid_map(&item_ids, &known, &occupied, &legacy_uids);
+            // Retry header-only rows when their page is visible. Older pending
+            // rows are retried when backfill reaches their page, keeping each
+            // body request bounded even after a long offline period.
             let pending: Vec<Message> = state
                 .store
                 .messages_for_account(&account.id)
@@ -490,14 +521,16 @@ async fn fetch_role(
                 .filter(|m| {
                     m.mailbox.eq_ignore_ascii_case(name)
                         && m.ews_body_pending
-                        && !m.remote_id.is_empty()
+                        && item_id_set.contains(&m.remote_id)
                 })
                 .collect();
-            const EWS_BODY_BATCH: usize = 50;
+            const EWS_BODY_BATCH: usize = EWS_PAGE_SIZE as usize;
             let mut ids: Vec<String> = items
                 .iter()
                 .filter(|i| {
-                    !known.contains(&stable_uid(&i.item_id))
+                    (!known.contains_key(&i.item_id)
+                        && !(legacy_uids.contains(&stable_uid(&i.item_id))
+                            && uid_map.get(&i.item_id) == Some(&stable_uid(&i.item_id))))
                         || pending.iter().any(|m| m.remote_id == i.item_id)
                 })
                 .map(|i| i.item_id.clone())
@@ -524,12 +557,15 @@ async fn fetch_role(
                 // changes when the server reorders, so the same message got a
                 // different `id` on every sync and was duplicated in the store.
                 // A stable hash of the immutable item id is the right key.
-                let uid = stable_uid(&item.item_id);
+                let uid = uid_map[&item.item_id];
                 let full = bodies.get(&item.item_id);
                 let row = match full {
                     Some(full) => RemoteRow::body(uid, ews::flags_for(full), ews::to_parsed(full))
                         .complete_ews_body(),
-                    None if known.contains(&uid) => {
+                    None if known.contains_key(&item.item_id)
+                        || (legacy_uids.contains(&stable_uid(&item.item_id))
+                            && uid == stable_uid(&item.item_id)) =>
+                    {
                         let row = RemoteRow::flags_only(uid, ews::flags_for(item));
                         if pending.iter().any(|m| m.remote_id == item.item_id) {
                             row.pending_ews_body()
@@ -560,7 +596,18 @@ async fn fetch_role(
                     );
                 }
             }
-            Ok((converted, items.len() as u32, name.to_string(), None))
+            let backfill_cursor =
+                if items.is_empty() || state.store.mailbox_cursor(&account.id, name).is_some() {
+                    None
+                } else {
+                    Some((0, next_offset.unwrap_or(items.len() as u32)))
+                };
+            Ok((
+                converted,
+                items.len() as u32,
+                name.to_string(),
+                backfill_cursor,
+            ))
         }
         "mapi" => {
             // 惰性探测：只在用户手动同步 MAPI 账号时（首次）触发 MAPILogon。
@@ -578,18 +625,22 @@ async fn fetch_role(
             .await
             .map_err(|e| ApiError::upstream(format!("MAPI 任务失败: {e}")))??;
             let total = fetched.len() as u32;
+            let known = known_mapi_uids_in(state, &account.id, "Inbox");
+            let occupied = known_uids_in(state, &account.id, "Inbox");
+            let remote_ids = fetched.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            let uid_map = stable_uid_map(&remote_ids, &known, &occupied, &HashSet::new());
             let converted = fetched
                 .into_iter()
-                .enumerate()
-                .map(|(index, parsed)| {
+                .map(|(remote_id, parsed)| {
                     RemoteRow::body(
-                        index as u32 + 1,
+                        uid_map[&remote_id],
                         Flags {
                             seen: false,
                             ..Default::default()
                         },
                         parsed,
                     )
+                    .with_remote(&format!("mapi:entry:{}:{remote_id}", account.id), "")
                 })
                 .collect::<Vec<_>>();
             Ok((converted, total, "Inbox".to_string(), None))
@@ -597,16 +648,46 @@ async fn fetch_role(
         "pop3" => {
             let acc = account.clone();
             let credential = cred.clone();
-            let known = known_uids_in(state, &account.id, "INBOX");
+            let existing = state
+                .store
+                .messages_for_account(&account.id)
+                .into_iter()
+                .filter(|message| message.mailbox.eq_ignore_ascii_case("INBOX"))
+                .collect::<Vec<_>>();
+            let known_uidls = existing
+                .iter()
+                .filter_map(|message| message.remote_id.strip_prefix("pop3:uidl:"))
+                .map(str::to_string)
+                .collect::<HashSet<_>>();
+            let known_uids = existing
+                .iter()
+                .map(|message| message.uid)
+                .collect::<HashSet<_>>();
+            let legacy_uids = existing
+                .iter()
+                .filter(|message| message.remote_id.is_empty())
+                .map(|message| message.uid)
+                .collect::<HashSet<_>>();
             let fetched = tokio::task::spawn_blocking(move || {
-                pop3::fetch_recent(&acc, &credential, limit, &known)
+                pop3::fetch_recent(
+                    &acc,
+                    &credential,
+                    limit,
+                    &known_uidls,
+                    &known_uids,
+                    &legacy_uids,
+                )
             })
             .await
             .map_err(|e| ApiError::upstream(format!("POP3 任务失败: {e}")))??;
-            let total = fetched.len() as u32;
+            let total = fetched.messages.len() as u32;
             let converted = fetched
+                .messages
                 .into_iter()
-                .map(|r| RemoteRow::body(r.uid, r.flags, r.parsed))
+                .map(|(uidl, message)| {
+                    RemoteRow::body(message.uid, message.flags, message.parsed)
+                        .with_remote(&format!("pop3:uidl:{uidl}"), "")
+                })
                 .collect::<Vec<_>>();
             Ok((converted, total, "INBOX".to_string(), None))
         }
@@ -628,6 +709,108 @@ fn known_uids_in(state: &AppState, account_id: &str, mailbox: &str) -> HashSet<u
         .filter(|m| m.mailbox.eq_ignore_ascii_case(mailbox))
         .map(|m| m.uid)
         .collect()
+}
+
+fn known_remote_uids_in(state: &AppState, account_id: &str, mailbox: &str) -> HashMap<String, u32> {
+    state
+        .store
+        .messages_for_account(account_id)
+        .into_iter()
+        .filter(|message| {
+            message.mailbox.eq_ignore_ascii_case(mailbox)
+                && !message.remote_id.is_empty()
+                && !message.remote_id.starts_with("pop3:uidl:")
+                && !message.remote_id.starts_with("mapi:entry:")
+        })
+        .map(|message| (message.remote_id, message.uid))
+        .collect()
+}
+
+fn legacy_hashed_uids_in(state: &AppState, account_id: &str, mailbox: &str) -> HashSet<u32> {
+    state
+        .store
+        .messages_for_account(account_id)
+        .into_iter()
+        .filter(|message| {
+            message.mailbox.eq_ignore_ascii_case(mailbox) && message.remote_id.is_empty()
+        })
+        .map(|message| message.uid)
+        .collect()
+}
+
+fn known_mapi_uids_in(state: &AppState, account_id: &str, mailbox: &str) -> HashMap<String, u32> {
+    let prefix = format!("mapi:entry:{account_id}:");
+    state
+        .store
+        .messages_for_account(account_id)
+        .into_iter()
+        .filter(|message| {
+            message.mailbox.eq_ignore_ascii_case(mailbox) && message.remote_id.starts_with(&prefix)
+        })
+        .map(|message| (message.remote_id[prefix.len()..].to_string(), message.uid))
+        .collect()
+}
+
+fn stable_uid_map(
+    ids: &[String],
+    known: &HashMap<String, u32>,
+    existing_uids: &HashSet<u32>,
+    legacy_hashed_uids: &HashSet<u32>,
+) -> HashMap<String, u32> {
+    let mut result = HashMap::new();
+    let mut occupied = existing_uids.clone();
+    for id in ids {
+        if let Some(uid) = known.get(id) {
+            result.insert(id.clone(), *uid);
+            occupied.insert(*uid);
+        }
+    }
+
+    // Before `remote_id` was persisted, EWS rows used the raw 32-bit hash as
+    // their local UID. Keep that key for one matching item during migration.
+    // `ids` follows server recency order, so in the rare hash-collision case
+    // the most recent item retains the existing row and the other gets a free
+    // deterministic UID.
+    let mut legacy_available = legacy_hashed_uids.clone();
+    for id in ids {
+        if result.contains_key(id) {
+            continue;
+        }
+        let base = stable_uid(id);
+        if legacy_available.remove(&base) {
+            occupied.insert(base);
+            result.insert(id.clone(), base);
+        }
+    }
+
+    let mut unknown = ids
+        .iter()
+        .filter(|id| !result.contains_key(*id))
+        .cloned()
+        .collect::<Vec<_>>();
+    unknown.sort();
+    unknown.dedup();
+    for id in unknown {
+        let mut salt = 0u32;
+        let uid = loop {
+            let candidate = if salt == 0 {
+                stable_uid(&id)
+            } else {
+                stable_uid(&format!("{id}\0{salt}"))
+            };
+            if occupied.insert(candidate) {
+                break candidate;
+            }
+            salt = salt.wrapping_add(1);
+            if salt == 0 {
+                // A mailbox cannot contain 2^32 distinct items. Returning a
+                // map without this id makes the caller fail closed on lookup.
+                break 0;
+            }
+        };
+        result.insert(id, uid);
+    }
+    result
 }
 
 /// IMAP: metadata window first, bodies only for UIDs we do not have.
@@ -683,6 +866,7 @@ async fn finish_window(
         .map_err(ApiError::upstream)?;
         fetched.into_iter().map(|m| (m.uid, m)).collect()
     };
+    let fetched_uids = bodies.keys().copied().collect::<HashSet<_>>();
 
     // `remove` rather than `get`: a parsed body owns its raw bytes and decoded
     // parts, and cloning it per row would double the memory of a first sync.
@@ -696,26 +880,41 @@ async fn finish_window(
         })
         .collect::<Vec<_>>();
 
-    // Record the cursor: this window's newest UID plus the validity it was read
-    // under, so the next incremental poll and the next restart both resume here.
-    // The cursor only ever moves forward for a given validity — a "refresh the
-    // newest 30" pass must not drag it backwards and make the next poll re-read
-    // mail it already had.
+    // Advance only through known or actually fetched rows. If the body budget
+    // deferred a new UID, advancing past it here would make incremental sync
+    // skip it forever.
     let previous = state
         .store
         .mailbox_cursor(&account.id, &window.mailbox)
         .filter(|cursor| cursor.uid_validity == window.uid_validity)
         .map(|cursor| cursor.last_uid)
         .unwrap_or(0);
-    let highest = window
-        .rows
-        .iter()
-        .map(|row| row.uid)
-        .max()
-        .unwrap_or(0)
-        .max(previous);
+    let highest = highest_contiguous_window_uid(&window.rows, &known, &fetched_uids, previous);
     let cursor = (window.uid_validity != 0).then_some((window.uid_validity, highest));
     Ok((rows, window.total, window.mailbox, cursor))
+}
+
+fn highest_contiguous_window_uid(
+    rows: &[imap::WindowRow],
+    known: &HashSet<u32>,
+    fetched: &HashSet<u32>,
+    previous: u32,
+) -> u32 {
+    let mut ordered = rows
+        .iter()
+        .filter(|row| row.uid > previous)
+        .map(|row| row.uid)
+        .collect::<Vec<_>>();
+    ordered.sort_unstable();
+    ordered.dedup();
+    let mut highest = previous;
+    for uid in ordered {
+        if !known.contains(&uid) && !fetched.contains(&uid) {
+            break;
+        }
+        highest = uid;
+    }
+    highest
 }
 
 /// Sync the spam folder as part of a normal inbox sync.
@@ -734,6 +933,14 @@ async fn pull_junk(
     if transport == "pop3" || transport == "mapi" {
         return;
     }
+    // This worker is detached from the inbox sync and can outlive account
+    // deletion. Serialize it with account removal/settings changes, then
+    // re-check the tombstone after waiting for the lock.
+    let sync_lock = state.sync_lock(&account.id);
+    let _sync_guard = sync_lock.lock().await;
+    if state.account_is_removing(&account.id) || !state.vault.is_unlocked() {
+        return;
+    }
     let key = format!("{}\u{1}bg-junk", account.id);
     if !state.claim_folder_sync(&key, std::time::Duration::from_secs(180)) {
         return;
@@ -741,6 +948,10 @@ async fn pull_junk(
     match fetch_role(state, account, cred, "spam", limit).await {
         Ok((remote, _total, mailbox, cursor)) => {
             if remote.is_empty() {
+                return;
+            }
+            if !state.vault.is_unlocked() {
+                state.release_folder_sync(&key);
                 return;
             }
             let role = "spam".to_string();
@@ -907,22 +1118,43 @@ async fn backfill_ews(
         .filter(|c| c.uid_validity == 0)
         .map(|c| c.last_uid)
         .unwrap_or(0);
-    const PAGE_SIZE: u32 = 200;
-    let page = ews::find_items_page(&state.http_ews(), account, &cred, role, PAGE_SIZE, offset)
-        .await
-        .map_err(ApiError::upstream)?;
-    let known = known_uids_in(&state, &account.id, mailbox);
+    let page = ews::find_items_page(
+        &state.http_ews(),
+        account,
+        &cred,
+        role,
+        EWS_PAGE_SIZE,
+        offset,
+    )
+    .await
+    .map_err(ApiError::upstream)?;
+    let known = known_remote_uids_in(&state, &account.id, mailbox);
+    let occupied = known_uids_in(&state, &account.id, mailbox);
+    let legacy_uids = legacy_hashed_uids_in(&state, &account.id, mailbox);
+    let item_ids = page
+        .items
+        .iter()
+        .map(|item| item.item_id.clone())
+        .collect::<Vec<_>>();
+    let item_id_set: HashSet<String> = item_ids.iter().cloned().collect();
     let pending: Vec<Message> = state
         .store
         .messages_for_account(&account.id)
         .into_iter()
-        .filter(|m| m.mailbox.eq_ignore_ascii_case(mailbox) && m.ews_body_pending)
+        .filter(|m| {
+            m.mailbox.eq_ignore_ascii_case(mailbox)
+                && m.ews_body_pending
+                && item_id_set.contains(&m.remote_id)
+        })
         .collect();
+    let uid_map = stable_uid_map(&item_ids, &known, &occupied, &legacy_uids);
     let mut ids: Vec<String> = page
         .items
         .iter()
         .filter(|item| {
-            !known.contains(&stable_uid(&item.item_id))
+            (!known.contains_key(&item.item_id)
+                && !(legacy_uids.contains(&stable_uid(&item.item_id))
+                    && uid_map.get(&item.item_id) == Some(&stable_uid(&item.item_id))))
                 || pending.iter().any(|m| m.remote_id == item.item_id)
         })
         .map(|item| item.item_id.clone())
@@ -944,13 +1176,16 @@ async fn backfill_ews(
 
     let mut rows = Vec::with_capacity(page.items.len() + pending.len());
     for item in &page.items {
-        let uid = stable_uid(&item.item_id);
+        let uid = uid_map[&item.item_id];
         let full = bodies.get(&item.item_id);
         let row =
             match full {
                 Some(full) => RemoteRow::body(uid, ews::flags_for(full), ews::to_parsed(full))
                     .complete_ews_body(),
-                None if known.contains(&uid) => {
+                None if known.contains_key(&item.item_id)
+                    || (legacy_uids.contains(&stable_uid(&item.item_id))
+                        && uid == stable_uid(&item.item_id)) =>
+                {
                     let row = RemoteRow::flags_only(uid, ews::flags_for(item));
                     if pending.iter().any(|m| m.remote_id == item.item_id) {
                         row.pending_ews_body()
@@ -1032,11 +1267,7 @@ pub(crate) async fn ingest_remote(
         .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))??;
     }
 
-    let mut updated = account.clone();
-    updated.last_sync_at = Some(now_iso());
-    updated.status = "ok".into();
-    updated.status_message.clear();
-    let _ = state.store.accounts.put(updated);
+    mark_sync_success(&state, &account.id).await;
 
     Ok(SyncReport {
         account_id: account_id.to_string(),
@@ -1155,11 +1386,7 @@ async fn sync_folder_locked(
     })
     .await
     .map_err(|e| ApiError::upstream(format!("持久化任务失败: {e}")))??;
-    let mut updated = account.clone();
-    updated.last_sync_at = Some(now_iso());
-    updated.status = "ok".into();
-    updated.status_message.clear();
-    let _ = state.store.accounts.put(updated);
+    mark_sync_success(&state, &account.id).await;
 
     let transport = account.usable_transport().to_string();
     Ok(SyncReport {
@@ -1419,11 +1646,12 @@ fn persist_rows(
     let mut duplicate_ids = Vec::new();
     // Which snapshot may override a local flag depends on the transport: IMAP
     // and EWS can write flags back, POP3/MAPI cannot. See [`FlagAuthority`].
-    let authority = store
+    let account_transport = store
         .accounts
         .get(account_id)
-        .map(|a| FlagAuthority::for_transport(a.usable_transport()))
-        .unwrap_or_else(FlagAuthority::read_only);
+        .map(|account| account.usable_transport().to_string())
+        .unwrap_or_default();
+    let authority = FlagAuthority::for_transport(&account_transport);
     let now = crate::util::now_ms();
     // Contacts + Bayes tallies, loaded once for the batch and only when a row
     // actually needs a verdict (a flag-only refresh does not).
@@ -1434,6 +1662,7 @@ fn persist_rows(
     // All Mail; keying identity on folder + UID stores it once per folder.
     let mut mid_index: HashMap<String, String> = HashMap::new();
     let mut remote_index: HashMap<String, String> = HashMap::new();
+    let mut mapi_migrated_legacy_ids = HashSet::new();
     if remote.iter().any(|row| row.parsed.is_some()) {
         store.messages.for_each(|m| {
             if m.account_id != account_id {
@@ -1453,14 +1682,42 @@ fn persist_rows(
 
     for row in remote {
         let RemoteRow {
-            uid,
+            uid: row_uid,
             flags,
             parsed,
             remote,
             ews_body_pending,
         } = row;
-        let id = format!("{account_id}::{mailbox}::{uid}");
-        let existing = store.messages.get(&id);
+        let mut uid = row_uid;
+        let mut id = format!("{account_id}::{mailbox}::{uid}");
+        let mut existing = store.messages.get(&id);
+        // Older MAPI rows used the conversation/subject/date-derived synthetic
+        // Message-ID and a sequence number. Preserve those row IDs during the
+        // first EntryId-based sync, attach the new opaque identity, and then use
+        // that identity on later syncs. This avoids doubling every mailbox on
+        // upgrade while still allowing distinct messages in one conversation.
+        if account_transport == "mapi"
+            && existing.is_none()
+            && remote
+                .as_ref()
+                .is_some_and(|reference| reference.id.starts_with("mapi:entry:"))
+        {
+            if let Some(parsed) = parsed.as_ref() {
+                let mid = crate::extract::normalize_message_id(&parsed.message_id);
+                if let Some(legacy_id) = mid_index.get(&mid) {
+                    if !mapi_migrated_legacy_ids.contains(legacy_id) {
+                        if let Some(old) = store.messages.get(legacy_id).filter(|old| {
+                            old.mailbox.eq_ignore_ascii_case(mailbox) && old.remote_id.is_empty()
+                        }) {
+                            uid = old.uid;
+                            id = old.id.clone();
+                            existing = Some(old);
+                            mapi_migrated_legacy_ids.insert(id.clone());
+                        }
+                    }
+                }
+            }
+        }
 
         // Bodies are only downloaded for UIDs the store has never seen, so a
         // `None` here means "refresh this row's flags and nothing else". A row
@@ -1575,16 +1832,22 @@ fn persist_rows(
         // flags the user already set on the other copy follow it over.
         let mid = crate::extract::normalize_message_id(&parsed.message_id);
         let mut is_new = existing.is_none();
-        let duplicate_id = mid_index
-            .get(&mid)
-            .cloned()
-            .filter(|dup_id| !mid.is_empty() && dup_id != &id)
-            .or_else(|| {
-                (!remote_id.is_empty())
-                    .then(|| remote_index.get(&remote_id).cloned())
-                    .flatten()
-                    .filter(|dup_id| dup_id != &id)
-            });
+        let mid_duplicate = mid_index.get(&mid).cloned().filter(|dup_id| {
+            !mid.is_empty()
+                && dup_id != &id
+                && (account_transport != "mapi"
+                    || (!mapi_migrated_legacy_ids.contains(dup_id)
+                        && store
+                            .messages
+                            .get(dup_id)
+                            .is_some_and(|message| message.remote_id.is_empty())))
+        });
+        let duplicate_id = mid_duplicate.or_else(|| {
+            (!remote_id.is_empty())
+                .then(|| remote_index.get(&remote_id).cloned())
+                .flatten()
+                .filter(|dup_id| dup_id != &id)
+        });
         if let Some(dup_id) = duplicate_id {
             is_new = false;
             let dup = store.messages.get(&dup_id);
@@ -1677,9 +1940,16 @@ fn persist_rows(
     }
 
     store.messages.put_many(batch)?;
+    let mut removed_duplicates = Vec::new();
     for id in duplicate_ids {
-        store.messages.delete(&id)?;
-        crate::blob::remove(data_dir, &id);
+        if let Some(removed) = store.messages.get(&id) {
+            store.messages.delete(&id)?;
+            removed_duplicates.push(removed);
+        }
+    }
+    if !removed_duplicates.is_empty() {
+        let live_messages = store.messages.all();
+        crate::blob::remove_messages(data_dir, &removed_duplicates, &live_messages);
     }
     Ok(report)
 }
@@ -1743,6 +2013,109 @@ pub async fn folders(state: &AppState, account_id: &str) -> ApiResult<Vec<serde_
 mod tests {
     use super::*;
     use crate::model::{Address, Message};
+
+    #[test]
+    fn stable_uid_map_resolves_collisions_and_preserves_known_identity() {
+        let id = "same-server-id".to_string();
+        let occupied = HashSet::from([stable_uid(&id)]);
+        let empty = HashMap::new();
+        let no_legacy = HashSet::new();
+        let reassigned = stable_uid_map(std::slice::from_ref(&id), &empty, &occupied, &no_legacy);
+        assert_ne!(reassigned[&id], stable_uid(&id));
+        assert_eq!(
+            reassigned[&id],
+            stable_uid_map(std::slice::from_ref(&id), &empty, &occupied, &no_legacy)[&id]
+        );
+
+        let known = HashMap::from([(id.clone(), 17)]);
+        let preserved = stable_uid_map(std::slice::from_ref(&id), &known, &occupied, &no_legacy);
+        assert_eq!(preserved[&id], 17);
+
+        let legacy_uid = stable_uid(&id);
+        let legacy = HashSet::from([legacy_uid]);
+        let migrated = stable_uid_map(std::slice::from_ref(&id), &empty, &occupied, &legacy);
+        assert_eq!(migrated[&id], legacy_uid);
+
+        // This known FNV-1a collision makes the migration test deterministic.
+        let first = "costarring".to_string();
+        let second = "liquid".to_string();
+        let hash = stable_uid(&first);
+        assert_eq!(hash, stable_uid(&second));
+        let legacy = HashSet::from([hash]);
+        let occupied = HashSet::from([hash]);
+        let both = stable_uid_map(&[first.clone(), second.clone()], &empty, &occupied, &legacy);
+        assert_eq!(both[&first], hash);
+        assert_ne!(both[&second], hash);
+    }
+
+    #[test]
+    fn mapi_entry_id_migration_keeps_legacy_rows_and_distinct_messages() {
+        let dir =
+            std::env::temp_dir().join(format!("mailmuse-mapi-migrate-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir);
+        let account: crate::model::Account = serde_json::from_value(serde_json::json!({
+            "id": "mapi-account", "email": "a@example.test", "providerId": "", "transport": "mapi"
+        }))
+        .unwrap();
+        store.accounts.put(account).unwrap();
+
+        let synthetic_mid = "mapi-account::MAPI::legacy-hash";
+        let mut legacy = row(false, None);
+        legacy.id = "mapi-account::Inbox::1".into();
+        legacy.account_id = "mapi-account".into();
+        legacy.mailbox = "Inbox".into();
+        legacy.uid = 1;
+        legacy.message_id = format!("<{synthetic_mid}>");
+        legacy.subject = "same conversation".into();
+        legacy.text = "older cached body".into();
+        store.messages.put(legacy).unwrap();
+
+        let parsed = mime::parse(
+            format!("Message-ID: <{synthetic_mid}>\r\nSubject: same conversation\r\n\r\nbody")
+                .as_bytes(),
+        );
+        let report = persist_rows(
+            &store,
+            &dir,
+            "mapi-account",
+            "Inbox",
+            "inbox",
+            vec![RemoteRow::body(900, Flags::default(), parsed)
+                .with_remote("mapi:entry:mapi-account:entry-1", "")],
+        )
+        .unwrap();
+        assert_eq!(report.new_messages, 0);
+        let migrated = store.messages.get("mapi-account::Inbox::1").unwrap();
+        assert_eq!(migrated.uid, 1);
+        assert_eq!(migrated.remote_id, "mapi:entry:mapi-account:entry-1");
+        assert_eq!(store.messages_for_account("mapi-account").len(), 1);
+
+        // A second message can have the same legacy synthetic Message-ID. Its
+        // distinct EntryId must win over account-level Message-ID de-duplication.
+        let parsed = mime::parse(
+            format!(
+                "Message-ID: <{synthetic_mid}>\r\nSubject: same conversation\r\n\r\nsecond body"
+            )
+            .as_bytes(),
+        );
+        persist_rows(
+            &store,
+            &dir,
+            "mapi-account",
+            "Inbox",
+            "inbox",
+            vec![RemoteRow::body(901, Flags::default(), parsed)
+                .with_remote("mapi:entry:mapi-account:entry-2", "")],
+        )
+        .unwrap();
+        let messages = store.messages_for_account("mapi-account");
+        assert_eq!(messages.len(), 2);
+        assert!(messages
+            .iter()
+            .any(|message| message.remote_id == "mapi:entry:mapi-account:entry-2"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn row(seen: bool, guard: Option<i64>) -> Message {
         Message {
@@ -2167,6 +2540,23 @@ mod tests {
         assert_eq!(
             uids_needing_bodies(&window(&[1, 2]), &HashSet::new()),
             vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn a_body_budget_does_not_advance_the_cursor_past_deferred_mail() {
+        let rows = window(&[10, 11, 12, 13, 14]).rows;
+        let known = HashSet::from([10, 11]);
+        let fetched = HashSet::from([12, 14]);
+        assert_eq!(
+            highest_contiguous_window_uid(&rows, &known, &fetched, 11),
+            12
+        );
+
+        let fetched = HashSet::from([12, 13, 14]);
+        assert_eq!(
+            highest_contiguous_window_uid(&rows, &known, &fetched, 11),
+            14
         );
     }
 

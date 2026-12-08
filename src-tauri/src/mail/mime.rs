@@ -598,11 +598,7 @@ pub fn render(outgoing: &Outgoing) -> Vec<u8> {
 /// Create a syntactically safe, account-domain Message-ID before sending so
 /// locally filed Sent rows can be folded with the copy fetched from the server.
 pub fn new_message_id(from_email: &str) -> String {
-    let domain = from_email
-        .split('@')
-        .nth(1)
-        .filter(|domain| !domain.is_empty())
-        .unwrap_or("mailmuse.local");
+    let domain = safe_domain(from_email.split('@').nth(1).unwrap_or_default());
     format!("{}@{}", crate::util::new_id("m"), domain)
 }
 
@@ -629,74 +625,61 @@ fn render_inner(outgoing: &Outgoing, include_bcc: bool, message_id: Option<&str>
             .trim_start_matches('_')
             .replace(['-', '_'], "")
     );
-    let domain = outgoing
-        .from
-        .email
-        .split('@')
-        .nth(1)
-        .unwrap_or("mailmuse.local")
-        .to_string();
+    let domain = safe_domain(outgoing.from.email.split('@').nth(1).unwrap_or_default());
 
     let mut headers: Vec<String> = Vec::new();
-    headers.push(format!("From: {}", outgoing.from.header()));
-    if !outgoing.to.is_empty() {
-        headers.push(format!(
-            "To: {}",
-            outgoing
-                .to
-                .iter()
-                .map(|a| a.header())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+    headers.push(format!("From: {}", header_address(&outgoing.from)));
+    let to = outgoing
+        .to
+        .iter()
+        .map(header_address)
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>();
+    if !to.is_empty() {
+        headers.push(format!("To: {}", to.join(", ")));
     }
-    if !outgoing.cc.is_empty() {
-        headers.push(format!(
-            "Cc: {}",
-            outgoing
-                .cc
-                .iter()
-                .map(|a| a.header())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+    let cc = outgoing
+        .cc
+        .iter()
+        .map(header_address)
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>();
+    if !cc.is_empty() {
+        headers.push(format!("Cc: {}", cc.join(", ")));
     }
-    if include_bcc && !outgoing.bcc.is_empty() {
-        headers.push(format!(
-            "Bcc: {}",
-            outgoing
-                .bcc
-                .iter()
-                .map(|a| a.header())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+    let bcc = outgoing
+        .bcc
+        .iter()
+        .map(header_address)
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>();
+    if include_bcc && !bcc.is_empty() {
+        headers.push(format!("Bcc: {}", bcc.join(", ")));
     }
     headers.push(format!(
         "Subject: {}",
-        encode_header_value(&outgoing.subject)
+        encode_header_value(&one_line(&outgoing.subject))
     ));
     headers.push(format!("Date: {}", crate::util::now_rfc2822()));
     headers.push(format!(
         "Message-ID: <{}>",
         message_id
-            .map(|id| id.trim().trim_matches(['<', '>']).to_string())
+            .and_then(safe_message_id)
             .unwrap_or_else(|| format!("{}@{}", crate::util::new_id("m"), domain))
     ));
-    if let Some(irt) = &outgoing.in_reply_to {
-        headers.push(format!(
-            "In-Reply-To: <{}>",
-            irt.trim_matches(|c| c == '<' || c == '>')
-        ));
+    if let Some(irt) = outgoing.in_reply_to.as_deref().and_then(safe_message_id) {
+        headers.push(format!("In-Reply-To: <{irt}>"));
     }
     if !outgoing.references.is_empty() {
         let refs = outgoing
             .references
             .iter()
-            .map(|r| format!("<{}>", r.trim_matches(|c| c == '<' || c == '>')))
+            .filter_map(|r| safe_message_id(r).map(|id| format!("<{id}>")))
             .collect::<Vec<_>>()
             .join(" ");
-        headers.push(format!("References: {refs}"));
+        if !refs.is_empty() {
+            headers.push(format!("References: {refs}"));
+        }
     }
     headers.push("MIME-Version: 1.0".into());
 
@@ -752,7 +735,7 @@ fn render_inner(outgoing: &Outgoing, include_bcc: bool, message_id: Option<&str>
             mixed.push_str(&format!("--{mixed_boundary}\r\n"));
             mixed.push_str(&format!(
                 "Content-Type: {}; name=\"{}\"\r\n",
-                file.mime,
+                safe_content_type(&file.mime),
                 ascii_fallback(&file.filename)
             ));
             // Outgoing parts are always `attachment`: we never build a
@@ -777,6 +760,95 @@ fn render_inner(outgoing: &Outgoing, include_bcc: bool, message_id: Option<&str>
     raw.into_bytes()
 }
 
+/// Header values must never be allowed to create a second RFC 5322 header.
+/// Keep horizontal tab as a space and replace every other control character,
+/// including CR/LF, before encoding or quoting the value.
+fn one_line(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn header_address(address: &Address) -> String {
+    // Email input is validated before delivery. This second boundary also
+    // protects direct renderer callers (drafts/EWS) and refuses address-list
+    // delimiters which could turn one mailbox into additional recipients.
+    let email = address.email.trim();
+    if !crate::util::is_valid_smtp_addr_spec(email) {
+        return String::new();
+    }
+
+    let name = one_line(&address.name);
+    if name.is_empty() {
+        return format!("<{email}>");
+    }
+    if !name.is_ascii() {
+        return format!("{} <{email}>", encode_header_value(&name));
+    }
+
+    // Quoting all ASCII display names keeps commas and other phrase specials
+    // from changing the address-list structure; escaping is required inside a
+    // quoted string even though CR/LF has already been removed.
+    let quoted = name.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{quoted}\" <{email}>")
+}
+
+fn safe_message_id(value: &str) -> Option<String> {
+    let id = one_line(value).trim().trim_matches(['<', '>']).to_string();
+    if id.is_empty()
+        || !id.is_ascii()
+        || id.bytes().any(|byte| {
+            byte.is_ascii_whitespace() || byte.is_ascii_control() || b"<>\"\\,;".contains(&byte)
+        })
+    {
+        return None;
+    }
+    Some(id)
+}
+
+fn safe_domain(value: &str) -> String {
+    let domain = value.trim();
+    let valid = !domain.is_empty()
+        && domain.is_ascii()
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        });
+    if valid {
+        domain.to_string()
+    } else {
+        "mailmuse.local".into()
+    }
+}
+
+fn safe_content_type(value: &str) -> String {
+    let media_type = value.trim().split(';').next().unwrap_or_default().trim();
+    let Some((kind, subtype)) = media_type.split_once('/') else {
+        return "application/octet-stream".into();
+    };
+    let token = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&byte))
+    };
+    if token(kind) && token(subtype) && !subtype.contains('/') {
+        media_type.to_string()
+    } else {
+        "application/octet-stream".into()
+    }
+}
+
 fn ascii_fallback(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -797,7 +869,12 @@ fn ascii_fallback(name: &str) -> String {
 
 /// RFC 2231 parameter, so `季度报告.pdf` survives every relay.
 fn rfc2231_filename(name: &str) -> String {
-    if name.is_ascii() && !name.contains(['"', '\\']) {
+    if name.is_ascii()
+        && name
+            .bytes()
+            .all(|byte| byte == b' ' || byte.is_ascii_graphic())
+        && !name.contains(['"', '\\'])
+    {
         return format!("filename=\"{name}\"");
     }
     format!("filename*=UTF-8''{}", pct(name))
@@ -866,6 +943,76 @@ mod tests {
         assert!(raw.contains("multipart/alternative"));
         assert!(raw.contains("=?UTF-8?B?"));
         assert!(raw.contains("\r\n"));
+    }
+
+    #[test]
+    fn untrusted_header_values_cannot_add_headers_or_mime_parameters() {
+        let outgoing = Outgoing {
+            from: Address {
+                name: "Sender\r\nX-Injected: yes".into(),
+                email: "me@example.com\r\nBcc: victim@example.com".into(),
+            },
+            to: vec![Address {
+                email: "ada@example.com".into(),
+                name: String::new(),
+            }],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Subject\r\nX-Injected: yes".into(),
+            text: "body".into(),
+            html: None,
+            in_reply_to: Some("parent@example.com\r\nBcc: victim@example.com".into()),
+            references: vec![
+                "one@example.com".into(),
+                "two@example.com\r\nX-Test: yes".into(),
+            ],
+            attachments: vec![OutAttachment {
+                filename: "file\r\nX-Injected: yes.txt".into(),
+                mime: "text/plain\r\nX-Injected: yes".into(),
+                data: vec![1],
+            }],
+            message_id: Some("chosen@example.com\r\nBcc: victim@example.com".into()),
+        };
+
+        let raw = String::from_utf8(render_for_ews(&outgoing)).unwrap();
+        let headers = raw.split("\r\n\r\n").next().unwrap();
+        assert!(!headers.contains("\r\nX-Injected:"));
+        assert!(!headers.contains("\r\nBcc: victim@example.com"));
+        assert!(!headers.contains("<chosen@example.com"));
+        assert!(headers.contains("Message-ID: <m"));
+        assert!(raw.contains("Content-Type: application/octet-stream;"));
+        assert!(raw.contains("filename*=UTF-8''file%0D%0AX-Injected"));
+    }
+
+    #[test]
+    fn safe_content_type_keeps_valid_media_type_and_drops_parameters() {
+        assert_eq!(safe_content_type("image/svg+xml"), "image/svg+xml");
+        assert_eq!(
+            safe_content_type("text/plain; charset=utf-8\r\nX-Bad: yes"),
+            "text/plain"
+        );
+        assert_eq!(
+            safe_content_type("text/plain\r\nBcc: x"),
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn headers_keep_rfc_valid_quoted_local_parts_and_domain_literals() {
+        assert_eq!(
+            header_address(&Address {
+                name: String::new(),
+                email: "\"a@b\"@example.com".into(),
+            }),
+            "<\"a@b\"@example.com>"
+        );
+        assert_eq!(
+            header_address(&Address {
+                name: String::new(),
+                email: "user@[IPv6:2001:db8::1]".into(),
+            }),
+            "<user@[IPv6:2001:db8::1]>"
+        );
     }
 
     #[test]

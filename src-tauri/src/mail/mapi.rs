@@ -438,10 +438,10 @@ mod imp {
         limit: u32,
         data_dir: &Path,
         message_id_prefix: &str,
-    ) -> Result<Vec<Parsed>, String> {
+    ) -> Result<Vec<(String, Parsed)>, String> {
         let session = Session::open(false)?;
         let api = api()?;
-        let mut out: Vec<Parsed> = Vec::new();
+        let mut out: Vec<(String, Parsed)> = Vec::new();
         let mut seed: Option<Vec<u8>> = None;
 
         for _ in 0..limit {
@@ -486,12 +486,12 @@ mod imp {
                 continue;
             }
 
-            let parsed = unsafe { read_message(msg, data_dir, message_id_prefix) };
+            let parsed = unsafe { read_message(msg, data_dir, message_id_prefix, &raw_id) };
             unsafe {
                 (api.free_buffer)(msg as *mut c_void);
             }
             if let Some(parsed) = parsed {
-                out.push(parsed);
+                out.push((raw_id, parsed));
             }
         }
 
@@ -502,6 +502,7 @@ mod imp {
         msg: *mut MapiMessageA,
         data_dir: &Path,
         id_prefix: &str,
+        entry_id: &str,
     ) -> Option<Parsed> {
         let m = &*msg;
         let subject = ansi_to_string(m.lpsz_subject);
@@ -560,7 +561,12 @@ mod imp {
                     name
                 };
                 let mime = guess_mime(&filename).to_string();
-                crate::blob::save_attachment(data_dir, &message_id, attachments.len(), &bytes);
+                crate::blob::save_attachment(
+                    data_dir,
+                    &format!("mapi:entry:{id_prefix}:{entry_id}"),
+                    attachments.len(),
+                    &bytes,
+                );
                 attachments.push(Attachment {
                     filename,
                     mime,
@@ -731,7 +737,11 @@ pub fn send(_acc: &Account, outgoing: &Outgoing) -> Result<String, String> {
     }
 }
 
-pub fn fetch_inbox(data_dir: &Path, account_id: &str, limit: u32) -> Result<Vec<Parsed>, String> {
+pub fn fetch_inbox(
+    data_dir: &Path,
+    account_id: &str,
+    limit: u32,
+) -> Result<Vec<(String, Parsed)>, String> {
     // 用户手动同步 MAPI 账号时，若尚未探测过则在此刻探测一次。
     ensure_probed();
     #[cfg(windows)]

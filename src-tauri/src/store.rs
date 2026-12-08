@@ -905,8 +905,12 @@ pub fn dedupe_messages(store: &Store, data_dir: &Path) -> usize {
     let mut parent = (0..rows.len()).collect::<Vec<_>>();
     let mut representative: HashMap<(String, String), usize> = HashMap::new();
     for (index, (_, account, mid, remote_id, _)) in rows.iter().enumerate() {
+        // MAPI rows use a synthetic Message-ID derived from conversation
+        // metadata. Distinct messages in one conversation can therefore share
+        // it; their account-scoped EntryIds are their authoritative identity.
+        let mapi_entry = remote_id.starts_with("mapi:entry:");
         let keys = [
-            (!mid.is_empty()).then(|| (account.clone(), format!("mid:{mid}"))),
+            (!mapi_entry && !mid.is_empty()).then(|| (account.clone(), format!("mid:{mid}"))),
             (!remote_id.is_empty()).then(|| (account.clone(), format!("remote:{remote_id}"))),
         ];
         for key in keys.into_iter().flatten() {
@@ -947,10 +951,13 @@ pub fn dedupe_messages(store: &Store, data_dir: &Path) -> usize {
     if doomed.is_empty() {
         return 0;
     }
+    let removed: Vec<Message> = doomed
+        .iter()
+        .filter_map(|id| store.messages.get(id))
+        .collect();
     let _ = store.messages.delete_many(&doomed);
-    for id in &doomed {
-        crate::blob::remove(data_dir, id);
-    }
+    let live_messages = store.messages.all();
+    crate::blob::remove_messages(data_dir, &removed, &live_messages);
     doomed.len()
 }
 
@@ -1048,6 +1055,51 @@ mod unreadable_secret_tests {
         assert_eq!(store.load_errors().len(), 1);
         store.compact_now();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod mapi_identity_tests {
+    use super::*;
+
+    #[test]
+    fn startup_dedup_keeps_distinct_mapi_entries_with_the_same_synthetic_message_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "mailmuse-mapi-dedupe-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir);
+        let account: Account = serde_json::from_value(serde_json::json!({
+            "id": "mapi-account",
+            "providerId": "custom",
+            "email": "mapi@example.com",
+            "transport": "mapi"
+        }))
+        .unwrap();
+        store.accounts.put(account).unwrap();
+        for (uid, entry) in [(1, "entry-1"), (2, "entry-2")] {
+            let message: Message = serde_json::from_value(serde_json::json!({
+                "id": format!("mapi-account::Inbox::{uid}"),
+                "accountId": "mapi-account",
+                "mailbox": "Inbox",
+                "uid": uid,
+                "from": {},
+                "subject": "Same conversation",
+                "date": "2026-12-08T00:00:00Z",
+                "messageId": "<mapi-account::MAPI::same>" ,
+                "remoteId": format!("mapi:entry:mapi-account:{entry}")
+            }))
+            .unwrap();
+            store.messages.put(message).unwrap();
+        }
+
+        assert_eq!(dedupe_messages(&store, &dir), 0);
+        assert_eq!(store.messages_for_account("mapi-account").len(), 2);
 
         drop(store);
         fs::remove_dir_all(dir).unwrap();

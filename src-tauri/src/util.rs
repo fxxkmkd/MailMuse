@@ -164,22 +164,34 @@ pub fn split_addresses(raw: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
+    let mut escaped = false;
     let mut depth = 0i32;
     for c in raw.chars() {
+        if in_quotes {
+            current.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
         match c {
             '"' => {
-                in_quotes = !in_quotes;
+                in_quotes = true;
                 current.push(c);
             }
-            '<' if !in_quotes => {
+            '<' => {
                 depth += 1;
                 current.push(c);
             }
-            '>' if !in_quotes => {
+            '>' => {
                 depth -= 1;
                 current.push(c);
             }
-            ',' if !in_quotes && depth <= 0 => {
+            ',' if depth <= 0 => {
                 if !current.trim().is_empty() {
                     parts.push(current.trim().to_string());
                 }
@@ -204,17 +216,143 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
 
 pub fn parse_address(raw: &str) -> Address {
     let raw = raw.trim();
-    if let (Some(open), Some(close)) = (raw.find('<'), raw.rfind('>')) {
-        if close > open {
-            let name = raw[..open].trim().trim_matches('"').trim().to_string();
-            let email = raw[open + 1..close].trim().to_string();
-            return Address { name, email };
-        }
+    if let Some((open, close)) = address_angle_bounds(raw) {
+        let name = raw[..open].trim().trim_matches('"').trim().to_string();
+        let email = raw[open + 1..close].trim().to_string();
+        return Address { name, email };
     }
     Address {
         name: String::new(),
-        email: raw.trim_matches('"').to_string(),
+        email: raw.to_string(),
     }
+}
+
+fn address_angle_bounds(raw: &str) -> Option<(usize, usize)> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut open = None;
+    for (index, byte) in raw.bytes().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_quotes = true,
+            b'<' if open.is_none() => open = Some(index),
+            b'>' if open.is_some() => return open.map(|start| (start, index)),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Validate the ASCII addr-spec forms supported by SMTP without allowing a
+/// caller to break out of an envelope command or a rendered address header.
+/// SMTPUTF8 addresses remain unsupported until the transport negotiates it.
+pub fn is_valid_smtp_addr_spec(address: &str) -> bool {
+    if !address.is_ascii() || address.len() > 254 || address.is_empty() {
+        return false;
+    }
+    let bytes = address.as_bytes();
+    let (local, domain) = if bytes.first() == Some(&b'"') {
+        let mut escaped = false;
+        let mut closing = None;
+        for (index, byte) in bytes.iter().copied().enumerate().skip(1) {
+            if escaped {
+                if !(byte == b' ' || (33..=126).contains(&byte)) {
+                    return false;
+                }
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                closing = Some(index);
+                break;
+            } else if !(byte == b' '
+                || byte == b'!'
+                || (b'#'..=b'[').contains(&byte)
+                || (b']'..=b'~').contains(&byte))
+            {
+                return false;
+            }
+        }
+        let Some(end) = closing else {
+            return false;
+        };
+        if escaped || bytes.get(end + 1) != Some(&b'@') {
+            return false;
+        }
+        (&address[..=end], &address[end + 2..])
+    } else {
+        let Some((local, domain)) = address.split_once('@') else {
+            return false;
+        };
+        if domain.contains('@') || local.contains('"') {
+            return false;
+        }
+        (local, domain)
+    };
+
+    if local.is_empty() || local.len() > 64 || domain.is_empty() || domain.len() > 255 {
+        return false;
+    }
+    let local_ok = if local.starts_with('"') {
+        local.ends_with('"') && local.len() >= 2
+    } else {
+        local.split('.').all(|atom| {
+            !atom.is_empty()
+                && atom.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&byte)
+                })
+        })
+    };
+    if !local_ok {
+        return false;
+    }
+
+    if domain.starts_with('[') || domain.ends_with(']') {
+        if !(domain.starts_with('[') && domain.ends_with(']')) {
+            return false;
+        }
+        let literal = &domain[1..domain.len() - 1];
+        if literal
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("IPv6:"))
+        {
+            return literal[5..].parse::<std::net::Ipv6Addr>().is_ok();
+        }
+        if literal.parse::<std::net::Ipv4Addr>().is_ok() {
+            return true;
+        }
+        let Some((tag, content)) = literal.split_once(':') else {
+            return false;
+        };
+        let mut tag_bytes = tag.bytes();
+        return tag_bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic())
+            && tag_bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            && !content.is_empty()
+            && content
+                .bytes()
+                .all(|byte| (33..=90).contains(&byte) || (94..=126).contains(&byte));
+    }
+
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
 }
 
 /// "Re: [EXTERNAL] Fwd: Q3 numbers" → "q3 numbers"
@@ -282,17 +420,6 @@ pub fn extract_json(text: &str) -> Option<serde_json::Value> {
     serde_json::from_str::<serde_json::Value>(&cleaned[start..=end]).ok()
 }
 
-pub fn format_address(addr: &Address) -> String {
-    if addr.email.is_empty() {
-        return String::new();
-    }
-    if addr.name.is_empty() {
-        format!("<{}>", addr.email)
-    } else {
-        format!("{} <{}>", encode_header_value(&addr.name), addr.email)
-    }
-}
-
 pub fn now_ms() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
@@ -337,6 +464,50 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].name, "Doe, John");
         assert_eq!(list[1].email, "jane@y.com");
+    }
+
+    #[test]
+    fn escaped_quotes_and_angle_chars_inside_quoted_local_parts_are_preserved() {
+        let list = parse_address_list("\"a\\\"b,c\"@example.com, next@example.com");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].email, "\"a\\\"b,c\"@example.com");
+        assert_eq!(
+            parse_address("Display <\"a>b<c\"@example.com>").email,
+            "\"a>b<c\"@example.com"
+        );
+    }
+
+    #[test]
+    fn smtp_addr_spec_accepts_quoted_local_parts_and_ip_literals() {
+        for address in [
+            "\"a b\"@example.com",
+            "\"a@b\"@example.com",
+            "\"a\\\"b\"@example.com",
+            "user@[192.0.2.1]",
+            "user@[IPv6:2001:db8::1]",
+            "user@[X-TEST:mailhost]",
+        ] {
+            assert!(is_valid_smtp_addr_spec(address), "{address}");
+        }
+        assert_eq!(
+            parse_address("\"a@b\"@example.com").email,
+            "\"a@b\"@example.com"
+        );
+    }
+
+    #[test]
+    fn smtp_addr_spec_rejects_malformed_or_injectable_addresses() {
+        for address in [
+            "\"unclosed@example.com",
+            "\"bad\\\r\nRCPT TO:<x@y>\"@example.com",
+            "a..b@example.com",
+            "user@[999.0.2.1]",
+            "user@[IPv6:invalid]",
+            "用户@example.com",
+            "a@example.com\r\nRCPT TO:<x@y>",
+        ] {
+            assert!(!is_valid_smtp_addr_spec(address), "{address:?}");
+        }
     }
 
     #[test]

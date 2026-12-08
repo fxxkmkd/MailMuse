@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::util::format_address;
-
 /* ------------------------------------------------------------------ address */
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -14,10 +12,6 @@ pub struct Address {
 }
 
 impl Address {
-    pub fn header(&self) -> String {
-        format_address(self)
-    }
-
     pub fn to_value(&self) -> Value {
         json!({ "name": self.name, "email": self.email })
     }
@@ -212,12 +206,13 @@ pub struct Message {
     /// override it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flagged_updated_at: Option<i64>,
-    /// Opaque server id, when the id is not reconstructible from `uid`.
-    ///
-    /// IMAP/POP3 address mail by UID, but EWS needs the `ItemId` string for
-    /// `UpdateItem`; `uid` is only a stable hash of it, which cannot be reversed.
-    /// Empty for transports that never need it, and for rows written before the
-    /// field existed — the next sync fills it in.
+    /// Opaque transport identity when the numeric `uid` is synthesized or the
+    /// server needs an opaque value for later operations. EWS stores its
+    /// `ItemId`; POP3 and MAPI identities are namespaced as `pop3:uidl:` and
+    /// `mapi:entry:{account_id}:` so their values cannot be confused across
+    /// transports or accounts.
+    /// Empty for transports that do not need it and rows written before this
+    /// field existed; the next sync backfills it where the protocol allows.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub remote_id: String,
     /// EWS `ChangeKey` for `remote_id`.

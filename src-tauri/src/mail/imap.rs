@@ -34,6 +34,15 @@ use crate::mail::providers;
 use crate::mail::transport;
 use crate::model::{Account, Flags};
 
+const MAX_IMAP_LINE_BYTES: usize = 64 * 1024;
+const MAX_IMAP_HANDSHAKE_BYTES: usize = 256 * 1024;
+const MAX_IMAP_HANDSHAKE_LINES: usize = 1024;
+const MAX_IMAP_BODY_BATCH_BYTES: usize = crate::blob::MAX_BLOB;
+const MAX_IMAP_HEADER_BYTES: usize = 32 * 1024;
+const MAX_IMAP_HEADER_BATCH_BYTES: usize = 1024 * 1024;
+const OVERSIZED_BODY_NOTICE: &str =
+    "MailMuse did not download this body because it exceeds 48 MiB or the server reported an inconsistent size. / 正文超过 48 MiB 或服务器报告的大小不一致，MailMuse 未下载正文。";
+
 #[derive(Clone)]
 pub enum Credential {
     Password(String),
@@ -319,7 +328,7 @@ fn connect_inner(
 }
 
 /// Read one CRLF-terminated protocol line (greeting, tagged replies).
-fn imap_read_line(stream: &mut std::net::TcpStream) -> Result<String, String> {
+fn imap_read_line(stream: &mut impl Read) -> Result<String, String> {
     let mut buf = Vec::new();
     let mut one = [0u8; 1];
     loop {
@@ -331,6 +340,12 @@ fn imap_read_line(stream: &mut std::net::TcpStream) -> Result<String, String> {
         }
         if one[0] == b'\n' {
             break;
+        }
+        if buf.len() >= MAX_IMAP_LINE_BYTES {
+            return Err(format!(
+                "IMAP 握手响应行超过 {} 字节限制",
+                MAX_IMAP_LINE_BYTES
+            ));
         }
         buf.push(one[0]);
     }
@@ -352,8 +367,13 @@ fn imap_exchange(
         .and_then(|_| stream.flush())
         .map_err(|e| format!("发送 {command} 失败: {e}"))?;
     let mut untagged = Vec::new();
+    let mut total_bytes = 0usize;
     loop {
         let line = imap_read_line(stream)?;
+        total_bytes = total_bytes.saturating_add(line.len());
+        if total_bytes > MAX_IMAP_HANDSHAKE_BYTES || untagged.len() >= MAX_IMAP_HANDSHAKE_LINES {
+            return Err("IMAP 握手多行响应超过安全限制".into());
+        }
         if let Some(rest) = line.strip_prefix(tag) {
             if rest.trim_start().starts_with("OK") {
                 return Ok(untagged);
@@ -576,7 +596,7 @@ pub fn fetch_bodies(
             .map_err(|e| format!("打开文件夹 {mailbox} 失败: {e}"))?;
         // Chunked so a first sync of a large window does not turn into one
         // gigantic command the server is allowed to answer with `BAD`.
-        let mut out = Vec::with_capacity(uids.len());
+        let mut metadata = Vec::with_capacity(uids.len());
         for chunk in uids.chunks(120) {
             let set = chunk
                 .iter()
@@ -584,11 +604,11 @@ pub fn fetch_bodies(
                 .collect::<Vec<_>>()
                 .join(",");
             let fetches = session
-                .uid_fetch(set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
-                .map_err(|e| format!("拉取邮件正文失败: {e}"))?;
-            out.extend(parse_fetches(fetches.iter()));
+                .uid_fetch(set, "(UID FLAGS INTERNALDATE RFC822.SIZE)")
+                .map_err(|e| format!("读取邮件大小失败: {e}"))?;
+            metadata.extend(body_metadata(fetches.iter()));
         }
-        Ok(out)
+        fetch_sized_bodies(session, metadata).map(|result| result.messages)
     })
 }
 
@@ -684,9 +704,14 @@ pub fn fetch_before(
             .collect::<Vec<_>>()
             .join(",");
         let fetches = session
-            .uid_fetch(set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
-            .map_err(|e| format!("拉取更早邮件失败: {e}"))?;
-        Ok((parse_fetches(fetches.iter()), wire))
+            .uid_fetch(set, "(UID FLAGS INTERNALDATE RFC822.SIZE)")
+            .map_err(|e| format!("读取更早邮件大小失败: {e}"))?;
+        // Prefer the newest members of this older page first. If the body
+        // budget ends mid-page, the next backfill starts before the oldest
+        // stored UID and can still reach the deferred, lower UIDs.
+        let mut metadata = body_metadata(fetches.iter());
+        metadata.reverse();
+        Ok((fetch_sized_bodies(session, metadata)?.messages, wire))
     })
 }
 
@@ -719,16 +744,15 @@ fn fetch_from(
     // `total - limit` + `start:*` pair asked for one message too many, which is
     // how a "30 newest" background poll quietly fetched 31.
     let range = recency_range(total, limit);
-    // `BODY.PEEK[]` is the whole RFC 822 message, fetched without the implicit
-    // `\Seen` side effect of `RFC822`/`BODY[]`. That side effect was the reason
-    // every message looked read after a sync; and pulling only `BODY[1]` (as
-    // some clients do) drops the text/html alternative, which is what made
-    // IMAP mail render as flat plain text while EWS looked fine.
+    // RFC822.SIZE is cheap metadata. Full MIME is fetched separately with a
+    // bounded BODY.PEEK partial request, which does not set `\Seen` and preserves
+    // the text/html alternative for messages within the supported size limit.
     let fetches = session
-        .fetch(range, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
-        .map_err(|e| format!("拉取邮件失败: {e}"))?;
+        .fetch(range, "(UID FLAGS INTERNALDATE RFC822.SIZE)")
+        .map_err(|e| format!("读取邮件大小失败: {e}"))?;
+    let metadata = body_metadata(fetches.iter());
 
-    Ok((parse_fetches(fetches.iter()), total))
+    Ok((fetch_sized_bodies(session, metadata)?.messages, total))
 }
 
 pub struct IncrementalFetch {
@@ -776,14 +800,17 @@ pub fn fetch_new_since(
         let total = info.exists;
         let uid_validity = info.uid_validity.unwrap_or(0);
         let mut messages = Vec::new();
+        let mut highest_uid = after_uid;
         if let Some(first) = first_new_uid(after_uid, info.uid_next).filter(|_| total > 0) {
             let fetches = session
                 .uid_fetch(
                     format!("{first}:{}", u32::MAX),
-                    "(UID FLAGS INTERNALDATE BODY.PEEK[])",
+                    "(UID FLAGS INTERNALDATE RFC822.SIZE)",
                 )
-                .map_err(|e| format!("拉取新邮件失败: {e}"))?;
-            messages = parse_fetches(fetches.iter());
+                .map_err(|e| format!("读取新邮件大小失败: {e}"))?;
+            let result = fetch_sized_bodies(session, body_metadata(fetches.iter()))?;
+            messages = result.messages;
+            highest_uid = result.highest_uid;
         }
         let recent_flags = match quiet_flag_limit {
             Some(limit) if messages.is_empty() && total > 0 => {
@@ -792,7 +819,7 @@ pub fn fetch_new_since(
             _ => Vec::new(),
         };
         Ok(IncrementalFetch {
-            highest_uid: messages.iter().map(|m| m.uid).max().unwrap_or(after_uid),
+            highest_uid: highest_uid.max(after_uid),
             messages,
             recent_flags,
             uid_validity,
@@ -830,21 +857,238 @@ fn flags_of(fetch: &imap::types::Fetch<'_>) -> Flags {
     flags
 }
 
-/// Shared body of the fetch paths that download full messages.
-fn parse_fetches<'a, I: Iterator<Item = &'a imap::types::Fetch<'a>>>(
+#[derive(Clone)]
+struct BodyMetadata {
+    uid: u32,
+    size: Option<u32>,
+}
+
+struct BodyFetchResult {
+    messages: Vec<RemoteMessage>,
+    /// Highest UID whose body was fetched or deliberately replaced by a
+    /// bounded oversized-message stub. UIDs after this remain eligible for the
+    /// next incremental poll when the batch byte budget is exhausted.
+    highest_uid: u32,
+}
+
+fn body_metadata<'a, I: Iterator<Item = &'a imap::types::Fetch<'a>>>(
     fetches: I,
-) -> Vec<RemoteMessage> {
-    fetches
+) -> Vec<BodyMetadata> {
+    let mut metadata = fetches
         .filter_map(|fetch| {
-            let uid = fetch.uid?;
-            let body = fetch.body()?;
-            Some(RemoteMessage {
-                uid,
-                flags: flags_of(fetch),
-                parsed: mime::parse(body),
+            Some(BodyMetadata {
+                uid: fetch.uid?,
+                size: fetch.size,
             })
         })
-        .collect()
+        .collect::<Vec<_>>();
+    metadata.sort_unstable_by_key(|item| item.uid);
+    metadata.dedup_by_key(|item| item.uid);
+    metadata
+}
+
+/// Fetch bodies in UID order. RFC822.SIZE avoids asking for known oversized
+/// messages, IMAP partial FETCH bounds a missing or inaccurate size, and the
+/// aggregate budget limits memory retained in a single sync result.
+fn fetch_sized_bodies(
+    session: &mut Session,
+    metadata: Vec<BodyMetadata>,
+) -> Result<BodyFetchResult, String> {
+    let mut messages = Vec::new();
+    let mut body_bytes = 0usize;
+    let mut header_bytes = 0usize;
+    let mut highest_uid = 0;
+    let mut oversized = 0usize;
+    let mut index = 0usize;
+
+    while index < metadata.len() {
+        let item = metadata[index].clone();
+        if item
+            .size
+            .is_some_and(|size| size as usize > crate::blob::MAX_BLOB)
+        {
+            let message = match fetch_oversized_stub(session, &item, &mut header_bytes) {
+                Ok(Some(message)) => message,
+                Ok(None) => break,
+                Err(error) => {
+                    crate::trace::log(&format!(
+                        "imap | 超大邮件头读取失败，将在下次同步重试: {error}"
+                    ));
+                    break;
+                }
+            };
+            highest_uid = item.uid;
+            oversized += 1;
+            messages.push(message);
+            index += 1;
+            continue;
+        }
+
+        let remaining = MAX_IMAP_BODY_BATCH_BYTES.saturating_sub(body_bytes);
+        if remaining == 0 || item.size.is_some_and(|size| size as usize > remaining) {
+            break;
+        }
+        let group_end = body_group_end(&metadata, index, remaining);
+        let group = &metadata[index..group_end];
+        let request_bytes = group
+            .iter()
+            .filter_map(|item| item.size.map(|size| size as usize))
+            .max()
+            .map(|size| size.saturating_add(1))
+            .unwrap_or_else(|| (remaining + 1).min(crate::blob::MAX_BLOB.saturating_add(1)));
+        let uid_set = group
+            .iter()
+            .map(|item| item.uid.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let query = format!("(UID FLAGS INTERNALDATE BODY.PEEK[]<0,{request_bytes}>)");
+        let fetches = session
+            .uid_fetch(uid_set, query)
+            .map_err(|e| format!("拉取邮件正文失败: {e}"))?;
+        let mut fetched_messages = Vec::new();
+        let mut fetched_bytes = 0usize;
+        let mut oversized_position = None;
+        let mut incomplete = false;
+        for (position, item) in group.iter().enumerate() {
+            let Some(fetch) = fetches.iter().find(|fetch| fetch.uid == Some(item.uid)) else {
+                incomplete = true;
+                break;
+            };
+            let Some(body) = fetch.body() else {
+                incomplete = true;
+                break;
+            };
+            let reported_size = item.size.map(|size| size as usize);
+            if body.len() > crate::blob::MAX_BLOB
+                || reported_size.is_some_and(|size| body.len() < size)
+                || (reported_size.is_some_and(|size| body.len() > size)
+                    && body.len() == request_bytes)
+            {
+                oversized_position = Some(position);
+                break;
+            }
+            if fetched_bytes.saturating_add(body.len()) > remaining {
+                incomplete = true;
+                break;
+            }
+            fetched_bytes = fetched_bytes.saturating_add(body.len());
+            fetched_messages.push(RemoteMessage {
+                uid: item.uid,
+                flags: flags_of(fetch),
+                parsed: mime::parse(body),
+            });
+        }
+        drop(fetches);
+
+        body_bytes = body_bytes.saturating_add(fetched_bytes);
+        if let Some(last) = fetched_messages.last() {
+            highest_uid = last.uid;
+        }
+        messages.extend(fetched_messages);
+
+        if let Some(position) = oversized_position {
+            let item = &group[position];
+            let message = match fetch_oversized_stub(session, item, &mut header_bytes) {
+                Ok(Some(message)) => message,
+                Ok(None) => break,
+                Err(error) => {
+                    crate::trace::log(&format!(
+                        "imap | 超大邮件头读取失败，将在下次同步重试: {error}"
+                    ));
+                    break;
+                }
+            };
+            highest_uid = item.uid;
+            oversized += 1;
+            messages.push(message);
+            index += position + 1;
+            continue;
+        }
+        if incomplete {
+            break;
+        }
+        index = group_end;
+    }
+
+    if oversized > 0 {
+        crate::trace::log(&format!(
+            "imap | 已跳过 {oversized} 封超过 48 MiB 的正文，保留邮件头和提示"
+        ));
+    }
+    Ok(BodyFetchResult {
+        messages,
+        highest_uid,
+    })
+}
+
+fn body_group_end(metadata: &[BodyMetadata], start: usize, remaining: usize) -> usize {
+    let Some(first_size) = metadata[start].size.map(|size| size as usize) else {
+        return start + 1;
+    };
+    let mut max_size = first_size;
+    let mut end = start + 1;
+    while end < metadata.len() && end - start < 16 {
+        let Some(next_size) = metadata[end].size.map(|size| size as usize) else {
+            break;
+        };
+        if next_size > crate::blob::MAX_BLOB {
+            break;
+        }
+        let candidate_max = max_size.max(next_size);
+        let worst_case = candidate_max
+            .saturating_add(1)
+            .saturating_mul(end - start + 1);
+        if worst_case > remaining.saturating_add(1) {
+            break;
+        }
+        max_size = candidate_max;
+        end += 1;
+    }
+    end
+}
+
+fn fetch_oversized_stub(
+    session: &mut Session,
+    item: &BodyMetadata,
+    header_bytes: &mut usize,
+) -> Result<Option<RemoteMessage>, String> {
+    if header_bytes.saturating_add(MAX_IMAP_HEADER_BYTES) > MAX_IMAP_HEADER_BATCH_BYTES {
+        return Ok(None);
+    }
+    let fetches = session
+        .uid_fetch(
+            item.uid.to_string(),
+            format!("(UID FLAGS INTERNALDATE BODY.PEEK[HEADER]<0,{MAX_IMAP_HEADER_BYTES}>)"),
+        )
+        .map_err(|e| format!("读取超大邮件头失败: {e}"))?;
+    let Some(fetch) = fetches.iter().find(|fetch| fetch.uid == Some(item.uid)) else {
+        return Ok(None);
+    };
+    let Some(header) = fetch.header() else {
+        return Ok(None);
+    };
+    *header_bytes = (*header_bytes).saturating_add(header.len());
+    Ok(Some(oversized_message_from_header(
+        item.uid,
+        item.size,
+        flags_of(fetch),
+        header,
+    )))
+}
+
+fn oversized_message_from_header(
+    uid: u32,
+    size: Option<u32>,
+    flags: Flags,
+    header: &[u8],
+) -> RemoteMessage {
+    let mut parsed = mime::parse(header);
+    parsed.raw = None;
+    parsed.size = size.unwrap_or((crate::blob::MAX_BLOB + 1) as u32) as u64;
+    parsed.text = OVERSIZED_BODY_NOTICE.to_string();
+    parsed.html = None;
+    parsed.attachments.clear();
+    RemoteMessage { uid, flags, parsed }
 }
 
 /// A folder as the sidebar needs it: decoded name + canonical role.
@@ -1078,6 +1322,8 @@ pub fn save_draft(
     message_id: &str,
     raw: &[u8],
 ) -> Result<(String, u32), String> {
+    let key = message_id_search_key(message_id)
+        .ok_or_else(|| "草稿邮件 Message-ID 无效，无法安全定位邮件".to_string())?;
     with_session(acc, cred, |session| {
         let mailbox = match mailbox {
             Some(name) if !name.is_empty() => name.to_string(),
@@ -1086,10 +1332,6 @@ pub fn save_draft(
         session
             .select(&mailbox)
             .map_err(|e| format!("打开草稿箱失败: {e}"))?;
-        let key = message_id
-            .trim()
-            .trim_matches(['<', '>'])
-            .replace(['"', '\\'], "");
         let appended = session
             .append(&mailbox, raw)
             .flag(Flag::Draft)
@@ -1139,14 +1381,12 @@ pub fn delete_draft(
     if mailbox.is_empty() || uid == 0 {
         return Ok(());
     }
+    let key = message_id_search_key(message_id)
+        .ok_or_else(|| "草稿邮件 Message-ID 无效，无法安全定位邮件".to_string())?;
     with_session(acc, cred, |session| {
         session
             .select(mailbox)
             .map_err(|e| format!("打开草稿箱失败: {e}"))?;
-        let key = message_id
-            .trim()
-            .trim_matches(['<', '>'])
-            .replace(['"', '\\'], "");
         let Some(found_uid) = session
             .uid_search(format!("HEADER Message-ID \"<{key}>\""))
             .ok()
@@ -1235,8 +1475,9 @@ pub fn move_message(
         // Try MOVE first; servers without the extension fall back to
         // COPY + \Deleted.
         if session.uid_mv(uid.to_string(), target).is_err() {
+            let target = quote_imap_mailbox(target)?;
             session
-                .uid_copy(uid.to_string(), target)
+                .uid_copy(uid.to_string(), &target)
                 .map_err(|e| format!("复制到 {target} 失败: {e}"))?;
             // COPY + `\\Deleted` is only safe when the server supports
             // UIDPLUS. A bare EXPUNGE applies to every deleted message in the
@@ -1341,11 +1582,9 @@ pub fn purge_message(
 /// is already gone from this mailbox. If the search itself fails, return an
 /// error for retry rather than risk applying a stale UID to unrelated mail.
 fn live_uid(session: &mut Session, stored: u32, message_id: &str) -> Result<Option<u32>, String> {
-    let wanted = message_id.trim().trim_matches(|c| c == '<' || c == '>');
-    if !wanted.is_empty() {
-        // Quotes and backslashes would break the search string; a Message-ID
-        // never legitimately contains them.
-        let needle = wanted.replace(['"', '\\'], "");
+    if !message_id.trim().is_empty() {
+        let needle = message_id_search_key(message_id)
+            .ok_or_else(|| "邮件 Message-ID 无效，无法安全定位邮件".to_string())?;
         let found = session
             .uid_search(format!("HEADER Message-ID \"<{needle}>\""))
             .map_err(|error| format!("按 Message-ID 定位邮件失败: {error}"))?;
@@ -1358,14 +1597,44 @@ fn live_uid(session: &mut Session, stored: u32, message_id: &str) -> Result<Opti
     }
 }
 
+fn message_id_search_key(message_id: &str) -> Option<String> {
+    let id = message_id.trim().trim_matches(['<', '>']);
+    if id.is_empty()
+        || !id.is_ascii()
+        || id.bytes().any(|byte| {
+            byte.is_ascii_whitespace()
+                || byte.is_ascii_control()
+                || matches!(byte, b'<' | b'>' | b'"' | b'\\')
+        })
+    {
+        return None;
+    }
+    Some(id.to_string())
+}
+
 fn move_in_session(session: &mut Session, uid: u32, target: &str) -> Result<(), String> {
     if session.uid_mv(uid.to_string(), target).is_err() {
+        let target = quote_imap_mailbox(target)?;
         session
-            .uid_copy(uid.to_string(), target)
+            .uid_copy(uid.to_string(), &target)
             .map_err(|e| format!("复制到 {target} 失败: {e}"))?;
         expunge_one(session, uid)?;
     }
     Ok(())
+}
+
+/// `imap::Session::uid_copy` interpolates its mailbox argument verbatim, so
+/// quote it here before using the fallback path. This is idempotent with the
+/// server-wire mailbox strings returned by folder resolution and rejects the
+/// controls that could terminate an IMAP command.
+fn quote_imap_mailbox(mailbox: &str) -> Result<String, String> {
+    if mailbox.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err("IMAP 文件夹名称包含无效控制字符".into());
+    }
+    Ok(format!(
+        "\"{}\"",
+        mailbox.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
 }
 
 /// `\Deleted` + `UID EXPUNGE` for exactly one message.
@@ -1493,6 +1762,27 @@ mod tests {
     }
 
     #[test]
+    fn message_id_search_keys_reject_command_injection_characters() {
+        assert_eq!(
+            message_id_search_key("<stable@example.com>"),
+            Some("stable@example.com".into())
+        );
+        assert!(
+            message_id_search_key("id@example.com\r\nUID STORE 1 +FLAGS (\\Deleted)").is_none()
+        );
+        assert!(message_id_search_key("bad\"quoted@example.com").is_none());
+    }
+
+    #[test]
+    fn uid_copy_fallback_quotes_mailboxes_and_rejects_line_breaks() {
+        assert_eq!(
+            quote_imap_mailbox("Archive \"2026\""),
+            Ok("\"Archive \\\"2026\\\"\"".into())
+        );
+        assert!(quote_imap_mailbox("Archive\r\nUID STORE 1 +FLAGS (\\Deleted)").is_err());
+    }
+
+    #[test]
     fn oauth_uses_mailbox_email_as_imap_identity() {
         assert_eq!(
             auth_username("mailbox@example.com", "custom-user", true),
@@ -1616,6 +1906,46 @@ mod tests {
             let count = end.parse::<u32>().unwrap() - start.parse::<u32>().unwrap() + 1;
             assert_eq!(count, total.min(limit), "{total}/{limit}");
         }
+    }
+
+    #[test]
+    fn oversized_imap_handshake_line_is_rejected() {
+        let mut wire = std::io::Cursor::new(vec![b'x'; MAX_IMAP_LINE_BYTES + 1]);
+        assert!(imap_read_line(&mut wire)
+            .unwrap_err()
+            .contains("握手响应行超过"));
+    }
+
+    #[test]
+    fn oversized_imap_message_keeps_bounded_headers_and_discloses_missing_body() {
+        let message = oversized_message_from_header(
+            9,
+            Some((crate::blob::MAX_BLOB + 1) as u32),
+            Flags::default(),
+            b"From: sender@example.com\r\nSubject: Large report\r\n\r\n",
+        );
+        assert_eq!(message.uid, 9);
+        assert_eq!(message.parsed.subject, "Large report");
+        assert_eq!(message.parsed.size, (crate::blob::MAX_BLOB + 1) as u64);
+        assert_eq!(message.parsed.raw, None);
+        assert!(message.parsed.text.contains("48 MiB"));
+    }
+
+    #[test]
+    fn imap_body_groups_bound_response_bytes_and_message_count() {
+        let metadata = [8, 12, 7, 100, 5]
+            .into_iter()
+            .enumerate()
+            .map(|(index, size)| BodyMetadata {
+                uid: index as u32 + 1,
+                size: Some(size),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(body_group_end(&metadata, 0, 100), 3);
+        assert_eq!(body_group_end(&metadata, 3, 100), 4);
+
+        let unknown_size = vec![BodyMetadata { uid: 1, size: None }];
+        assert_eq!(body_group_end(&unknown_size, 0, 100), 1);
     }
 
     /// RFC 6154: an attribute-marked folder wins over its display name, so a

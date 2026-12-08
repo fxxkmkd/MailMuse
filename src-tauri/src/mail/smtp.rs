@@ -20,7 +20,7 @@
 //! enum is for: the raw `TcpStream` must come back out to be wrapped in TLS,
 //! and a boxed trait object would never give it back.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
@@ -34,6 +34,9 @@ use crate::model::Account;
 /// Per-command budget. Matches the 45 s lettre used; a slow relay queue must
 /// not block the spawn_blocking thread forever.
 const TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_REPLY_LINE_BYTES: usize = 8 * 1024;
+const MAX_REPLY_BYTES: usize = 64 * 1024;
+const MAX_REPLY_LINES: usize = 256;
 
 /// The session's transport: plaintext before a STARTTLS upgrade, TLS after.
 /// Boxed (`TlsStream` dwarfs `TcpStream`, so clippy wants the indirection) and
@@ -114,25 +117,63 @@ impl Reply {
 /// Read a possibly-multiline reply. The BufReader owns the connection for the
 /// whole session; a second reader would swallow buffered bytes and hang the
 /// next command.
+fn read_line_limited<R: std::io::BufRead>(reader: &mut R) -> Result<Option<Vec<u8>>, String> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| format!("SMTP 读取失败: {e}"))?;
+        if available.is_empty() {
+            return if line.is_empty() {
+                Ok(None)
+            } else {
+                Err("SMTP 响应行未完整结束".into())
+            };
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |index| index + 1);
+        if line.len().saturating_add(take) > MAX_REPLY_LINE_BYTES {
+            return Err(format!("SMTP 响应行超过 {} 字节限制", MAX_REPLY_LINE_BYTES));
+        }
+        line.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(Some(line));
+        }
+    }
+}
+
 fn read_reply<S: Read>(reader: &mut BufReader<S>) -> Result<Reply, String> {
     let mut lines = Vec::new();
+    let mut total_bytes = 0usize;
     loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("SMTP 读取失败: {e}"))?;
-        if read == 0 {
+        let raw = read_line_limited(reader)?;
+        let Some(raw) = raw else {
             return Err("SMTP 连接被服务器关闭".into());
+        };
+        total_bytes = total_bytes.saturating_add(raw.len());
+        if total_bytes > MAX_REPLY_BYTES || lines.len() >= MAX_REPLY_LINES {
+            return Err("SMTP 多行响应超过安全限制".into());
         }
-        let line = line.trim_end_matches(['\r', '\n']).to_string();
-        if line.len() < 4 {
-            return Err(format!("SMTP 响应无法解析: {line:?}"));
+        let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.len() < 4 || !line[..3].iter().all(u8::is_ascii_digit) {
+            return Err(format!(
+                "SMTP 响应无法解析: {:?}",
+                String::from_utf8_lossy(line)
+            ));
         }
-        let code: u16 = line[..3]
-            .parse()
-            .map_err(|_| format!("SMTP 响应无法解析: {line:?}"))?;
-        let more = line.as_bytes()[3] == b'-';
-        lines.push(line[4..].to_string());
+        let code = u16::from(line[0] - b'0') * 100
+            + u16::from(line[1] - b'0') * 10
+            + u16::from(line[2] - b'0');
+        if line[3] != b'-' && line[3] != b' ' {
+            return Err(format!(
+                "SMTP 响应无法解析: {:?}",
+                String::from_utf8_lossy(line)
+            ));
+        }
+        let more = line[3] == b'-';
+        lines.push(String::from_utf8_lossy(&line[4..]).into_owned());
         if !more {
             return Ok(Reply { code, lines });
         }
@@ -322,15 +363,11 @@ fn dot_stuff(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn validate_address(email: &str, what: &str) -> Result<(), String> {
-    let ok = !email.is_empty()
-        && email.contains('@')
-        && email.is_ascii()
-        && !email.contains(['<', '>', ' ', '\t', '\r', '\n']);
-    if ok {
+pub(crate) fn validate_address(email: &str, what: &str) -> Result<(), String> {
+    if crate::util::is_valid_smtp_addr_spec(email) {
         Ok(())
     } else {
-        Err(format!("{what}地址无效: {email}"))
+        Err(format!("{what}地址无效"))
     }
 }
 
@@ -436,6 +473,32 @@ mod tests {
     }
 
     #[test]
+    fn oversized_smtp_lines_and_multiline_replies_are_rejected() {
+        let mut long_line = b"250 ".to_vec();
+        long_line.extend(std::iter::repeat_n(b'x', MAX_REPLY_LINE_BYTES));
+        long_line.extend_from_slice(b"\r\n");
+        let mut reader = BufReader::new(long_line.as_slice());
+        assert!(read_reply(&mut reader)
+            .err()
+            .unwrap()
+            .contains("响应行超过"));
+
+        let mut many_lines = Vec::new();
+        for _ in 0..=MAX_REPLY_LINES {
+            many_lines.extend_from_slice(b"250-more\r\n");
+        }
+        let mut reader = BufReader::new(many_lines.as_slice());
+        assert!(read_reply(&mut reader).err().unwrap().contains("多行响应"));
+    }
+
+    #[test]
+    fn non_ascii_smtp_status_prefix_is_rejected_without_panicking() {
+        let wire: &[u8] = "é50 nope\r\n".as_bytes();
+        let mut reader = BufReader::new(wire);
+        assert!(read_reply(&mut reader).is_err());
+    }
+
+    #[test]
     fn dot_stuffing_escapes_leading_dots_and_keeps_utf8() {
         assert_eq!(dot_stuff(b"hello\r\n.world\r\n"), b"hello\r\n..world\r\n");
         assert_eq!(dot_stuff(b".first"), b"..first");
@@ -449,6 +512,8 @@ mod tests {
     #[test]
     fn addresses_are_rejected_before_any_network_io() {
         assert!(validate_address("ada@example.com", "收件人").is_ok());
+        assert!(validate_address("\"a@b\"@example.com", "收件人").is_ok());
+        assert!(validate_address("ada@[IPv6:2001:db8::1]", "收件人").is_ok());
         assert!(validate_address("", "收件人").is_err());
         assert!(validate_address("ada@ example.com", "收件人").is_err());
         assert!(validate_address("<a@b>", "发件人").is_err());

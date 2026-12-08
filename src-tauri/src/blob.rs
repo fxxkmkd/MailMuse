@@ -198,9 +198,72 @@ pub fn remove(data_dir: &Path, message_id: &str) {
     }
 }
 
-/// Hash used as the on-disk name. Exposed so callers can prune by ownership.
+/// Remove files belonging only to rows being deleted. Identity aliases are
+/// retained while any live row still refers to them; this is important for
+/// older MAPI attachment keys and avoids sweeping files another account is
+/// writing concurrently.
+pub fn remove_messages(
+    data_dir: &Path,
+    removed: &[crate::model::Message],
+    live: &[crate::model::Message],
+) {
+    let live_keys = message_storage_keys(live);
+    for message in removed {
+        for identity in storage_identities(message) {
+            if !identity.is_empty() && !live_keys.contains(&key_of(identity)) {
+                remove(data_dir, identity);
+            }
+        }
+    }
+}
+
+/// Sweep orphaned files at startup, before any mail worker can write to the
+/// shared blob directory. Runtime deletion uses `remove_messages` so it never
+/// races another account's in-flight write.
+pub fn prune_unreferenced(data_dir: &Path, live: &[crate::model::Message]) -> usize {
+    prune(data_dir, &message_storage_keys(live))
+}
+
+fn message_storage_keys(messages: &[crate::model::Message]) -> std::collections::HashSet<String> {
+    messages
+        .iter()
+        .flat_map(storage_identities)
+        .filter(|identity| !identity.is_empty())
+        .map(key_of)
+        .collect()
+}
+
+fn storage_identities(message: &crate::model::Message) -> [&str; 3] {
+    [
+        message.id.as_str(),
+        message.remote_id.as_str(),
+        message.message_id.as_str(),
+    ]
+}
+
+/// Hash used as the on-disk name. Exposed so callers can compare storage keys.
 pub fn key_of(message_id: &str) -> String {
     key(message_id)
+}
+
+fn prune(data_dir: &Path, keep: &std::collections::HashSet<String>) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir(data_dir)) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if keep.contains(stem) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Write bytes to `path` via a temp file + rename, so a crash mid-write leaves
@@ -241,27 +304,6 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Option<()> {
         return None;
     }
     Some(())
-}
-
-/// Drop blobs whose key is no longer referenced (account deleted, mail expunged).
-pub fn prune(data_dir: &Path, keep: &std::collections::HashSet<String>) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir(data_dir)) else {
-        return 0;
-    };
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if keep.contains(stem) {
-            continue;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
 }
 
 #[cfg(test)]
