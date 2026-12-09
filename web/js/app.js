@@ -5511,8 +5511,16 @@ function renderAccountSettings(body) {
           placeholder="${msSecretSaved ? '已保存，留空则不修改' : '公共客户端走纯 PKCE，无需填写'}">
       </div>
     </div>
+    <div class="field" style="max-width:520px;margin-bottom:14px">
+      <label for="oauth-state-mode">${t('OAuth state 校验模式')}</label>
+      <select id="oauth-state-mode">
+        <option value="standard" ${oauthCfg.strictStateValidation !== true ? 'selected' : ''}>${t('普通模式（推荐）')}</option>
+        <option value="strict" ${oauthCfg.strictStateValidation === true ? 'selected' : ''}>${t('严格模式')}</option>
+      </select>
+      <div class="help">${t('普通模式允许自动或手动回调的 state 缺失或被改写；授权码仍须通过 PKCE 和身份令牌 nonce 验证。严格模式要求 state 完全匹配。')}</div>
+    </div>
     <div class="row-flex" style="gap:8px;margin:4px 0 16px">
-      <button class="btn-secondary" data-acc-action="save-oauth">${icon('check')}保存 OAuth 凭据</button>
+      <button class="btn-secondary" data-acc-action="save-oauth">${icon('check')}${t('保存 OAuth 设置')}</button>
       <span class="sub" style="margin:0">Google：${channelOf('google')} · Microsoft：${channelOf('microsoft')}</span>
     </div>
     <div class="oauth-row">
@@ -5533,8 +5541,7 @@ function renderAccountSettings(body) {
           <input id="oauth-manual-url" placeholder="http://localhost:52341/callback?state=…&code=…" autocomplete="off" spellcheck="false">
           <button class="btn-secondary" data-acc-action="oauth-manual">${icon('check')}完成登录</button>
         </div>
-        <div class="help">先点上面的登录按钮，等浏览器地址栏变成 <code>http://localhost:…</code> 开头后，把整条地址复制到这里。
-        链接里的 state 必须对应刚才那次登录（3 分钟内有效）；过期了请重新点一次登录。</div>
+        <div class="help">${t('先点上面的登录按钮，等浏览器地址栏变成 localhost 链接后，把整条地址复制到这里。')} ${t('回调必须来自当前 3 分钟内的登录。普通模式允许 state 缺失或被改写，但 PKCE 与身份令牌 nonce 仍会验证；严格模式要求 state 完全匹配。过期后请重新登录。')}</div>
       </div>
     </details>
     <div class="field" style="margin-top:12px">
@@ -8250,9 +8257,10 @@ async function handleAccountAction(action, id, actionButton = null) {
     const microsoftClientId = $('#oauth-ms-id')?.value.trim() || '';
     const googleClientSecret = $('#oauth-google-secret')?.value.trim() || '';
     const microsoftClientSecret = $('#oauth-ms-secret')?.value.trim() || '';
+    const strictStateValidation = $('#oauth-state-mode')?.value === 'strict';
     try {
       const data = await saveSettings({
-        oauth: { googleClientId, microsoftClientId, googleClientSecret, microsoftClientSecret },
+        oauth: { googleClientId, microsoftClientId, googleClientSecret, microsoftClientSecret, strictStateValidation },
       });
       state.settings = data;
       // The backend reads the ids from settings immediately. Only the *channel
@@ -8270,12 +8278,7 @@ async function handleAccountAction(action, id, actionButton = null) {
         };
       }
       renderAccountSettings($('#settings-body'));
-      toast(
-        googleClientId || microsoftClientId
-          ? 'OAuth 凭据已保存，登录将使用你自定义的 Client ID'
-          : '已清空自定义凭据，登录回到内置通道',
-        'ok',
-      );
+      toast('OAuth 设置已保存', 'ok');
     } catch (err) {
       toast(`保存失败：${err.message}`, 'error', 6000);
     }

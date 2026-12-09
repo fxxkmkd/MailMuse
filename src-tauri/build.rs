@@ -14,7 +14,10 @@
 // Works for both toolchains: GNU emits `libresource.a`, MSVC emits
 // `resource.lib`, both inside OUT_DIR.
 fn main() {
-    tauri_build::build();
+    tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(
+        tauri_build::WindowsAttributes::new().app_manifest(include_str!("windows-manifest.xml")),
+    ))
+    .expect("failed to run tauri-build");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         link_windows_resources_into_tests();

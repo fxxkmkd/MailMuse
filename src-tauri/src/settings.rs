@@ -259,6 +259,10 @@ pub struct OauthSettings {
     pub microsoft_client_id: String,
     #[serde(with = "crate::secret")]
     pub microsoft_client_secret: String,
+    /// Require an exact state match even when the user manually pastes an
+    /// OAuth callback. The default compatibility mode still relies on PKCE
+    /// and the verified ID-token nonce before accepting a code.
+    pub strict_state_validation: bool,
 }
 
 /// Defaults for the compose window.
@@ -722,6 +726,7 @@ impl SettingsStore {
                 "microsoftClientId": s.oauth.microsoft_client_id,
                 "googleClientSecret": secret(&s.oauth.google_client_secret),
                 "microsoftClientSecret": secret(&s.oauth.microsoft_client_secret),
+                "strictStateValidation": s.oauth.strict_state_validation,
             },
             "compose": {
                 "signature": s.compose.signature,
@@ -1029,6 +1034,25 @@ mod tests {
         assert_eq!(network["port"], 7891);
         assert_eq!(network["password"]["configured"], true);
         assert_ne!(network["password"], "pw");
+    }
+
+    #[test]
+    fn oauth_state_validation_defaults_to_standard_and_is_exposed() {
+        let legacy: Settings = serde_json::from_value(json!({
+            "oauth": { "googleClientId": "client-id" }
+        }))
+        .expect("settings saved before the state mode existed");
+        assert!(!legacy.oauth.strict_state_validation);
+
+        let mut store = SettingsStore {
+            path: std::path::PathBuf::from("unused.json"),
+            current: legacy,
+            load_error: None,
+            locked: false,
+        };
+        assert_eq!(store.public_view()["oauth"]["strictStateValidation"], false);
+        store.current.oauth.strict_state_validation = true;
+        assert_eq!(store.public_view()["oauth"]["strictStateValidation"], true);
     }
 
     #[test]

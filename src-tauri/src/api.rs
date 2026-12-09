@@ -377,6 +377,22 @@ pub async fn oauth_start(
 /// How long a sign-in may wait for the browser before the port is released.
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 
+fn oauth_state_matches(
+    got_state: Option<&str>,
+    expected_state: &str,
+    has_code: bool,
+    has_error: bool,
+    strict: bool,
+) -> bool {
+    if got_state == Some(expected_state) {
+        return true;
+    }
+    // Standard mode favors browser compatibility when a proxy strips or rewrites
+    // state. The authorization code still has to match this request's PKCE
+    // verifier, and the provider's ID token must carry this request's nonce.
+    !strict && has_code && !has_error
+}
+
 /// Finish a sign-in from a callback URL the user copied out of the browser.
 ///
 /// The loopback redirect is the normal path, but it is also the fragile one: a
@@ -388,9 +404,11 @@ const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 /// path the listener uses, and shuts the listener down instead of letting it
 /// expire.
 ///
-/// `state` is checked against the live sign-in, not against anything the caller
-/// supplies: the paste box is a convenience, not a way to inject a code from
-/// some other session.
+/// The callback is bound to the live sign-in. Standard mode permits a manually
+/// pasted callback to omit or rewrite `state`, but the code must still satisfy
+/// this sign-in's PKCE verifier and the ID token's nonce; strict mode requires
+/// an exact state match. The paste box cannot inject a usable code from another
+/// session.
 #[tauri::command]
 pub async fn oauth_complete_manual(
     app: tauri::AppHandle,
@@ -444,22 +462,33 @@ pub async fn oauth_complete_manual(
         state: got_state,
         error,
         error_description,
-        recovered,
         ..
     } = callback;
 
-    // Manual completion is an explicit user action in the app, so it may accept
-    // the narrow proxy-mangled format whose state was cut off. Any state that is
-    // present must still match this live sign-in.
-    let state_ok = match got_state.as_deref() {
-        Some(s) => s == pending.state.as_str(),
-        None => recovered,
-    };
+    let strict_state = state
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get()
+        .oauth
+        .strict_state_validation;
+    let state_ok = oauth_state_matches(
+        got_state.as_deref(),
+        &pending.state,
+        code.is_some(),
+        error.is_some(),
+        strict_state,
+    );
     if !state_ok {
         return Err(ApiError::bad(
             "链接里的 state 与当前这次登录不一致：多半是复制了更早一次登录的地址，或中间又点过一次登录。\
              请重新点一次登录，再粘贴它给出的那条链接。",
         ));
+    }
+    if got_state.as_deref() != Some(pending.state.as_str()) {
+        crate::trace::log(
+            "manual | state missing or rewritten; proceeding with PKCE and ID-token nonce checks",
+        );
     }
 
     if let Some(err) = error {
@@ -701,6 +730,13 @@ async fn run_oauth_callback(
     // Microsoft answers on `/`, Google on `/callback`: the route check is part
     // of the handshake, not a generic "any path with a code" rule.
     let expected_path = redirect_path(&pending.provider);
+    let strict_state = state
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get()
+        .oauth
+        .strict_state_validation;
     // Set when the paste box finished the sign-in: the port is dead weight from
     // that moment, and no timeout message must follow a success.
     let mut finished_elsewhere = false;
@@ -752,6 +788,7 @@ async fn run_oauth_callback(
                         path: expected_path,
                         code_prefix: code_prefix(&provider),
                         state: &expected_state,
+                        strict_state,
                     };
                     let outcome = handle_callback_connection(
                         stream,
@@ -871,6 +908,8 @@ struct ExpectedCallback<'a> {
     code_prefix: &'static str,
     /// The `state` minted for this authorize request — and only this one.
     state: &'a str,
+    /// Whether this flow requires an exact `state` match.
+    strict_state: bool,
 }
 
 /// One parsed request line from the loopback listener.
@@ -885,8 +924,8 @@ struct Callback {
     /// True when the callback was rebuilt by [`recover_mangled_callback`].
     ///
     /// A recovered callback carries no `state` — the mangler cut `?state=…&code=`
-    /// off together with the path — so the caller must accept it in place of the
-    /// state comparison. It does *not* override an explicit (mismatched) state.
+    /// off together with the path — so it can only pass the standard-mode
+    /// compatibility check when it also carries a successful authorization code.
     recovered: bool,
 }
 
@@ -1284,12 +1323,13 @@ where
         ..
     } = callback;
 
-    // The automatic loopback listener must never infer OAuth state from the
-    // shape of a request. If a proxy removed it, leave the sign-in pending and
-    // ask the user to paste the callback URL into the app instead.
-    let state_ok = got_state
-        .as_deref()
-        .is_some_and(|got_state| got_state == expected.state);
+    let state_ok = oauth_state_matches(
+        got_state.as_deref(),
+        expected.state,
+        code.is_some(),
+        error.is_some(),
+        expected.strict_state,
+    );
     if !state_ok {
         // Keep listening: this belongs to another (probably older) sign-in, and
         // the redirect we are waiting for may still be on its way.
@@ -1308,6 +1348,12 @@ where
         );
         respond(&mut stream, 400, &body).await;
         return Outcome::KeepWaiting;
+    }
+
+    if got_state.as_deref() != Some(expected.state) {
+        crate::trace::log(
+            "conn | state missing or rewritten in standard mode; proceeding with PKCE and ID-token nonce checks",
+        );
     }
 
     if let Some(err) = error {
@@ -4438,6 +4484,42 @@ pub async fn stats(state: tauri::State<'_, Arc<AppState>>) -> ApiResult<Value> {
 mod callback_tests {
     use super::*;
 
+    #[test]
+    fn oauth_state_modes_keep_compatibility_bounded_to_success_codes() {
+        assert!(oauth_state_matches(
+            Some("current"),
+            "current",
+            true,
+            false,
+            true,
+        ));
+        assert!(oauth_state_matches(
+            Some("rewritten"),
+            "current",
+            true,
+            false,
+            false,
+        ));
+        assert!(oauth_state_matches(None, "current", true, false, false));
+
+        assert!(!oauth_state_matches(
+            Some("rewritten"),
+            "current",
+            true,
+            false,
+            true,
+        ));
+        assert!(!oauth_state_matches(None, "current", true, false, true));
+        assert!(!oauth_state_matches(
+            Some("rewritten"),
+            "current",
+            false,
+            true,
+            false,
+        ));
+        assert!(!oauth_state_matches(None, "current", false, false, false));
+    }
+
     /// A pasted URL is what the browser shows, which is not always the same
     /// string the provider sent: the scheme may be retyped away, and Microsoft's
     /// root redirect has no slash before its query. All of these have to reduce
@@ -4767,6 +4849,7 @@ mod callback_tests {
                     path: "/callback",
                     code_prefix: "4/",
                     state: "StateAbC123",
+                    strict_state: true,
                 };
                 outcomes.push(
                     handle_callback_connection(stream, &expected, None, |code| async move {
@@ -4865,6 +4948,7 @@ mod callback_tests {
                 path: "/callback",
                 code_prefix: "4/",
                 state: "St4tE4f2",
+                strict_state: true,
             };
             handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) })
                 .await
@@ -4915,6 +4999,7 @@ mod callback_tests {
                 path: "/callback",
                 code_prefix: "4/",
                 state: "St4tE4f2",
+                strict_state: true,
             };
             handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) })
                 .await
@@ -4999,6 +5084,7 @@ mod callback_tests {
                 path: "/",
                 code_prefix: "",
                 state: "MsState42",
+                strict_state: true,
             };
             handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) })
                 .await
@@ -5044,6 +5130,7 @@ mod callback_tests {
                 path: "/",
                 code_prefix: "",
                 state: "fresh",
+                strict_state: true,
             };
             handle_callback_connection(stream, &expected, None, |code| async move { Ok(code) })
                 .await
@@ -5088,6 +5175,7 @@ mod callback_tests {
             path: "/callback",
             code_prefix: "4/",
             state: "fresh",
+            strict_state: true,
         };
         let outcome = tokio::time::timeout(
             Duration::from_secs(2),
@@ -5118,6 +5206,7 @@ mod callback_tests {
                         path: "/callback",
                         code_prefix: "4/",
                         state: "fresh",
+                        strict_state: true,
                     };
                     seen.push(
                         handle_callback_connection(stream, &expected, None, |code| async move {
@@ -5148,6 +5237,65 @@ mod callback_tests {
         let outcomes = server.await.expect("server");
         assert!(matches!(outcomes[0], Outcome::KeepWaiting));
         assert!(matches!(outcomes[1], Outcome::Done(Ok(ref code)) if code == "new"));
+    }
+
+    /// Standard mode lets a successful automatic callback through when a proxy
+    /// strips or rewrites `state`; the code still proceeds through the same
+    /// PKCE-bound exchange and ID-token nonce validation as an exact match.
+    #[tokio::test]
+    async fn standard_mode_accepts_automatic_callbacks_with_missing_or_rewritten_state() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let mut outcomes = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let expected = ExpectedCallback {
+                    path: "/callback",
+                    code_prefix: "4/",
+                    state: "fresh",
+                    strict_state: false,
+                };
+                outcomes.push(
+                    handle_callback_connection(stream, &expected, None, |code| async move {
+                        Ok(format!("signed-in:{code}"))
+                    })
+                    .await,
+                );
+            }
+            outcomes
+        });
+
+        let requests = [
+            "GET /callback?code=4%2Fwithoutstate HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /callback?code=4%2Frevisedstate&state=rewritten HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ];
+        let mut responses = Vec::new();
+        for request in requests {
+            let mut sock = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            sock.write_all(request.as_bytes()).await.expect("write");
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.expect("read");
+            responses.push(String::from_utf8_lossy(&buf[..n]).to_string());
+        }
+
+        assert!(responses
+            .iter()
+            .all(|response| response.starts_with("HTTP/1.1 200")));
+        assert!(responses
+            .iter()
+            .all(|response| response.contains("授权成功")));
+        let outcomes = server.await.expect("server");
+        assert!(
+            matches!(outcomes[0], Outcome::Done(Ok(ref email)) if email == "signed-in:4/withoutstate")
+        );
+        assert!(
+            matches!(outcomes[1], Outcome::Done(Ok(ref email)) if email == "signed-in:4/revisedstate")
+        );
     }
 }
 

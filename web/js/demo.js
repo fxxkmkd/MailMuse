@@ -641,6 +641,7 @@ const settings = {
     microsoftClientId: '',
     googleClientSecret: { configured: false, hint: null },
     microsoftClientSecret: { configured: false, hint: null },
+    strictStateValidation: false,
   },
 };
 
@@ -1072,6 +1073,7 @@ export const DEMO = {
               microsoftClientSecret: body.oauth.microsoftClientSecret
                 ? { configured: true, hint: '••••' }
                 : settings.oauth.microsoftClientSecret,
+              strictStateValidation: body.oauth.strictStateValidation === true,
             };
           }
           if (body.network) settings.network = { ...settings.network, ...body.network };
