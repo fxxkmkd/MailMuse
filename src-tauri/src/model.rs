@@ -226,6 +226,10 @@ pub struct Message {
     /// EWS header-only fallback; retried even when the message is already indexed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ews_body_pending: bool,
+    /// IMAP summary row whose full MIME body is waiting in the background queue.
+    /// The row itself is durable, so startup can resume interrupted body fetches.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub imap_body_pending: bool,
     /// 0 = 低优/推广/垃圾, 1 = 普通, 2 = 重要. Decided by `crate::classifier`
     /// on ingest, or by the user through `update_message_priority`.
     #[serde(default = "default_priority")]
@@ -333,6 +337,7 @@ impl Message {
             "priority": self.priority,
             "prioritySource": self.priority_source,
             "otp": self.otp,
+            "bodyPending": self.ews_body_pending || self.imap_body_pending,
             "unsubscribe": self.unsubscribe(),
         })
     }
@@ -665,6 +670,7 @@ impl Thread {
             "accountId": self.account_id,
             "subject": if self.subject.is_empty() { "(无主题)".to_string() } else { self.subject.clone() },
             "snippet": last.map(|m| m.preview(180)).unwrap_or_default(),
+            "bodyPending": last.is_some_and(|m| m.ews_body_pending || m.imap_body_pending),
             // The list shows a "复制：849201" chip on rows that carry a code, so
             // the summary has to carry it too — the row never fetches the body.
             "otp": last.map(|m| m.otp.clone()).unwrap_or_default(),

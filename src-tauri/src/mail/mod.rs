@@ -4,6 +4,7 @@ pub mod ews;
 pub mod ews_push;
 pub mod idle;
 pub mod imap;
+pub mod imap_body_queue;
 pub mod mapi;
 pub mod mime;
 pub mod poll;

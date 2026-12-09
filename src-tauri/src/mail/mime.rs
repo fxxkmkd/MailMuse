@@ -202,6 +202,23 @@ pub fn parse(raw: &[u8]) -> Parsed {
     }
 }
 
+/// Parse only the RFC 822 headers for an IMAP list row. The returned record
+/// deliberately carries no body or raw blob; the durable `imap_body_pending`
+/// flag lets the background queue fill those fields later.
+pub fn parse_headers(raw: &[u8], message_size: u64) -> Parsed {
+    let mut header = raw.to_vec();
+    if !header.ends_with(b"\r\n\r\n") && !header.ends_with(b"\n\n") {
+        header.extend_from_slice(b"\r\n\r\n");
+    }
+    let mut parsed = parse(&header);
+    parsed.text.clear();
+    parsed.html = None;
+    parsed.attachments.clear();
+    parsed.raw = None;
+    parsed.size = message_size;
+    parsed
+}
+
 /// `Subject` (and other unstructured headers) arrive RFC 2047 encoded; the
 /// charset inside the encoded word can also be GBK, which `mailparse` would
 /// garble for the same reason as bodies.
@@ -916,6 +933,27 @@ fn html_escape(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_only_rows_keep_summary_fields_without_body_or_raw_bytes() {
+        let parsed = parse_headers(
+            b"From: Ada <ada@example.test>\r\nTo: me@example.test\r\nSubject: Hello\r\nMessage-ID: <header-only@example.test>\r\nList-Unsubscribe: <https://example.test/unsubscribe>\r\nContent-Type: multipart/mixed; boundary=mail-boundary\r\n",
+            4096,
+        );
+
+        assert_eq!(parsed.from.email, "ada@example.test");
+        assert_eq!(parsed.subject, "Hello");
+        assert_eq!(parsed.message_id, "<header-only@example.test>");
+        assert_eq!(parsed.size, 4096);
+        assert_eq!(
+            parsed.list_unsubscribe,
+            "<https://example.test/unsubscribe>"
+        );
+        assert!(parsed.text.is_empty());
+        assert!(parsed.html.is_none());
+        assert!(parsed.attachments.is_empty());
+        assert!(parsed.raw.is_none());
+    }
 
     #[test]
     fn renders_threading_headers_and_alternative_parts() {

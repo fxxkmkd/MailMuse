@@ -1022,6 +1022,21 @@ function startEvents() {
           return;
         }
 
+        if (payload?.type === 'body') {
+          const belongs =
+            state.accountId === null || !payload.accountId || state.accountId === payload.accountId;
+          if (belongs) {
+            clearTimeout(eventListTimer);
+            eventListTimer = setTimeout(() => loadThreads({ silent: true }), 100);
+            const completed = new Set(payload.messageIds || []);
+            if (state.thread?.id && state.activeId === state.thread.id &&
+                state.thread.messages.some((message) => completed.has(message.id))) {
+              void refreshOpenThreadBody(state.thread.id, payload.messageIds || []);
+            }
+          }
+          return;
+        }
+
         // Flags (read/unread/star) and moves are pushed after the store has
         // been written. Re-running the census here is what keeps the sidebar
         // honest when the change came from another window, another device's
@@ -1899,7 +1914,7 @@ function renderList() {
             ${t.messageCount > 1 ? `<span class="thread-count">${t.messageCount}</span>` : ''}
           </div>
           <span class="subject" title="${esc(t.subject)}">${esc(t.subject)}</span>
-          ${t.snippet ? `<span class="preview">${esc(t.snippet)}</span>` : ''}
+          ${(t.snippet || t.bodyPending) ? `<span class="preview ${t.bodyPending ? 'body-pending' : ''}">${esc(t.bodyPending ? (currentLanguage() === 'en' ? 'Downloading message body…' : '正在后台下载邮件正文…') : t.snippet)}</span>` : ''}
         </div>
         <div class="row-side">
           ${t.otp ? `<button class="row-otp" data-copy-otp="${esc(t.otp)}" title="复制验证码 ${esc(t.otp)}">复制：${esc(t.otp)}</button>` : ''}
@@ -2113,17 +2128,40 @@ async function openThread(id, { silent = false } = {}) {
       renderList();
     }
     if (request !== threadRequest || state.activeId !== id) return;
-    if (state.settings?.translation?.autoTranslate && !state.cloudDraftPreview && thread.messages.length) {
-      const newest = thread.messages.at(-1);
-      if (newest) void autoTranslateOnOpen(newest.id, id, request);
-    }
-    if (state.settings?.ai?.features?.autoSummary && isAiConfigured() && !state.demo) {
-      const panel = $('#ai-panel');
-      if (!panel.hidden) loadSummary({ quiet: true });
-    }
+    enrichOpenThread(thread, id, request);
   } catch (err) {
     if (request !== threadRequest || state.activeId !== id) return;
     toast(err.message, 'error');
+  }
+}
+
+async function refreshOpenThreadBody(id, completedIds = []) {
+  const request = threadRequest;
+  try {
+    const thread = await api('/mail/thread', {
+      query: { accountId: state.accountId || undefined, id },
+    });
+    if (request !== threadRequest || state.activeId !== id || state.thread?.id !== id) return;
+    state.thread = thread;
+    renderThread();
+    renderList();
+    if (completedIds.includes(thread.messages.at(-1)?.id)) {
+      enrichOpenThread(thread, id, request);
+    }
+  } catch {
+    // A later sync event retries the refresh; the persisted body remains safe.
+  }
+}
+
+function enrichOpenThread(thread, id, request) {
+  const newest = thread.messages.at(-1);
+  if (!newest || newest.bodyPending) return;
+  if (state.settings?.translation?.autoTranslate && !state.cloudDraftPreview) {
+    void autoTranslateOnOpen(newest.id, id, request);
+  }
+  if (state.settings?.ai?.features?.autoSummary && isAiConfigured() && !state.demo &&
+      !$('#ai-panel').hidden) {
+    void loadSummary({ quiet: true });
   }
 }
 
@@ -2426,9 +2464,11 @@ function messageCard(m, expanded, { blockRemote = false } = {}) {
   // opened, and a ten-message thread otherwise opens on a wall of old text.
   const split = m.html ? splitHtmlQuote(m.html) : splitTextQuote(m.text);
   const visible = split ? split.head : m.html || m.text;
-  let body = m.html
-    ? `<iframe class="email-frame" sandbox="allow-same-origin" title="邮件正文" data-msg-frame="${esc(m.id)}" srcdoc="${esc(emailDocument(visible, { blockRemote }))}"></iframe>`
-    : `<div class="email-text">${linkifyPlainText(visible)}</div>`;
+  let body = m.bodyPending
+    ? `<div class="email-text body-pending">${currentLanguage() === 'en' ? 'Downloading message body in the background…' : '正在后台下载邮件正文…'}</div>`
+    : m.html
+      ? `<iframe class="email-frame" sandbox="allow-same-origin" title="邮件正文" data-msg-frame="${esc(m.id)}" srcdoc="${esc(emailDocument(visible, { blockRemote }))}"></iframe>`
+      : `<div class="email-text">${linkifyPlainText(visible)}</div>`;
   if (split) {
     pendingQuotes.set(m.id, { quoted: split.quoted, html: Boolean(m.html), blockRemote });
   }

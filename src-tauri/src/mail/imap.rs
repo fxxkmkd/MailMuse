@@ -7,11 +7,10 @@
 //! reused for the next operation on the same account and only dropped when it
 //! has been idle long enough that the server probably closed it.
 //!
-//! Fetching is **two-phase** (see [`fetch_window`] / [`fetch_bodies`]): the
-//! message window is read as `UID FLAGS INTERNALDATE` metadata first, and only
-//! UIDs that the local store has never seen are asked for their `BODY[]`. A
-//! routine re-sync therefore transfers a few hundred bytes instead of
-//! re-downloading the whole visible page.
+//! Fetching is header-first and decoupled (see [`fetch_window`] /
+//! [`fetch_bodies`]): the message window is read as flags, sizes, and bounded
+//! headers for new UIDs; full MIME bodies are fetched later by the background
+//! queue. A routine re-sync therefore transfers only metadata.
 //!
 //! Servers like 163/126 reject clients that never send `ID`, so every session
 //! sends it once and ignores failures.
@@ -24,7 +23,7 @@
 
 use imap::types::Flag;
 use imap_proto::types::UidSetMember;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,6 +41,9 @@ const MAX_IMAP_HANDSHAKE_LINES: usize = 1024;
 const MAX_IMAP_BODY_BATCH_BYTES: usize = crate::blob::MAX_BLOB;
 const MAX_IMAP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_IMAP_HEADER_BATCH_BYTES: usize = 1024 * 1024;
+const MAX_IMAP_SUMMARY_HEADER_BYTES: usize = 16 * 1024;
+const IMAP_SUMMARY_HEADER_COMMAND_SIZE: usize = 50;
+const MAX_IMAP_SUMMARY_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const OVERSIZED_BODY_NOTICE: &str =
     "MailMuse did not download this body because it exceeds 48 MiB or the server reported an inconsistent size. / 正文超过 48 MiB 或服务器报告的大小不一致，MailMuse 未下载正文。";
 
@@ -591,13 +593,18 @@ pub struct RemoteMessage {
     pub uid: u32,
     pub flags: Flags,
     pub parsed: mime::Parsed,
+    /// True when `parsed` contains only headers and the durable body queue
+    /// still needs to fetch this message's full MIME content.
+    pub body_pending: bool,
 }
 
-/// One row of a metadata-only window fetch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One row of a metadata/header window fetch.
 pub struct WindowRow {
     pub uid: u32,
     pub flags: Flags,
+    pub size: Option<u32>,
+    /// Parsed list headers for new messages; none for rows already in the store.
+    pub parsed: Option<mime::Parsed>,
 }
 
 fn fetch_window_flags(
@@ -606,22 +613,70 @@ fn fetch_window_flags(
     limit: u32,
 ) -> Result<Vec<WindowRow>, String> {
     let fetches = session
-        .fetch(recency_range(total, limit), "(UID FLAGS)")
+        .fetch(recency_range(total, limit), "(UID FLAGS RFC822.SIZE)")
         .map_err(|e| format!("读取邮件列表失败: {e}"))?;
-    Ok(fetches
+    let mut rows = fetches
         .iter()
         .filter_map(|fetch| {
             Some(WindowRow {
                 uid: fetch.uid?,
                 flags: flags_of(fetch),
+                size: fetch.size,
+                parsed: None,
             })
         })
-        .collect())
+        .collect::<Vec<_>>();
+    rows.sort_unstable_by_key(|row| row.uid);
+    Ok(rows)
+}
+
+/// Read bounded headers for new UIDs so the list can be committed without
+/// waiting for full MIME bodies. Each command is capped at about 800 KiB even
+/// when a server returns unusually large headers.
+fn fetch_window_headers(
+    session: &mut Session,
+    rows: &mut [WindowRow],
+    known: &HashSet<u32>,
+) -> Result<(), String> {
+    let missing = rows
+        .iter()
+        .filter(|row| !known.contains(&row.uid))
+        .map(|row| row.uid)
+        .collect::<Vec<_>>();
+    for chunk in missing.chunks(IMAP_SUMMARY_HEADER_COMMAND_SIZE) {
+        let uid_set = chunk
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let fetches = session
+            .uid_fetch(
+                uid_set,
+                format!(
+                    "(UID FLAGS INTERNALDATE RFC822.SIZE {})",
+                    partial_body_peek("HEADER", MAX_IMAP_SUMMARY_HEADER_BYTES)
+                ),
+            )
+            .map_err(|e| format!("读取邮件列表头失败: {e}"))?;
+        for fetch in fetches.iter() {
+            let Some(uid) = fetch.uid else { continue };
+            let Some(row) = rows.iter_mut().find(|row| row.uid == uid) else {
+                continue;
+            };
+            let Some(header) = fetch.header() else {
+                continue;
+            };
+            let size = fetch.size.or(row.size).unwrap_or(header.len() as u32);
+            row.flags = flags_of(fetch);
+            row.size = Some(size);
+            row.parsed = Some(mime::parse_headers(header, size as u64));
+        }
+    }
+    Ok(())
 }
 
 /// The newest visible page of a mailbox, described without downloading a
 /// single message body.
-#[derive(Debug, Clone)]
 pub struct Window {
     /// Wire name of the mailbox (`[Gmail]/&V4NXPpCuTvY-`), what `SELECT`,
     /// `UID STORE` and `UID COPY` need later.
@@ -634,17 +689,18 @@ pub struct Window {
     pub rows: Vec<WindowRow>,
 }
 
-/// Resolve a folder and read its newest page as metadata only.
+/// Resolve a folder, read the newest page's flags, and read bounded headers
+/// for UIDs that the local store does not yet know.
 ///
-/// This is phase 1 of the two-phase fetch: `UID FLAGS` costs a few dozen bytes
-/// per message, so a re-sync of a 300-message window transfers a couple of
-/// kilobytes instead of the whole mailbox. The caller then asks for bodies of
-/// the UIDs it does not have yet ([`fetch_bodies`]).
+/// This is phase 1: flags are refreshed for the visible window, then bounded
+/// headers are read only for UIDs not already in the store. The caller saves
+/// those rows immediately and queues their full bodies separately.
 pub fn fetch_window(
     acc: &Account,
     cred: &Credential,
     wanted: &str,
     limit: u32,
+    known_by_mailbox: &HashMap<String, (Option<u32>, HashSet<u32>)>,
 ) -> Result<Window, String> {
     with_session(acc, cred, |session| {
         let (wire, mirror) = resolve_wire(session, wanted)?;
@@ -673,7 +729,17 @@ pub fn fetch_window(
                 rows: Vec::new(),
             });
         }
-        let rows = fetch_window_flags(session, total, limit)?;
+        let mut rows = fetch_window_flags(session, total, limit)?;
+        let empty = HashSet::new();
+        let known = known_by_mailbox
+            .get(&wire.to_lowercase())
+            .filter(|(stored_validity, _)| match stored_validity {
+                Some(stored) if uid_validity != 0 => *stored == uid_validity,
+                _ => true,
+            })
+            .map(|(_, uids)| uids)
+            .unwrap_or(&empty);
+        fetch_window_headers(session, &mut rows, known)?;
         Ok(Window {
             mailbox: wire,
             uid_validity,
@@ -685,21 +751,25 @@ pub fn fetch_window(
 
 /// Phase 2: download the full RFC 822 body of the given UIDs of one mailbox.
 ///
-/// Only UIDs the local store has never seen need this, which is why a routine
-/// poll of an unchanged mailbox transfers nothing at all.
+/// Only UIDs marked pending by the summary phase enter this queue. A routine
+/// poll of an unchanged mailbox therefore transfers no message bodies.
 pub fn fetch_bodies(
     acc: &Account,
     cred: &Credential,
     mailbox: &str,
     uids: &[u32],
+    expected_uid_validity: Option<u32>,
 ) -> Result<Vec<RemoteMessage>, String> {
     if uids.is_empty() {
         return Ok(Vec::new());
     }
     with_session(acc, cred, |session| {
-        session
+        let info = session
             .select(mailbox)
             .map_err(|e| format!("打开文件夹 {mailbox} 失败: {e}"))?;
+        if !uid_validity_compatible(expected_uid_validity, info.uid_validity) {
+            return Err(format!("文件夹 {mailbox} 已重建，取消旧 UID 的正文下载"));
+        }
         // Chunked so a first sync of a large window does not turn into one
         // gigantic command the server is allowed to answer with `BAD`.
         let mut metadata = Vec::with_capacity(uids.len());
@@ -716,6 +786,16 @@ pub fn fetch_bodies(
         }
         fetch_sized_bodies(session, metadata).map(|result| result.messages)
     })
+}
+
+fn uid_validity_compatible(expected: Option<u32>, actual: Option<u32>) -> bool {
+    match (
+        expected.filter(|validity| *validity != 0),
+        actual.filter(|validity| *validity != 0),
+    ) {
+        (Some(expected), Some(actual)) => expected == actual,
+        _ => true,
+    }
 }
 
 /// Resolve the mailbox to open: `INBOX` is always selectable, everything else
@@ -741,16 +821,6 @@ fn resolve_entry(session: &mut Session, wanted: &str) -> Result<FolderEntry, Str
 fn resolve_wire(session: &mut Session, wanted: &str) -> Result<(String, bool), String> {
     let entry = resolve_entry(session, wanted)?;
     Ok((entry.wire, entry.mirror))
-}
-
-/// Fetch the newest `limit` messages of a mailbox, bodies included.
-pub fn fetch_recent(
-    acc: &Account,
-    cred: &Credential,
-    mailbox: &str,
-    limit: u32,
-) -> Result<(Vec<RemoteMessage>, u32), String> {
-    with_session(acc, cred, |session| fetch_from(session, mailbox, limit))
 }
 
 /// `EXISTS` for INBOX without downloading anything.
@@ -831,36 +901,6 @@ fn recency_range(total: u32, limit: u32) -> String {
     format!("{start}:{total}")
 }
 
-/// Select `mailbox` and pull the last `limit` full messages from it.
-fn fetch_from(
-    session: &mut Session,
-    mailbox: &str,
-    limit: u32,
-) -> Result<(Vec<RemoteMessage>, u32), String> {
-    let mailbox_info = session
-        .select(mailbox)
-        .map_err(|e| format!("打开文件夹 {mailbox} 失败: {e}"))?;
-    let total = mailbox_info.exists;
-    if total == 0 {
-        return Ok((Vec::new(), 0));
-    }
-
-    // Sequence numbers, not UIDs: `start:total` is inclusive on **both** ends,
-    // so the start of a `limit`-message window is `total - limit + 1`. The old
-    // `total - limit` + `start:*` pair asked for one message too many, which is
-    // how a "30 newest" background poll quietly fetched 31.
-    let range = recency_range(total, limit);
-    // RFC822.SIZE is cheap metadata. Full MIME is fetched separately with a
-    // bounded BODY.PEEK partial request, which does not set `\Seen` and preserves
-    // the text/html alternative for messages within the supported size limit.
-    let fetches = session
-        .fetch(range, "(UID FLAGS INTERNALDATE RFC822.SIZE)")
-        .map_err(|e| format!("读取邮件大小失败: {e}"))?;
-    let metadata = body_metadata(fetches.iter());
-
-    Ok((fetch_sized_bodies(session, metadata)?.messages, total))
-}
-
 pub struct IncrementalFetch {
     pub messages: Vec<RemoteMessage>,
     pub recent_flags: Vec<WindowRow>,
@@ -868,7 +908,7 @@ pub struct IncrementalFetch {
     pub uid_validity: u32,
 }
 
-/// Fetch bodies only for messages with a UID greater than `after_uid`.
+/// Fetch summaries only for messages with a UID greater than `after_uid`.
 ///
 /// This is the header-first fast path for the IDLE watcher: when the server
 /// says the mailbox moved, most wake-ups are one or two new messages, and
@@ -887,16 +927,26 @@ pub fn fetch_new_since(
     quiet_flag_limit: Option<u32>,
 ) -> Result<IncrementalFetch, String> {
     if after_uid == 0 {
-        // No baseline yet: the caller must do a full (recent) sync first. The
-        // window matches the configured first page so a missing cursor cannot
-        // silently shrink the local mailbox.
-        let (messages, _) = fetch_recent(acc, cred, mailbox, 120)?;
-        let highest_uid = messages.iter().map(|m| m.uid).max().unwrap_or_default();
+        // No baseline yet: seed a bounded header window. Full bodies are
+        // completed by the same durable queue as a normal first sync.
+        let window = fetch_window(acc, cred, mailbox, 120, &HashMap::new())?;
+        let mut messages = Vec::new();
+        let mut highest_uid = 0;
+        for row in window.rows {
+            let Some(parsed) = row.parsed else { break };
+            highest_uid = row.uid;
+            messages.push(RemoteMessage {
+                uid: row.uid,
+                flags: row.flags,
+                parsed,
+                body_pending: true,
+            });
+        }
         return Ok(IncrementalFetch {
             messages,
             recent_flags: Vec::new(),
             highest_uid,
-            uid_validity: 0,
+            uid_validity: window.uid_validity,
         });
     }
     with_session(acc, cred, |session| {
@@ -914,7 +964,7 @@ pub fn fetch_new_since(
                     "(UID FLAGS INTERNALDATE RFC822.SIZE)",
                 )
                 .map_err(|e| format!("读取新邮件大小失败: {e}"))?;
-            let result = fetch_sized_bodies(session, body_metadata(fetches.iter()))?;
+            let result = fetch_sized_headers(session, body_metadata(fetches.iter()))?;
             messages = result.messages;
             highest_uid = result.highest_uid;
         }
@@ -991,6 +1041,73 @@ fn body_metadata<'a, I: Iterator<Item = &'a imap::types::Fetch<'a>>>(
     metadata.sort_unstable_by_key(|item| item.uid);
     metadata.dedup_by_key(|item| item.uid);
     metadata
+}
+
+/// Fetch bounded headers for a UID-ordered delta. Stop at the first UID whose
+/// headers are unavailable so the caller cannot advance its cursor past a row
+/// that was never made visible locally.
+fn fetch_sized_headers(
+    session: &mut Session,
+    metadata: Vec<BodyMetadata>,
+) -> Result<BodyFetchResult, String> {
+    let mut messages = Vec::new();
+    let mut header_bytes = 0usize;
+    let mut index = 0usize;
+    while index < metadata.len() {
+        let remaining = MAX_IMAP_SUMMARY_BATCH_BYTES.saturating_sub(header_bytes);
+        let count_by_budget = remaining / MAX_IMAP_SUMMARY_HEADER_BYTES.max(1);
+        if count_by_budget == 0 {
+            break;
+        }
+        let count = (metadata.len() - index)
+            .min(IMAP_SUMMARY_HEADER_COMMAND_SIZE)
+            .min(count_by_budget);
+        let group = &metadata[index..index + count];
+        let uid_set = group
+            .iter()
+            .map(|item| item.uid.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let fetches = session
+            .uid_fetch(
+                uid_set,
+                format!(
+                    "(UID FLAGS INTERNALDATE RFC822.SIZE {})",
+                    partial_body_peek("HEADER", MAX_IMAP_SUMMARY_HEADER_BYTES)
+                ),
+            )
+            .map_err(|e| format!("读取邮件列表头失败: {e}"))?;
+
+        let mut complete = true;
+        for item in group {
+            let Some(fetch) = fetches.iter().find(|fetch| fetch.uid == Some(item.uid)) else {
+                complete = false;
+                break;
+            };
+            let Some(header) = fetch.header() else {
+                complete = false;
+                break;
+            };
+            header_bytes = header_bytes.saturating_add(header.len());
+            let size = item.size.unwrap_or(header.len() as u32);
+            messages.push(RemoteMessage {
+                uid: item.uid,
+                flags: flags_of(fetch),
+                parsed: mime::parse_headers(header, size as u64),
+                body_pending: true,
+            });
+        }
+        drop(fetches);
+        if !complete {
+            break;
+        }
+        index += count;
+    }
+    let highest_uid = messages.last().map(|message| message.uid).unwrap_or(0);
+    Ok(BodyFetchResult {
+        messages,
+        highest_uid,
+    })
 }
 
 /// Fetch bodies in UID order. RFC822.SIZE avoids asking for known oversized
@@ -1085,6 +1202,7 @@ fn fetch_sized_bodies(
                 uid: item.uid,
                 flags: flags_of(fetch),
                 parsed: mime::parse(body),
+                body_pending: false,
             });
         }
         drop(fetches);
@@ -1206,7 +1324,12 @@ fn oversized_message_from_header(
     parsed.text = OVERSIZED_BODY_NOTICE.to_string();
     parsed.html = None;
     parsed.attachments.clear();
-    RemoteMessage { uid, flags, parsed }
+    RemoteMessage {
+        uid,
+        flags,
+        parsed,
+        body_pending: false,
+    }
 }
 
 /// A folder as the sidebar needs it: decoded name + canonical role.
@@ -2025,6 +2148,14 @@ mod tests {
             let count = end.parse::<u32>().unwrap() - start.parse::<u32>().unwrap() + 1;
             assert_eq!(count, total.min(limit), "{total}/{limit}");
         }
+    }
+
+    #[test]
+    fn background_body_fetch_rejects_a_rebuilt_mailbox_generation() {
+        assert!(!uid_validity_compatible(Some(10), Some(11)));
+        assert!(uid_validity_compatible(Some(10), Some(10)));
+        assert!(uid_validity_compatible(Some(0), Some(11)));
+        assert!(uid_validity_compatible(Some(10), None));
     }
 
     #[test]

@@ -398,7 +398,14 @@ async fn watch(state: Arc<AppState>, account_id: String, stop: Arc<IdleStop>) {
                             let converted = delta
                                 .messages
                                 .into_iter()
-                                .map(|m| sync::RemoteRow::body(m.uid, m.flags, m.parsed))
+                                .map(|m| {
+                                    let row = sync::RemoteRow::body(m.uid, m.flags, m.parsed);
+                                    if m.body_pending {
+                                        row.pending_imap_body()
+                                    } else {
+                                        row
+                                    }
+                                })
                                 .collect();
                             match sync::ingest_remote(state.clone(), &account_id, "INBOX", converted).await {
                                 Ok(report) => {

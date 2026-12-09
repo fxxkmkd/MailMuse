@@ -55,6 +55,7 @@ pub struct RemoteRow {
     /// Opaque transport identity (EWS ItemId, POP3 UIDL, or MAPI EntryId).
     pub remote: Option<RemoteRef>,
     ews_body_pending: Option<bool>,
+    imap_body_pending: Option<bool>,
 }
 
 impl RemoteRow {
@@ -66,6 +67,7 @@ impl RemoteRow {
             parsed: Some(parsed),
             remote: None,
             ews_body_pending: None,
+            imap_body_pending: None,
         }
     }
 
@@ -77,6 +79,7 @@ impl RemoteRow {
             parsed: None,
             remote: None,
             ews_body_pending: None,
+            imap_body_pending: None,
         }
     }
 
@@ -98,6 +101,16 @@ impl RemoteRow {
 
     fn complete_ews_body(mut self) -> Self {
         self.ews_body_pending = Some(false);
+        self
+    }
+
+    pub(crate) fn pending_imap_body(mut self) -> Self {
+        self.imap_body_pending = Some(true);
+        self
+    }
+
+    pub(crate) fn complete_imap_body(mut self) -> Self {
+        self.imap_body_pending = Some(false);
         self
     }
 }
@@ -412,7 +425,14 @@ pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResu
     let remote = delta
         .messages
         .into_iter()
-        .map(|m| RemoteRow::body(m.uid, m.flags, m.parsed))
+        .map(|m| {
+            let row = RemoteRow::body(m.uid, m.flags, m.parsed);
+            if m.body_pending {
+                row.pending_imap_body()
+            } else {
+                row
+            }
+        })
         .chain(
             delta
                 .recent_flags
@@ -431,20 +451,6 @@ pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResu
     }
     spawn_junk(state.clone(), account.clone(), cred.clone(), 120);
     Ok(report)
-}
-
-/// Which UIDs of the window still need their body downloaded: the ones whose
-/// row the local store does not hold.
-///
-/// Kept separate from [`finish_window`] so the "a re-sync downloads nothing"
-/// rule can be tested without a live server.
-fn uids_needing_bodies(window: &imap::Window, known: &HashSet<u32>) -> Vec<u32> {
-    window
-        .rows
-        .iter()
-        .filter(|row| !known.contains(&row.uid))
-        .map(|row| row.uid)
-        .collect()
 }
 
 /// Has the server handed this mailbox a new `UIDVALIDITY`?
@@ -579,9 +585,9 @@ pub async fn refresh_window(
 /// Returns `(rows, server total, mailbox name to persist)`. Only INBOX is
 /// reachable on POP3/MAPI, and those transports ignore `role`.
 ///
-/// A row is `parsed: None` when the message body is already in the local store
-/// and only its flags needed refreshing — that is what keeps a re-sync of an
-/// unchanged mailbox down to a metadata round-trip on every transport.
+/// IMAP sends parsed header summaries for new rows and `parsed: None` when an
+/// existing row only needs a flag refresh. The latter keeps a re-sync of an
+/// unchanged mailbox down to a metadata round-trip.
 async fn fetch_role(
     state: &Arc<AppState>,
     account: &crate::model::Account,
@@ -924,7 +930,8 @@ fn stable_uid_map(
     result
 }
 
-/// IMAP: metadata window first, bodies only for UIDs we do not have.
+/// IMAP: list metadata and bounded headers first; full bodies are queued after
+/// the summary rows are persisted.
 ///
 /// This is the difference between "every re-sync downloads the visible page
 /// again" (what a 300-message `initialLimit` plus a 3-minute junk refresh adds
@@ -936,60 +943,52 @@ async fn fetch_imap_window(
     role: &str,
     limit: u32,
 ) -> ApiResult<FetchResult> {
+    let mut known_by_mailbox: HashMap<String, (Option<u32>, HashSet<u32>)> = HashMap::new();
+    state.store.messages.for_each(|message| {
+        if message.account_id == account.id {
+            let validity = state
+                .store
+                .mailbox_cursor(&account.id, &message.mailbox)
+                .map(|cursor| cursor.uid_validity);
+            known_by_mailbox
+                .entry(message.mailbox.to_lowercase())
+                .or_insert_with(|| (validity, HashSet::new()))
+                .1
+                .insert(message.uid);
+        }
+    });
     let acc = account.clone();
     let credential = cred.clone();
     let wanted = role.to_string();
-    let window =
-        tokio::task::spawn_blocking(move || imap::fetch_window(&acc, &credential, &wanted, limit))
-            .await
-            .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
-            .map_err(ApiError::upstream)?;
+    let window = tokio::task::spawn_blocking(move || {
+        imap::fetch_window(&acc, &credential, &wanted, limit, &known_by_mailbox)
+    })
+    .await
+    .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
+    .map_err(ApiError::upstream)?;
 
     // The mailbox may have been rebuilt on the server; UIDs then name other
     // messages, so the local copy is dropped *before* phase 2 decides what is
     // new. The window itself was read under the new validity, so it stays
     // usable — no second round-trip is needed.
     mailbox_was_renewed(state, &account.id, &window.mailbox, window.uid_validity)?;
-    finish_window(state, account, cred, window).await
+    finish_window(state, account, window)
 }
 
-/// Phase 2 of the IMAP fetch: download bodies for the new UIDs only.
-async fn finish_window(
+/// Convert the header-first window into list rows and advance the cursor only
+/// through rows already stored or successfully summarized.
+fn finish_window(
     state: &Arc<AppState>,
     account: &crate::model::Account,
-    cred: &imap::Credential,
     window: imap::Window,
 ) -> ApiResult<FetchResult> {
     let known = known_uids_in(state, &account.id, &window.mailbox);
-    let need = uids_needing_bodies(&window, &known);
-
-    let mut bodies: HashMap<u32, imap::RemoteMessage> = if need.is_empty() {
-        HashMap::new()
-    } else {
-        let acc = account.clone();
-        let credential = cred.clone();
-        let mailbox = window.mailbox.clone();
-        let fetched = tokio::task::spawn_blocking(move || {
-            imap::fetch_bodies(&acc, &credential, &mailbox, &need)
-        })
-        .await
-        .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
-        .map_err(ApiError::upstream)?;
-        fetched.into_iter().map(|m| (m.uid, m)).collect()
-    };
-    let fetched_uids = bodies.keys().copied().collect::<HashSet<_>>();
-
-    // `remove` rather than `get`: a parsed body owns its raw bytes and decoded
-    // parts, and cloning it per row would double the memory of a first sync.
-    let rows = window
+    let fetched_uids = window
         .rows
         .iter()
-        .map(|row| match bodies.remove(&row.uid) {
-            // The body fetch is a later server snapshot than the window.
-            Some(message) => RemoteRow::body(row.uid, message.flags, message.parsed),
-            None => RemoteRow::flags_only(row.uid, row.flags),
-        })
-        .collect::<Vec<_>>();
+        .filter(|row| row.parsed.is_some())
+        .map(|row| row.uid)
+        .collect::<HashSet<_>>();
 
     // Advance only through known or actually fetched rows. If the body budget
     // deferred a new UID, advancing past it here would make incremental sync
@@ -1002,6 +1001,14 @@ async fn finish_window(
         .unwrap_or(0);
     let highest = highest_contiguous_window_uid(&window.rows, &known, &fetched_uids, previous);
     let cursor = (window.uid_validity != 0).then_some((window.uid_validity, highest));
+    let rows = window
+        .rows
+        .into_iter()
+        .map(|row| match row.parsed {
+            Some(parsed) => RemoteRow::body(row.uid, row.flags, parsed).pending_imap_body(),
+            None => RemoteRow::flags_only(row.uid, row.flags),
+        })
+        .collect();
     Ok((rows, window.total, window.mailbox, cursor))
 }
 
@@ -1112,6 +1119,9 @@ async fn pull_junk(
             state.release_folder_sync(&key);
             crate::trace::log(&format!("sync | junk folder sync failed: {}", err.message));
         }
+    }
+    if transport == "imap" {
+        crate::mail::imap_body_queue::ensure_account(state, &account.id);
     }
 }
 
@@ -1473,6 +1483,10 @@ pub async fn sync_folder(
     if result.is_err() {
         // Let the next click retry instead of waiting out the window.
         state.release_folder_sync(&key);
+    }
+    drop(_guard);
+    if result.is_ok() {
+        crate::mail::imap_body_queue::ensure_account(&state, account_id);
     }
     result.map(Some)
 }
@@ -1838,6 +1852,7 @@ fn persist_rows(
             parsed,
             remote,
             ews_body_pending,
+            imap_body_pending,
         } = row;
         let mut uid = row_uid;
         let mut id = format!("{account_id}::{mailbox}::{uid}");
@@ -1870,11 +1885,10 @@ fn persist_rows(
             }
         }
 
-        // Bodies are only downloaded for UIDs the store has never seen, so a
-        // `None` here means "refresh this row's flags and nothing else". A row
-        // that is somehow missing is skipped: the next window fetch will treat
-        // its UID as unknown and download it properly, which is much better
-        // than materialising a bodyless message that looks empty forever.
+        // A `None` here means "refresh this row's flags and nothing else". A
+        // row that is somehow missing is skipped: the next window fetch will
+        // treat its UID as unknown and make a summary, rather than
+        // materialising a bodyless message that looks empty forever.
         let Some(parsed) = parsed else {
             let Some(old) = existing else {
                 continue;
@@ -1922,6 +1936,9 @@ fn persist_rows(
             row.priority = priority;
             if let Some(pending) = ews_body_pending {
                 row.ews_body_pending = pending;
+            }
+            if let Some(pending) = imap_body_pending {
+                row.imap_body_pending = pending;
             }
             if let Some(reference) = reference {
                 row.remote_id = reference.id;
@@ -2081,6 +2098,7 @@ fn persist_rows(
             remote_id,
             change_key,
             ews_body_pending: ews_body_pending.unwrap_or(false),
+            imap_body_pending: imap_body_pending.unwrap_or(false),
             priority,
             priority_source,
             bulk_hint: parsed.bulk,
@@ -2125,6 +2143,9 @@ pub(crate) fn emit_sync(state: &Arc<AppState>, report: &SyncReport) {
         "total": report.total,
         "at": now_iso(),
     }));
+    if report.transport == "imap" {
+        crate::mail::imap_body_queue::ensure_account(state, &report.account_id);
+    }
 }
 
 /// Folder list straight from the server where supported, otherwise presets.
@@ -2302,6 +2323,7 @@ mod tests {
             remote_id: String::new(),
             change_key: String::new(),
             ews_body_pending: false,
+            imap_body_pending: false,
             priority: crate::classifier::NORMAL,
             priority_source: "auto".into(),
             bulk_hint: false,
@@ -2390,6 +2412,58 @@ mod tests {
         .unwrap();
         let saved = store.messages.get(id).unwrap();
         assert!(!saved.ews_body_pending);
+        assert_eq!(saved.text, "received body");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn imap_body_completion_clears_the_durable_pending_marker() {
+        let dir =
+            std::env::temp_dir().join(format!("mailmuse-imap-pending-{}", rand::random::<u64>()));
+        let store = Store::open(&dir);
+        let account = serde_json::from_value(serde_json::json!({
+            "id": "imap", "email": "a@example.test", "providerId": "", "transport": "imap"
+        }))
+        .unwrap();
+        store.accounts.put(account).unwrap();
+        let header = mime::parse_headers(
+            b"Subject: Header\r\nMessage-ID: <imap-pending@example.test>\r\n\r\n",
+            128,
+        );
+        persist_rows(
+            &store,
+            &dir,
+            "imap",
+            "INBOX",
+            "inbox",
+            vec![RemoteRow::body(7, Flags::default(), header).pending_imap_body()],
+        )
+        .unwrap();
+        let id = "imap::INBOX::7";
+        let summary = store.messages.get(id).unwrap();
+        assert!(summary.imap_body_pending);
+        assert!(summary.text.is_empty());
+        drop(store);
+
+        // Pending work is stored on the message row, so a process restart can
+        // reconstruct the body queue instead of losing the unfinished fetch.
+        let store = Store::open(&dir);
+        assert!(store.messages.get(id).unwrap().imap_body_pending);
+
+        let complete = mime::parse(
+            b"Subject: Full\r\nMessage-ID: <imap-pending@example.test>\r\n\r\nreceived body",
+        );
+        persist_rows(
+            &store,
+            &dir,
+            "imap",
+            "INBOX",
+            "inbox",
+            vec![RemoteRow::body(7, Flags::default(), complete).complete_imap_body()],
+        )
+        .unwrap();
+        let saved = store.messages.get(id).unwrap();
+        assert!(!saved.imap_body_pending);
         assert_eq!(saved.text, "received body");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2666,36 +2740,15 @@ mod tests {
                 .map(|uid| imap::WindowRow {
                     uid: *uid,
                     flags: Flags::default(),
+                    size: Some(10),
+                    parsed: None,
                 })
                 .collect(),
         }
     }
 
-    /// The whole point of the two-phase fetch: a re-sync of a window the store
-    /// already holds must ask for **no** bodies at all.
     #[test]
-    fn a_known_window_needs_no_body_download() {
-        let known: HashSet<u32> = [11, 12, 13].into_iter().collect();
-        assert!(uids_needing_bodies(&window(&[11, 12, 13]), &known).is_empty());
-    }
-
-    #[test]
-    fn only_new_uids_are_downloaded() {
-        let known: HashSet<u32> = [11, 12].into_iter().collect();
-        assert_eq!(
-            uids_needing_bodies(&window(&[11, 12, 13, 14]), &known),
-            vec![13, 14]
-        );
-        // Nothing known yet (first sync): the whole window still gets bodies,
-        // otherwise the list would show empty rows.
-        assert_eq!(
-            uids_needing_bodies(&window(&[1, 2]), &HashSet::new()),
-            vec![1, 2]
-        );
-    }
-
-    #[test]
-    fn a_body_budget_does_not_advance_the_cursor_past_deferred_mail() {
+    fn a_missing_header_does_not_advance_the_cursor_past_unlisted_mail() {
         let rows = window(&[10, 11, 12, 13, 14]).rows;
         let known = HashSet::from([10, 11]);
         let fetched = HashSet::from([12, 14]);

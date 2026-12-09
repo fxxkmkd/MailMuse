@@ -141,6 +141,7 @@ pub async fn vault_setup(
     }
     state.reload_http();
     crate::move_queue::MoveQueue::restore(&state);
+    crate::mail::imap_body_queue::ensure(&state);
     crate::mail::idle::ensure(&state);
     crate::mail::ews_push::ensure(&state);
     crate::mail::poll::ensure(&state);
@@ -159,6 +160,7 @@ pub async fn vault_unlock(
         .unlock_vault(password.as_deref())
         .map_err(ApiError::bad)?;
     crate::move_queue::MoveQueue::restore(&state);
+    crate::mail::imap_body_queue::ensure(&state);
     crate::mail::idle::ensure(&state);
     crate::mail::ews_push::ensure(&state);
     crate::mail::poll::ensure(&state);
@@ -3280,6 +3282,7 @@ pub async fn deliver(state: &Arc<AppState>, body: SendRequest) -> ApiResult<Valu
             .map(|r| r.change_key.clone())
             .unwrap_or_default(),
         ews_body_pending: false,
+        imap_body_pending: false,
         // Sent mail is normal by definition: it never goes through the
         // classifier, there is nobody to protect the user from.
         priority: crate::classifier::NORMAL,
@@ -5744,6 +5747,7 @@ mod list_filter_tests {
             remote_id: String::new(),
             change_key: String::new(),
             ews_body_pending: false,
+            imap_body_pending: false,
             priority: crate::classifier::NORMAL,
             priority_source: "auto".into(),
             bulk_hint: false,

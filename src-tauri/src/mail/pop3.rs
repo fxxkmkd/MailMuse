@@ -618,6 +618,7 @@ pub fn fetch_recent(
                 uid,
                 flags: Flags::default(),
                 parsed: mime::parse(&bytes),
+                body_pending: false,
             },
         ));
     }

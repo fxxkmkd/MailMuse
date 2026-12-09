@@ -161,6 +161,7 @@ pub fn run() {
             // tick for EWS while its stream is up).
             if state.vault.is_unlocked() && state.vault_migration_error().is_none() {
                 crate::move_queue::MoveQueue::restore(&state);
+                crate::mail::imap_body_queue::ensure(&state);
                 crate::mail::idle::ensure(&state);
                 crate::mail::ews_push::ensure(&state);
                 crate::mail::poll::ensure(&state);

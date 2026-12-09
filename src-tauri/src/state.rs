@@ -44,6 +44,11 @@ pub struct AppState {
     /// Cancellation handles for IMAP IDLE watchers, including the live socket
     /// clone so account removal can close a blocked read immediately.
     pub idle_stops: Mutex<HashMap<String, Arc<crate::mail::idle::IdleStop>>>,
+    /// Accounts with an IMAP body-enrichment worker queued or running. Pending
+    /// rows are durable in the store and are requeued on startup.
+    pub imap_body_accounts: Mutex<HashSet<String>>,
+    /// Global cap on concurrent background MIME downloads across accounts.
+    pub imap_body_permits: Arc<tokio::sync::Semaphore>,
     /// EWS streaming watchers, one per account, holding the cancel signal.
     /// Separate from `idle_accounts` because a watcher also has to be *stopped*
     /// on delete / transport change, which a `HashSet` cannot express.
@@ -301,6 +306,8 @@ impl AppState {
             events,
             idle_accounts: Mutex::new(HashSet::new()),
             idle_stops: Mutex::new(HashMap::new()),
+            imap_body_accounts: Mutex::new(HashSet::new()),
+            imap_body_permits: Arc::new(tokio::sync::Semaphore::new(3)),
             ews_push: Mutex::new(HashMap::new()),
             streaming_live: Mutex::new(HashSet::new()),
             refresh_locks: Mutex::new(HashMap::new()),

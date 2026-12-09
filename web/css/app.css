@@ -1198,6 +1198,7 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
   color-scheme: light;
 }
 .email-text { white-space: pre-wrap; font-size: 14px; line-height: 1.7; overflow-wrap: anywhere; }
+.body-pending { color: var(--muted); }
 
 .attachments { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 .attachment {
