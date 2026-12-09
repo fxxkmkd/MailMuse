@@ -70,11 +70,10 @@
   <symbol id="i-signature" viewBox="0 0 24 24"><path d="M4 17.5c3.4 0 3.2-8.5 6.2-8.5 1.8 0 1.4 3.6 3.2 3.6 1.4 0 1.9-2.6 3.6-2.6 1.2 0 1.6 1 2.5 1"/><path d="M4 20.5h16"/></symbol>
 </svg>
 
-<!-- The topbar doubles as the title bar of the frameless window: `deep` makes
-     every empty spot a drag handle (buttons and inputs are exempt), and the
-     caption buttons sit flush at the right edge. In a plain browser preview the
-     controls stay hidden. -->
-<header class="topbar" data-tauri-drag-region="deep" id="topbar">
+<!-- The topbar doubles as the title bar of the frameless window. Its empty
+     areas start native dragging; caption buttons sit flush at the right edge.
+     In a plain browser preview the controls stay hidden. -->
+<header class="topbar" id="topbar">
   <button class="icon-btn" id="btn-nav" title="折叠导航"><svg><use href="#i-menu"/></svg></button>
   <a class="brand" href="#" aria-label="MailMuse 首页">
     <span class="brand-mark">M</span>

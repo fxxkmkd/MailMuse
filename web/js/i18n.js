@@ -135,13 +135,20 @@ const messages = {
 };
 
 let language = 'zh-CN';
+const localizationCache = new Map();
+const templatePlans = new Map();
+const compiledTemplateMatchers = new Map();
+const LOCALIZATION_CACHE_LIMIT = 4096;
+const TEMPLATE_MATCHER_CACHE_LIMIT = 2048;
 
 export function currentLanguage() {
   return language;
 }
 
 export function setLanguage(value) {
-  language = Object.hasOwn(languages, value) ? value : 'zh-CN';
+  const next = Object.hasOwn(languages, value) ? value : 'zh-CN';
+  if (next !== language) localizationCache.clear();
+  language = next;
   return language;
 }
 
@@ -169,7 +176,7 @@ for (const [source, translations] of Object.entries(catalog)) {
 }
 messageTemplates.sort((a, b) => b.source.length - a.source.length);
 
-function matchTemplate(template, text) {
+function compileTemplateMatcher(template) {
   const names = [];
   let cursor = 0;
   let expression = '^';
@@ -180,8 +187,67 @@ function matchTemplate(template, text) {
     cursor = token.index + token[0].length;
   }
   expression += template.slice(cursor).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$';
-  const match = new RegExp(expression).exec(text);
-  return match ? { names, values: match.slice(1) } : null;
+  return { names, expression: new RegExp(expression) };
+}
+
+function templateMatcher(template) {
+  let matcher = compiledTemplateMatchers.get(template);
+  if (!matcher) {
+    matcher = compileTemplateMatcher(template);
+    if (compiledTemplateMatchers.size >= TEMPLATE_MATCHER_CACHE_LIMIT) {
+      compiledTemplateMatchers.delete(compiledTemplateMatchers.keys().next().value);
+    }
+    compiledTemplateMatchers.set(template, matcher);
+  }
+  return matcher;
+}
+
+function templatePlanForCurrentLanguage() {
+  let plan = templatePlans.get(language);
+  if (plan) return plan;
+
+  const localeIndex = Object.keys(languages).indexOf(language) - 1;
+  const buckets = new Map();
+  let order = 0;
+  for (const { source, translations } of messageTemplates) {
+    const localeOrder = [
+      ...(localeIndex >= 0 ? [localeIndex] : []),
+      ...translations.map((_, index) => index).filter((index) => index !== localeIndex),
+      -1,
+    ];
+    const seen = new Set();
+    for (const index of localeOrder) {
+      const inputTemplate = index < 0 ? source : translations[index];
+      if (!inputTemplate || seen.has(inputTemplate)) continue;
+      seen.add(inputTemplate);
+
+      const literalPrefix = inputTemplate.split(/\{\w+\}/, 1)[0];
+      const bucketKey = literalPrefix.length >= 2 ? literalPrefix.slice(0, 2) : literalPrefix || '';
+      const candidates = buckets.get(bucketKey) || [];
+      candidates.push({
+        source,
+        inputTemplate,
+        targetTemplate: localeIndex < 0 ? source : translations[localeIndex] || source,
+        order: order++,
+      });
+      buckets.set(bucketKey, candidates);
+    }
+  }
+  plan = buckets;
+  templatePlans.set(language, plan);
+  return plan;
+}
+
+function rememberLocalization(source, localized) {
+  // This cache is process-local and bounded. Avoid retaining long, potentially
+  // user-provided error strings while keeping repeated UI labels cheap.
+  if (source.length <= 512) {
+    if (localizationCache.size >= LOCALIZATION_CACHE_LIMIT) {
+      localizationCache.delete(localizationCache.keys().next().value);
+    }
+    localizationCache.set(source, localized);
+  }
+  return localized;
 }
 
 function fillTemplate(template, names, values) {
@@ -197,27 +263,34 @@ function fillTemplate(template, names, values) {
 }
 
 function localizeUiText(source) {
-  if (Object.hasOwn(catalog, source)) return { text: t(source), matched: true };
-  const canonical = reverseMessages.get(source);
-  if (canonical) return { text: t(canonical), matched: true };
+  const text = typeof source === 'string' ? source : String(source ?? '');
+  const cached = localizationCache.get(text);
+  if (cached) return cached;
+  if (Object.hasOwn(catalog, text)) {
+    return rememberLocalization(text, { text: t(text), matched: true });
+  }
+  const canonical = reverseMessages.get(text);
+  if (canonical) {
+    return rememberLocalization(text, { text: t(canonical), matched: true });
+  }
 
-  const localeIndex = Object.keys(languages).indexOf(language) - 1;
-  for (const { source: pattern, translations } of messageTemplates) {
-    const localeOrder = [
-      ...(localeIndex >= 0 ? [localeIndex] : []),
-      ...translations.map((_, index) => index).filter((index) => index !== localeIndex),
-      -1,
-    ];
-    for (const index of localeOrder) {
-      const inputTemplate = index < 0 ? pattern : translations[index];
-      if (!inputTemplate) continue;
-      const match = matchTemplate(inputTemplate, source);
-      if (!match) continue;
-      const targetTemplate = localeIndex < 0 ? pattern : translations[localeIndex] || pattern;
-      return { text: fillTemplate(targetTemplate, match.names, match.values), matched: true };
+  const plan = templatePlanForCurrentLanguage();
+  const candidates = [
+    ...(plan.get('') || []),
+    ...(text.length > 1 ? plan.get(text.slice(0, 2)) || [] : []),
+    ...(plan.get(text.slice(0, 1)) || []),
+  ].sort((left, right) => left.order - right.order);
+  for (const candidate of candidates) {
+    const { names, expression } = templateMatcher(candidate.inputTemplate);
+    const match = expression.exec(text);
+    if (match) {
+      return rememberLocalization(text, {
+        text: fillTemplate(candidate.targetTemplate, names, match.slice(1)),
+        matched: true,
+      });
     }
   }
-  return { text: source, matched: false };
+  return rememberLocalization(text, { text, matched: false });
 }
 
 export function translateUiText(source) {
@@ -249,6 +322,7 @@ export function bindStaticLabels(root) {
       return;
     }
     let entry = textLabels.get(node);
+    if (entry && node.data === entry.rendered && entry.language === language) return;
     if (entry && node.data !== entry.rendered) entry.source = node.data;
     const source = entry?.source ?? node.data;
     const localized = localizeUiText(source);
@@ -261,6 +335,7 @@ export function bindStaticLabels(root) {
       textLabels.set(node, entry);
     }
     entry.rendered = localized.text;
+    entry.language = language;
     if (node.data !== localized.text) node.data = localized.text;
   };
 
@@ -277,6 +352,7 @@ export function bindStaticLabels(root) {
         continue;
       }
       let entry = entries?.get(name);
+      if (entry && value === entry.rendered && entry.language === language) continue;
       if (entry && value !== entry.rendered) entry.source = value;
       const source = entry?.source ?? value;
       const localized = localizeUiText(source);
@@ -293,6 +369,7 @@ export function bindStaticLabels(root) {
         entries.set(name, entry);
       }
       entry.rendered = localized.text;
+      entry.language = language;
       if (value !== localized.text) element.setAttribute(name, localized.text);
     }
     if (entries && !entries.size) attributeLabels.delete(element);
@@ -304,14 +381,28 @@ export function bindStaticLabels(root) {
       return;
     }
     if (node.nodeType !== 1 && node !== root) return;
-    if (node.nodeType === 1) translateAttributes(node);
-    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-    for (let text = walker.nextNode(); text; text = walker.nextNode()) translateTextNode(text);
-    if (node.querySelectorAll) {
-      for (const element of node.querySelectorAll(attributeSelector)) {
-        translateAttributes(element);
-      }
+    if (node.nodeType === 1) {
+      if (node.matches(attributeSelector)) translateAttributes(node);
+      if (node.matches(skippedText) || node.closest(skippedAttributes)) return;
     }
+    const walker = document.createTreeWalker(
+      node,
+      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      {
+        acceptNode(current) {
+          if (current.nodeType === 1) {
+            if (current.matches(skippedText) || current.matches(skippedAttributes)) {
+              return NodeFilter.FILTER_REJECT;
+            }
+            if (current.matches(attributeSelector)) translateAttributes(current);
+            return NodeFilter.FILTER_SKIP;
+          }
+          translateTextNode(current);
+          return NodeFilter.FILTER_ACCEPT;
+        },
+      },
+    );
+    while (walker.nextNode()) { /* The filter translates accepted labels. */ }
   };
 
   scan(root);
@@ -322,12 +413,26 @@ export function bindStaticLabels(root) {
         for (const node of record.removedNodes) {
           if (node.nodeType === 3) textLabels.delete(node);
           else if (node.nodeType === 1) {
-            const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-            for (let text = walker.nextNode(); text; text = walker.nextNode()) textLabels.delete(text);
             attributeLabels.delete(node);
-            for (const element of node.querySelectorAll?.(attributeSelector) || []) {
-              attributeLabels.delete(element);
-            }
+            if (node.matches(skippedText) || node.matches(skippedAttributes)) continue;
+            const walker = document.createTreeWalker(
+              node,
+              NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+              {
+                acceptNode(current) {
+                  if (current.nodeType === 1) {
+                    if (current.matches(skippedText) || current.matches(skippedAttributes)) {
+                      return NodeFilter.FILTER_REJECT;
+                    }
+                    attributeLabels.delete(current);
+                    return NodeFilter.FILTER_SKIP;
+                  }
+                  textLabels.delete(current);
+                  return NodeFilter.FILTER_ACCEPT;
+                },
+              },
+            );
+            while (walker.nextNode()) { /* The filter forgets tracked labels. */ }
           }
         }
       } else if (record.type === 'characterData') {

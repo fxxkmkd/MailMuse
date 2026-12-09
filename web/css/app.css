@@ -1298,6 +1298,7 @@ html.maximized .app { padding-right: 0; padding-bottom: 0; }
   font-size: 12px; color: var(--text-2); background: var(--surface-2);
 }
 .mini-btn:hover { background: var(--accent-soft); color: var(--accent); }
+.mini-btn.on { background: var(--accent-soft); color: var(--accent); }
 .mini-btn svg { width: 14px; height: 14px; }
 
 .translated-block {

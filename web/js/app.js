@@ -673,12 +673,14 @@ async function init() {
   applyLanguage(preferredLanguage);
   updateShortcutHints();
   applyStoredTheme();
+  await initWindowControls();
 
   let bootstrapData;
   try {
     bootstrapData = await boot();
   } catch (err) {
     toast(t('无法加载配置：{value}', { value: err.message }), 'error', 6000);
+    await revealMainWindow();
     return;
   }
 
@@ -687,6 +689,7 @@ async function init() {
     showVaultGate(state.vault, {
       chooseLanguage: shouldChooseVaultLanguage(state.vault, preferredLanguage),
     });
+    await revealMainWindow();
     return;
   }
 
@@ -720,7 +723,6 @@ async function init() {
     localStorage.setItem(PANE_KEY, 'single');
   }
   applyPaneLayout();
-  initWindowControls();
 
   loadExpanded();
   renderAccountTree();
@@ -728,6 +730,7 @@ async function init() {
   renderEngineStatus();
   bindEvents();
   initVoice();
+  await revealMainWindow();
   await loadThreads({ silent: true });
   refreshUnreadCounts();
   // Address book first so the composer's autocomplete is warm; a failure here
@@ -750,6 +753,20 @@ async function init() {
     await openThread(state.threads[0].id, { silent: true });
   }
   if (aiParam) openAiPanel(['tasks', 'draft'].includes(aiParam) ? aiParam : 'summary');
+}
+
+/** Measure the first layout before showing the frameless window, so WebView's
+ *  partially sized startup frame is never exposed. */
+async function revealMainWindow() {
+  if (!runtime.tauri) return;
+  const api = window.__TAURI__?.window;
+  const current = api?.getCurrentWindow?.() || api?.getCurrent?.();
+  if (!current?.show) return;
+
+  // Read the final shell geometry so the first visible frame uses its real size.
+  document.documentElement.getBoundingClientRect();
+  $('#app')?.getBoundingClientRect();
+  try { await current.show(); } catch { /* Keep boot usable if showing is denied. */ }
 }
 
 function getSavedLanguage() {
@@ -1417,12 +1434,22 @@ function closeReaderPane() {
  * through the webview's `window` API. The controls only appear when the
  * window really is undecorated — a browser preview keeps them hidden.
  */
-function initWindowControls() {
+async function initWindowControls() {
   const controls = $('#win-controls');
   if (!controls) return;
   const win = window.__TAURI__?.window;
   const current = win?.getCurrentWindow?.() || win?.getCurrent?.();
   if (!current) return;
+
+  const topbar = $('#topbar');
+  topbar?.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 || event.isPrimary === false) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target || target.closest(
+      'button, a, input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="button"], .searchbox, [data-tauri-drag-region="false"]',
+    )) return;
+    try { Promise.resolve(current.startDragging?.()).catch(() => {}); } catch { /* Window closed during pointer down. */ }
+  });
 
   const syncMaximized = async () => {
     try {
@@ -1437,23 +1464,20 @@ function initWindowControls() {
     }
   };
 
-  current
-    .isDecorated()
-    .then((decorated) => {
-      if (decorated) return;
-      controls.hidden = false;
-      $('#win-min').addEventListener('click', () => current.minimize().catch(() => {}));
-      $('#win-max').addEventListener('click', () => {
-        current.toggleMaximize().catch(() => {});
-      });
-      $('#win-close').addEventListener('click', () => current.close().catch(() => {}));
-      syncMaximized();
-      // Maximize / restore / snap all resize the window: re-read the state.
-      current.onResized?.(() => syncMaximized()).catch(() => {});
-    })
-    .catch(() => {
-      // Not running inside Tauri: nothing to control.
+  try {
+    if (await current.isDecorated()) return;
+    controls.hidden = false;
+    $('#win-min').addEventListener('click', () => current.minimize().catch(() => {}));
+    $('#win-max').addEventListener('click', () => {
+      current.toggleMaximize().catch(() => {});
     });
+    $('#win-close').addEventListener('click', () => current.close().catch(() => {}));
+    await syncMaximized();
+    // Maximize / restore / snap all resize the window: re-read the state.
+    current.onResized?.(() => syncMaximized()).catch(() => {});
+  } catch {
+    // Not running inside Tauri: nothing to control.
+  }
 }
 
 /* ------------------------------------------------------------------ renders */
@@ -3478,7 +3502,15 @@ async function autoTranslateOnOpen(messageId, threadId, request) {
 
 /* -------------------------------------------------------------------- voice */
 
-let voice = { speaking: false, recognition: null, target: null };
+let voice = {
+  speaking: false,
+  recognition: null,
+  target: null,
+  utterance: null,
+  speechKey: null,
+  speechButton: null,
+  speechToken: 0,
+};
 let voicesCache = [];
 
 function initVoice() {
@@ -3497,33 +3529,55 @@ function pickVoice(lang) {
   return voicesCache.find((v) => v.lang.toLowerCase().startsWith(base)) || null;
 }
 
-function speak(text, lang) {
+function speak(text, lang, key = 'default', button = null) {
   if (!window.speechSynthesis) {
     toast('当前浏览器不支持语音朗读', 'error');
     return;
   }
-  window.speechSynthesis.cancel();
   const spoken = String(text || '').slice(0, 6000);
   if (!spoken.trim()) return;
+  if (voice.speaking && voice.speechKey === key) {
+    stopSpeaking();
+    return;
+  }
+  if (voice.speaking) stopSpeaking();
+
   const utter = new SpeechSynthesisUtterance(spoken);
+  const token = ++voice.speechToken;
   const language = lang || state.settings?.voice?.language || 'zh-CN';
   utter.lang = language;
   utter.rate = state.settings?.voice?.rate || 1;
   utter.pitch = state.settings?.voice?.pitch || 1;
   const v = pickVoice(language);
   if (v) utter.voice = v;
-  utter.onend = () => {
+  const finish = () => {
+    if (voice.speechToken !== token) return;
     voice.speaking = false;
+    voice.utterance = null;
+    voice.speechKey = null;
+    voice.speechButton?.classList.remove('on');
+    voice.speechButton = null;
     $('#btn-speak')?.classList.remove('on');
   };
+  utter.onend = finish;
+  utter.onerror = finish;
   voice.speaking = true;
-  $('#btn-speak')?.classList.add('on');
+  voice.utterance = utter;
+  voice.speechKey = key;
+  voice.speechButton = button;
+  button?.classList.add('on');
+  if (button?.id === 'btn-speak') button.classList.add('on');
   window.speechSynthesis.speak(utter);
 }
 
 function stopSpeaking() {
+  voice.speechToken += 1;
   window.speechSynthesis?.cancel();
   voice.speaking = false;
+  voice.utterance = null;
+  voice.speechKey = null;
+  voice.speechButton?.classList.remove('on');
+  voice.speechButton = null;
   $('#btn-speak')?.classList.remove('on');
 }
 
@@ -7198,7 +7252,9 @@ function bindEvents() {
     const message = state.thread?.messages.find((m) => m.id === act.dataset.id);
     if (!message) return;
     if (act.dataset.msgAct === 'translate') translateMessage(message.id);
-    if (act.dataset.msgAct === 'speak') speak(message.text, detectLang(message.text));
+    if (act.dataset.msgAct === 'speak') {
+      speak(message.text, detectLang(message.text), `message:${message.id}`, act);
+    }
     if (act.dataset.msgAct === 'reply') openCompose({ mode: 'reply', thread: state.thread, message });
   });
 
@@ -7286,7 +7342,7 @@ function bindEvents() {
       return;
     }
     const text = state.thread?.messages.map((m) => `${m.from?.name || m.from?.email}：${m.text}`).join('\n\n');
-    speak(text, detectLang(state.thread?.messages.at(-1)?.text || ''));
+    speak(text, detectLang(state.thread?.messages.at(-1)?.text || ''), `thread:${state.activeId}`, $('#btn-speak'));
   });
 
   $('#btn-voice-global').addEventListener('click', () => openSettings('voice'));
@@ -8514,7 +8570,12 @@ async function handleTranslationAction(action) {
 
 async function handleVoiceAction(action) {
   if (action === 'try') {
-    speak('这是一段试听。MailMuse 会用系统语音朗读邮件，支持中英日韩等主流语言。', $('#voice-lang').value);
+    speak(
+      '这是一段试听。MailMuse 会用系统语音朗读邮件，支持中英日韩等主流语言。',
+      $('#voice-lang').value,
+      'voice-test',
+      $('#settings-body [data-voice-action="try"]'),
+    );
     return;
   }
   if (action === 'dictate') {
@@ -8579,4 +8640,8 @@ document.addEventListener('click', (event) => {
 
 /* --------------------------------------------------------------------- go */
 
-init();
+init().catch(async (err) => {
+  console.error('MailMuse initialization failed:', err);
+  try { toast(t('无法加载配置：{value}', { value: err?.message || String(err) }), 'error', 8000); } catch {}
+  await revealMainWindow();
+});
