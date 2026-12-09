@@ -349,8 +349,13 @@ async fn watch(state: Arc<AppState>, account_id: String, stop: Arc<IdleStop>) {
                 // Both phases run under the per-account sync lock, the same
                 // one a manual "立即同步" takes — a poll and a click can never
                 // interleave on one mailbox.
-                let sync_lock = state.sync_lock(&account_id);
-                let _guard = sync_lock.lock().await;
+                let _guard = match sync::acquire_sync_guard(&state, &account_id).await {
+                    Ok(guard) => guard,
+                    Err(_) => return,
+                };
+                if stop.is_cancelled() || state.account_is_removing(&account_id) {
+                    return;
+                }
                 // Phase 1 — download only what is actually new and push the
                 // notification the moment it is persisted.
                 let acc = account.clone();
@@ -362,6 +367,9 @@ async fn watch(state: Arc<AppState>, account_id: String, stop: Arc<IdleStop>) {
                 .await;
                 match fetched {
                     Ok(Ok(delta)) => {
+                        if stop.is_cancelled() || state.account_is_removing(&account_id) {
+                            return;
+                        }
                         // A renewed UIDVALIDITY invalidates the cursor: drop the
                         // local copy and let the next round re-seed it instead
                         // of waiting for mail that will never match.

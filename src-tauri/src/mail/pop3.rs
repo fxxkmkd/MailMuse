@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::{Mutex, OnceLock};
 
 use native_tls::TlsStream;
 
@@ -25,7 +26,117 @@ use crate::model::{Account, Flags};
 trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 
-type Conn = Box<dyn Stream>;
+type RawConn = Box<dyn Stream>;
+
+struct ActiveSocket {
+    account_id: String,
+    id: u64,
+}
+
+impl Drop for ActiveSocket {
+    fn drop(&mut self) {
+        let mut sockets = active_sockets().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(account) = sockets.get_mut(&self.account_id) {
+            account.remove(&self.id);
+            if account.is_empty() {
+                sockets.remove(&self.account_id);
+            }
+        }
+    }
+}
+
+struct Conn {
+    inner: RawConn,
+    _active_socket: ActiveSocket,
+}
+
+impl std::ops::Deref for Conn {
+    type Target = dyn Stream;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.inner
+    }
+}
+
+impl std::ops::DerefMut for Conn {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.inner
+    }
+}
+
+fn cancelled_accounts() -> &'static Mutex<std::collections::HashSet<String>> {
+    static CANCELLED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    CANCELLED.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn active_sockets() -> &'static Mutex<HashMap<String, HashMap<u64, TcpStream>>> {
+    static ACTIVE: OnceLock<Mutex<HashMap<String, HashMap<u64, TcpStream>>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_cancelled(account_id: &str) -> bool {
+    cancelled_accounts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(account_id)
+}
+
+fn track_active_socket(account_id: &str, socket: &TcpStream) -> Result<ActiveSocket, String> {
+    if is_cancelled(account_id) {
+        return Err("邮箱正在移除，已取消当前 POP3 操作".into());
+    }
+    let duplicate = socket
+        .try_clone()
+        .map_err(|e| format!("复制 POP3 取消句柄失败: {e}"))?;
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    active_sockets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(account_id.to_string())
+        .or_default()
+        .insert(id, duplicate);
+    // Close the race where removal begins as the socket enters the registry.
+    if is_cancelled(account_id) {
+        if let Some(socket) = active_sockets()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(account_id)
+            .and_then(|active| active.get(&id))
+        {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    Ok(ActiveSocket {
+        account_id: account_id.to_string(),
+        id,
+    })
+}
+
+/// Interrupt active POP3 reads/writes and reject reconnects while removal is
+/// waiting for the account's in-flight sync to release its lock.
+pub fn cancel_account_sessions(account_id: &str) {
+    cancelled_accounts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(account_id.to_string());
+    if let Some(sockets) = active_sockets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(account_id)
+    {
+        for socket in sockets.values() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+pub fn finish_account_session_cancellation(account_id: &str) {
+    cancelled_accounts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(account_id);
+}
 
 enum Mode {
     Tls,
@@ -71,30 +182,37 @@ fn connect(acc: &Account) -> Result<Conn, String> {
         return Err("该账号没有配置 POP3 服务器地址".into());
     }
     let stream = tcp(acc)?;
+    let active_socket = track_active_socket(&acc.id, &stream)?;
 
-    match mode_for(acc) {
+    let inner: RawConn = match mode_for(acc) {
         Mode::Tls => {
-            let mut conn: Conn = Box::new(tls_stream(acc, stream)?);
+            let mut conn: RawConn = Box::new(tls_stream(acc, stream)?);
             expect_ok(&mut *conn, "POP3 欢迎语")?;
-            Ok(conn)
+            conn
         }
         Mode::Plain => {
-            let mut conn: Conn = Box::new(stream);
+            let mut conn: RawConn = Box::new(stream);
             expect_ok(&mut *conn, "POP3 欢迎语")?;
-            Ok(conn)
+            conn
         }
         Mode::StartTls => {
             let mut plain = stream;
             expect_ok(&mut plain, "POP3 欢迎语")?;
             send(&mut plain, "STLS")?;
             match expect_ok(&mut plain, "POP3 STLS") {
-                Ok(_) => Ok(Box::new(tls_stream(acc, plain)?)),
-                Err(err) => Err(format!(
-                    "{err}。该服务器没有提供 STLS，若它是内网/本机中继，请在账号里把 POP3 设为「不加密」；否则改用 IMAP。"
-                )),
+                Ok(_) => Box::new(tls_stream(acc, plain)?),
+                Err(err) => {
+                    return Err(format!(
+                        "{err}。该服务器没有提供 STLS，若它是内网/本机中继，请在账号里把 POP3 设为「不加密」；否则改用 IMAP。"
+                    ));
+                }
             }
         }
-    }
+    };
+    Ok(Conn {
+        inner,
+        _active_socket: active_socket,
+    })
 }
 
 fn send(conn: &mut dyn Stream, line: &str) -> Result<(), String> {
@@ -575,6 +693,39 @@ mod tests {
     fn explicit_flags_win_over_the_port_convention() {
         assert_eq!(mode_name(mode_for(&account(110, true, false))), "tls");
         assert_eq!(mode_name(mode_for(&account(995, true, true))), "plain");
+    }
+
+    #[test]
+    fn account_removal_closes_pop3_socket_and_blocks_reconnects() {
+        let account_id = format!(
+            "pop3-cancel-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut byte = [0u8; 1];
+            match socket.read(&mut byte) {
+                Ok(0) | Err(_) => true,
+                Ok(_) => false,
+            }
+        });
+
+        let socket = TcpStream::connect(address).unwrap();
+        let active = track_active_socket(&account_id, &socket).unwrap();
+        cancel_account_sessions(&account_id);
+
+        assert!(peer.join().unwrap(), "peer should observe the socket close");
+        assert!(track_active_socket(&account_id, &socket).is_err());
+        drop(active);
+        finish_account_session_cancellation(&account_id);
     }
 
     #[test]

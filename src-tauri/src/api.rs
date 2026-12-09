@@ -324,6 +324,17 @@ pub async fn oauth_start(
         )));
     }
 
+    // Capture the selected policy as soon as this sign-in command begins. A
+    // settings change while binding the port or using the browser applies only
+    // to a later sign-in.
+    let strict_state_validation = state
+        .settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get()
+        .oauth
+        .strict_state_validation;
+
     // Bind first so the real port can go into the redirect URI, which then has
     // to be byte-identical in three places: the authorize request, the token
     // exchange and the listener's own route check. Any drift is
@@ -348,6 +359,7 @@ pub async fn oauth_start(
         request.state.clone(),
         request.verifier.clone(),
         redirect.clone(),
+        strict_state_validation,
     ));
     state.begin_oauth(pending.clone());
     let state_arc = state.inner().clone();
@@ -465,19 +477,12 @@ pub async fn oauth_complete_manual(
         ..
     } = callback;
 
-    let strict_state = state
-        .settings
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get()
-        .oauth
-        .strict_state_validation;
     let state_ok = oauth_state_matches(
         got_state.as_deref(),
         &pending.state,
         code.is_some(),
         error.is_some(),
-        strict_state,
+        pending.strict_state_validation,
     );
     if !state_ok {
         return Err(ApiError::bad(
@@ -730,13 +735,6 @@ async fn run_oauth_callback(
     // Microsoft answers on `/`, Google on `/callback`: the route check is part
     // of the handshake, not a generic "any path with a code" rule.
     let expected_path = redirect_path(&pending.provider);
-    let strict_state = state
-        .settings
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get()
-        .oauth
-        .strict_state_validation;
     // Set when the paste box finished the sign-in: the port is dead weight from
     // that moment, and no timeout message must follow a success.
     let mut finished_elsewhere = false;
@@ -788,7 +786,7 @@ async fn run_oauth_callback(
                         path: expected_path,
                         code_prefix: code_prefix(&provider),
                         state: &expected_state,
-                        strict_state,
+                        strict_state: pending_for_conn.strict_state_validation,
                     };
                     let outcome = handle_callback_connection(
                         stream,
@@ -1641,6 +1639,7 @@ pub async fn delete_account(
     // command socket so it releases the sync lock promptly and cannot reconnect
     // while removal is pending.
     crate::mail::imap::cancel_account_sessions(&id);
+    crate::mail::pop3::cancel_account_sessions(&id);
     crate::mail::ews_push::stop(state.inner(), &id);
     // Serialize deletion with in-flight syncs. Otherwise a sync that captured
     // the account before this command can finish later and put the stale
@@ -1657,6 +1656,7 @@ pub async fn delete_account(
     let removal = accounts::remove(&state, &id);
     state.finish_account_removal(&id);
     crate::mail::imap::finish_account_session_cancellation(&id);
+    crate::mail::pop3::finish_account_session_cancellation(&id);
     removal?;
     let _ = state.events.send(json!({ "type": "inbox_changed" }));
     Ok(json!({ "ok": true }))
@@ -1664,11 +1664,18 @@ pub async fn delete_account(
 
 #[tauri::command]
 pub async fn test_account(state: tauri::State<'_, Arc<AppState>>, id: String) -> ApiResult<Value> {
-    let lock = state.sync_lock(&id);
-    let _guard = lock.lock().await;
+    let _guard = sync::acquire_sync_guard(state.inner(), &id).await?;
     let account = accounts::get(&state, &id)?;
     let transport = account.usable_transport();
-    let outcome = check_account_connection(&state, &account).await;
+    let outcome = if matches!(transport, "ews" | "mapi") {
+        sync::cancel_on_account_removal(&state, &id, async {
+            Ok(check_account_connection(&state, &account).await)
+        })
+        .await?
+    } else {
+        check_account_connection(&state, &account).await
+    };
+    sync::ensure_account_active(&state, &id)?;
     let write_lock = state.account_write_lock(&id);
     let _write_guard = write_lock.lock().await;
     let mut updated = accounts::get(&state, &id)?;
@@ -2206,8 +2213,7 @@ pub async fn set_flags(
     let mut updated: Vec<Message> = Vec::new();
     for (account_id, mut messages) in by_account {
         let account = accounts::get(&state, &account_id)?;
-        let lock = state.sync_lock(&account_id);
-        let _guard = lock.lock().await;
+        let _guard = sync::acquire_sync_guard(&state, &account_id).await?;
 
         for message in messages.iter_mut() {
             if let Some(seen) = body.seen {
@@ -2528,7 +2534,7 @@ fn canonical_role(folder: &str) -> String {
 async fn lock_message_accounts(
     state: &Arc<AppState>,
     ids: &[String],
-) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+) -> ApiResult<Vec<tokio::sync::OwnedMutexGuard<()>>> {
     let account_ids = ids
         .iter()
         .filter_map(|id| {
@@ -2542,9 +2548,9 @@ async fn lock_message_accounts(
         .collect::<std::collections::BTreeSet<_>>();
     let mut guards = Vec::with_capacity(account_ids.len());
     for account_id in account_ids {
-        guards.push(state.sync_lock(&account_id).lock_owned().await);
+        guards.push(sync::acquire_sync_guard(state, &account_id).await?);
     }
-    guards
+    Ok(guards)
 }
 
 async fn commit_move(
@@ -2554,7 +2560,7 @@ async fn commit_move(
 ) -> ApiResult<(usize, usize)> {
     // Acquire account locks in sorted order: multi-account selections cannot
     // deadlock, and a sync cannot later restore the pre-move folder snapshot.
-    let _sync_guards = lock_message_accounts(state, ids).await;
+    let _sync_guards = lock_message_accounts(state, ids).await?;
     let now = crate::util::now_ms();
     let junk = role.eq_ignore_ascii_case("spam");
     let mut moved: Vec<Message> = Vec::with_capacity(ids.len());
@@ -2637,7 +2643,7 @@ pub async fn delete_messages(
         }));
     }
 
-    let _sync_guards = lock_message_accounts(state.inner(), &body.ids).await;
+    let _sync_guards = lock_message_accounts(state.inner(), &body.ids).await?;
 
     // Treat the UI as untrusted input. A conversation may contain messages in
     // several folders, and checking only its last message would allow a
@@ -4520,6 +4526,35 @@ mod callback_tests {
         assert!(!oauth_state_matches(None, "current", false, false, false));
     }
 
+    #[test]
+    fn each_sign_in_keeps_its_captured_state_validation_mode() {
+        use crate::state::PendingOauth;
+
+        let strict = PendingOauth::new(
+            "google",
+            "state",
+            "verifier",
+            "http://localhost:1/callback",
+            true,
+        );
+        let standard = PendingOauth::new(
+            "google",
+            "state",
+            "verifier",
+            "http://localhost:2/callback",
+            false,
+        );
+
+        // Both the listener and paste command receive this same captured value.
+        // A missing state can pass only the sign-in that started in standard mode.
+        for flow in [&strict, &standard] {
+            assert_eq!(
+                oauth_state_matches(None, &flow.state, true, false, flow.strict_state_validation,),
+                !flow.strict_state_validation,
+            );
+        }
+    }
+
     /// A pasted URL is what the browser shows, which is not always the same
     /// string the provider sent: the scheme may be retyped away, and Microsoft's
     /// root redirect has no slash before its query. All of these have to reduce
@@ -4587,8 +4622,13 @@ mod callback_tests {
     #[test]
     fn only_one_path_may_exchange_a_code() {
         use crate::state::{PendingOauth, SignInPath};
-        let pending =
-            PendingOauth::new("google", "state", "verifier", "http://localhost:1/callback");
+        let pending = PendingOauth::new(
+            "google",
+            "state",
+            "verifier",
+            "http://localhost:1/callback",
+            false,
+        );
 
         assert_eq!(pending.owner(), None);
         assert!(pending.claim(SignInPath::Manual));
@@ -4597,7 +4637,13 @@ mod callback_tests {
         assert_eq!(pending.owner(), Some(SignInPath::Manual));
 
         // And the other way round.
-        let other = PendingOauth::new("google", "state", "verifier", "http://localhost:1/callback");
+        let other = PendingOauth::new(
+            "google",
+            "state",
+            "verifier",
+            "http://localhost:1/callback",
+            false,
+        );
         assert!(other.claim(SignInPath::Loopback));
         assert!(!other.claim(SignInPath::Manual));
         assert_eq!(other.owner(), Some(SignInPath::Loopback));
@@ -4609,8 +4655,13 @@ mod callback_tests {
     #[test]
     fn an_old_sign_in_is_reported_as_expired() {
         use crate::state::PendingOauth;
-        let pending =
-            PendingOauth::new("google", "state", "verifier", "http://localhost:1/callback");
+        let pending = PendingOauth::new(
+            "google",
+            "state",
+            "verifier",
+            "http://localhost:1/callback",
+            false,
+        );
         assert!(!pending.expired(CALLBACK_TIMEOUT));
         assert!(pending.expired(Duration::ZERO));
     }

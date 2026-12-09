@@ -69,9 +69,13 @@ pub struct AppState {
     /// OAuth refreshes must merge into the latest row so neither can restore a
     /// stale credential or overwrite settings edited by the user.
     pub account_write_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Accounts being removed. Used to discard notifications from syncs that
-    /// were already in flight when the user requested deletion.
+    /// Accounts being removed. Used to reject new syncs, discard late results,
+    /// and suppress notifications while deletion drains in-flight work.
     removing_accounts: Mutex<HashSet<String>>,
+    /// Watch channel per account so syncs waiting for the per-account lock,
+    /// and async network requests already in flight, can observe removal
+    /// immediately instead of starting or applying stale work afterward.
+    account_removal_signals: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     /// Serializes saving verified password accounts so concurrent adds reuse
     /// the same record for the same provider, address and protocol.
     pub account_setup_lock: tokio::sync::Mutex<()>,
@@ -153,6 +157,9 @@ pub struct PendingOauth {
     /// Byte-identical to the `redirect_uri` in the authorize request; Entra
     /// compares the whole string and rejects any drift.
     pub redirect_uri: String,
+    /// The state-validation policy selected when this sign-in started. Both
+    /// callback paths use this snapshot for the lifetime of this handshake.
+    pub strict_state_validation: bool,
     pub created_at: Instant,
     /// 0 = unclaimed, 1 = loopback, 2 = paste box.
     owner: AtomicU8,
@@ -167,12 +174,14 @@ impl PendingOauth {
         state: impl Into<String>,
         verifier: impl Into<String>,
         redirect_uri: impl Into<String>,
+        strict_state_validation: bool,
     ) -> Self {
         Self {
             provider: provider.into(),
             state: state.into(),
             verifier: verifier.into(),
             redirect_uri: redirect_uri.into(),
+            strict_state_validation,
             created_at: Instant::now(),
             owner: AtomicU8::new(0),
             finish: tokio::sync::Notify::new(),
@@ -298,6 +307,7 @@ impl AppState {
             sync_locks: Mutex::new(HashMap::new()),
             account_write_locks: Mutex::new(HashMap::new()),
             removing_accounts: Mutex::new(HashSet::new()),
+            account_removal_signals: Mutex::new(HashMap::new()),
             account_setup_lock: tokio::sync::Mutex::new(()),
             foreground: std::sync::atomic::AtomicBool::new(true),
             ui_language_english: AtomicBool::new(false),
@@ -619,6 +629,15 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(account_id.to_string());
+        let mut signals = self
+            .account_removal_signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let signal = signals.entry(account_id.to_string()).or_insert_with(|| {
+            let (signal, _receiver) = tokio::sync::watch::channel(false);
+            signal
+        });
+        signal.send_replace(true);
     }
 
     pub fn finish_account_removal(&self, account_id: &str) {
@@ -626,6 +645,31 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(account_id);
+        if let Some(signal) = self
+            .account_removal_signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(account_id)
+        {
+            signal.send_replace(false);
+        }
+    }
+
+    /// Subscribe to account removal. The synchronous removal flag remains the
+    /// source of truth; callers check it after subscribing to close the race
+    /// between checking and receiving the watch notification.
+    pub fn account_removal_receiver(&self, account_id: &str) -> tokio::sync::watch::Receiver<bool> {
+        let mut signals = self
+            .account_removal_signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        signals
+            .entry(account_id.to_string())
+            .or_insert_with(|| {
+                let (signal, _receiver) = tokio::sync::watch::channel(false);
+                signal
+            })
+            .subscribe()
     }
 
     pub fn account_is_removing(&self, account_id: &str) -> bool {

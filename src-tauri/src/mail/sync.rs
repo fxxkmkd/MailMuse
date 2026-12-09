@@ -21,6 +21,7 @@
 //! MAPI is the exception: Outlook's profile hands over a folder copy per call.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 
 use crate::error::{ApiError, ApiResult};
@@ -114,8 +115,14 @@ pub struct SyncReport {
 }
 
 async fn mark_sync_success(state: &AppState, account_id: &str) {
+    if state.account_is_removing(account_id) {
+        return;
+    }
     let write_lock = state.account_write_lock(account_id);
     let _write_guard = write_lock.lock().await;
+    if state.account_is_removing(account_id) {
+        return;
+    }
     let Some(mut account) = state.store.accounts.get(account_id) else {
         return;
     };
@@ -127,6 +134,71 @@ async fn mark_sync_success(state: &AppState, account_id: &str) {
 
 type FetchResult = (Vec<RemoteRow>, u32, String, Option<(u32, u32)>);
 const EWS_PAGE_SIZE: u32 = 50;
+
+fn removal_error() -> ApiError {
+    ApiError::bad("邮箱正在删除，已取消同步")
+}
+
+/// Acquire the account sync lock unless removal begins first. This prevents
+/// queued poll, folder, and manual sync requests from running after deletion
+/// has started and later writing a stale account snapshot back to disk.
+pub async fn acquire_sync_guard(
+    state: &Arc<AppState>,
+    account_id: &str,
+) -> ApiResult<tokio::sync::OwnedMutexGuard<()>> {
+    let mut removal = state.account_removal_receiver(account_id);
+    if state.account_is_removing(account_id) {
+        return Err(removal_error());
+    }
+    let lock = state.sync_lock(account_id);
+    tokio::select! {
+        biased;
+        _ = removal.changed() => Err(removal_error()),
+        guard = lock.lock_owned() => {
+            if state.account_is_removing(account_id) {
+                Err(removal_error())
+            } else {
+                Ok(guard)
+            }
+        }
+    }
+}
+
+/// Race an async network operation against account removal. Dropping the
+/// future aborts in-flight HTTP requests, and the final flag check discards a
+/// response that arrives at the same time as the delete request.
+pub async fn cancel_on_account_removal<T, F>(
+    state: &AppState,
+    account_id: &str,
+    future: F,
+) -> ApiResult<T>
+where
+    F: Future<Output = ApiResult<T>>,
+{
+    let mut removal = state.account_removal_receiver(account_id);
+    if state.account_is_removing(account_id) {
+        return Err(removal_error());
+    }
+    tokio::select! {
+        biased;
+        _ = removal.changed() => Err(removal_error()),
+        result = future => {
+            if state.account_is_removing(account_id) {
+                Err(removal_error())
+            } else {
+                result
+            }
+        }
+    }
+}
+
+pub fn ensure_account_active(state: &AppState, account_id: &str) -> ApiResult<()> {
+    if state.account_is_removing(account_id) {
+        Err(removal_error())
+    } else {
+        Ok(())
+    }
+}
 
 impl SyncReport {
     pub fn new_messages(&self) -> usize {
@@ -155,8 +227,7 @@ pub async fn sync_account(
     // older result would overwrite newer flags. The lock Arc outlives the
     // guard (declared first), which is what makes the borrow checker happy
     // while `state` still moves into the body below.
-    let lock = state.sync_lock(account_id);
-    let _guard = lock.lock().await;
+    let _guard = acquire_sync_guard(&state, account_id).await?;
     sync_account_locked(state, account_id, limit).await
 }
 
@@ -167,6 +238,7 @@ async fn sync_account_locked(
     account_id: &str,
     limit: Option<u32>,
 ) -> ApiResult<SyncReport> {
+    ensure_account_active(&state, account_id)?;
     if !state.vault.is_unlocked() {
         return Err(ApiError::bad("本地保险库已锁定，无法同步邮件"));
     }
@@ -185,11 +257,39 @@ async fn sync_account_locked(
     let cred = if transport == "mapi" {
         imap::Credential::Password(String::new())
     } else {
-        accounts::credential(&state, &account).await?
+        cancel_on_account_removal(&state, account_id, accounts::credential(&state, &account))
+            .await?
     };
 
-    let (remote, total, mailbox, cursor) =
-        fetch_role(&state, &account, &cred, "inbox", limit).await?;
+    let fetched = fetch_role(&state, &account, &cred, "inbox", limit);
+    let (remote, total, mailbox, cursor) = if transport == "ews" {
+        cancel_on_account_removal(&state, account_id, fetched).await?
+    } else {
+        fetched.await?
+    };
+    if transport == "mapi" {
+        if state.account_is_removing(account_id) {
+            // MAPI writes attachment blobs while decoding the Outlook message.
+            // If deletion interrupted the sync before its rows were persisted,
+            // remove unreferenced files by their exact remote identity.
+            let stored_remote_ids = state
+                .store
+                .messages_for_account(account_id)
+                .into_iter()
+                .map(|message| message.remote_id)
+                .collect::<HashSet<_>>();
+            for row in &remote {
+                if let Some(reference) = &row.remote {
+                    if !stored_remote_ids.contains(&reference.id) {
+                        crate::blob::remove(&state.data_dir, &reference.id);
+                    }
+                }
+            }
+            return Err(removal_error());
+        }
+    } else {
+        ensure_account_active(&state, account_id)?;
+    }
     if !state.vault.is_unlocked() {
         return Err(ApiError::bad("同步期间本地保险库已锁定；请解锁后重试"));
     }
@@ -246,8 +346,7 @@ pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResu
     if !state.vault.is_unlocked() {
         return Err(ApiError::bad("本地保险库已锁定，无法同步邮件"));
     }
-    let lock = state.sync_lock(account_id);
-    let _guard = lock.lock().await;
+    let _guard = acquire_sync_guard(&state, account_id).await?;
     let account = accounts::get(&state, account_id)?;
     // POP3 / EWS / MAPI have no UID cursor to advance. Their fetches are still
     // incremental — POP3 diffs `UIDL`, EWS diffs item ids — but they need a
@@ -287,7 +386,9 @@ pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResu
         return sync_account_locked(state, account_id, None).await;
     }
 
-    let cred = accounts::credential(&state, &account).await?;
+    let cred =
+        cancel_on_account_removal(&state, account_id, accounts::credential(&state, &account))
+            .await?;
     let acc = account.clone();
     let credential = cred.clone();
     let delta = tokio::task::spawn_blocking(move || {
@@ -296,6 +397,7 @@ pub async fn sync_incremental(state: Arc<AppState>, account_id: &str) -> ApiResu
     .await
     .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
     .map_err(ApiError::upstream)?;
+    ensure_account_active(&state, account_id)?;
     if !state.vault.is_unlocked() {
         return Err(ApiError::bad("同步期间本地保险库已锁定；请解锁后重试"));
     }
@@ -365,6 +467,7 @@ pub(crate) fn mailbox_was_renewed(
     mailbox: &str,
     remote_validity: u32,
 ) -> ApiResult<bool> {
+    ensure_account_active(state, account_id)?;
     if !state.vault.is_unlocked() {
         return Err(ApiError::bad("同步期间本地保险库已锁定；请解锁后重试"));
     }
@@ -421,13 +524,21 @@ pub async fn refresh_window(
     account_id: &str,
     limit: u32,
 ) -> ApiResult<SyncReport> {
+    ensure_account_active(&state, account_id)?;
     if !state.vault.is_unlocked() {
         return Err(ApiError::bad("本地保险库已锁定，无法同步邮件"));
     }
     let account = accounts::get(&state, account_id)?;
-    let cred = accounts::credential(&state, &account).await?;
-    let (remote, total, mailbox, cursor) =
-        fetch_role(&state, &account, &cred, "inbox", limit).await?;
+    let cred =
+        cancel_on_account_removal(&state, account_id, accounts::credential(&state, &account))
+            .await?;
+    let fetched = fetch_role(&state, &account, &cred, "inbox", limit);
+    let (remote, total, mailbox, cursor) = if account.usable_transport() == "ews" {
+        cancel_on_account_removal(&state, account_id, fetched).await?
+    } else {
+        fetched.await?
+    };
+    ensure_account_active(&state, account_id)?;
     if !state.vault.is_unlocked() {
         return Err(ApiError::bad("同步期间本地保险库已锁定；请解锁后重试"));
     }
@@ -936,8 +1047,9 @@ async fn pull_junk(
     // This worker is detached from the inbox sync and can outlive account
     // deletion. Serialize it with account removal/settings changes, then
     // re-check the tombstone after waiting for the lock.
-    let sync_lock = state.sync_lock(&account.id);
-    let _sync_guard = sync_lock.lock().await;
+    let Ok(_sync_guard) = acquire_sync_guard(state, &account.id).await else {
+        return;
+    };
     if state.account_is_removing(&account.id) || !state.vault.is_unlocked() {
         return;
     }
@@ -945,8 +1057,17 @@ async fn pull_junk(
     if !state.claim_folder_sync(&key, std::time::Duration::from_secs(180)) {
         return;
     }
-    match fetch_role(state, account, cred, "spam", limit).await {
+    let fetched = fetch_role(state, account, cred, "spam", limit);
+    let fetched = if transport == "ews" {
+        cancel_on_account_removal(state, &account.id, fetched).await
+    } else {
+        fetched.await
+    };
+    match fetched {
         Ok((remote, _total, mailbox, cursor)) => {
+            if ensure_account_active(state, &account.id).is_err() {
+                return;
+            }
             if remote.is_empty() {
                 return;
             }
@@ -1012,6 +1133,7 @@ fn spawn_junk(
 /// window even though the list is paged. The front-end calls it when the user
 /// scrolls to the end of a folder.
 pub async fn backfill(state: Arc<AppState>, account_id: &str, folder: &str) -> ApiResult<usize> {
+    ensure_account_active(&state, account_id)?;
     let account = accounts::get(&state, account_id)?;
     if !matches!(account.usable_transport(), "imap" | "pop3" | "ews") {
         return Ok(0);
@@ -1019,15 +1141,22 @@ pub async fn backfill(state: Arc<AppState>, account_id: &str, folder: &str) -> A
     // Backfill writes whole `Message` rows (flags included). Serialise it with
     // the sync pipeline and with `set_flags`, otherwise paging older mail could
     // persist a pre-read snapshot right after the user marked it read.
-    let lock = state.sync_lock(account_id);
-    let _guard = lock.lock().await;
+    let _guard = acquire_sync_guard(&state, account_id).await?;
     if account.usable_transport() == "ews" {
         let role = providers::role_for_folder(folder);
         return backfill_ews(state, &account, &role).await;
     }
     if account.usable_transport() == "pop3" {
-        let cred = accounts::credential(&state, &account).await?;
-        let (remote, _, mailbox, _) = fetch_role(&state, &account, &cred, "inbox", 200).await?;
+        let cred =
+            cancel_on_account_removal(&state, account_id, accounts::credential(&state, &account))
+                .await?;
+        let fetched = fetch_role(&state, &account, &cred, "inbox", 200);
+        let (remote, _, mailbox, _) = if account.usable_transport() == "ews" {
+            cancel_on_account_removal(&state, account_id, fetched).await?
+        } else {
+            fetched.await?
+        };
+        ensure_account_active(&state, account_id)?;
         let fetched = remote.len();
         if fetched > 0 {
             let state_for_persist = state.clone();
@@ -1066,7 +1195,9 @@ pub async fn backfill(state: Arc<AppState>, account_id: &str, folder: &str) -> A
         return Ok(0);
     }
 
-    let cred = accounts::credential(&state, &account).await?;
+    let cred =
+        cancel_on_account_removal(&state, account_id, accounts::credential(&state, &account))
+            .await?;
     let acc = account.clone();
     let wanted = folder.to_string();
     let (rows, mailbox) =
@@ -1074,6 +1205,7 @@ pub async fn backfill(state: Arc<AppState>, account_id: &str, folder: &str) -> A
             .await
             .map_err(|e| ApiError::upstream(format!("IMAP 任务失败: {e}")))?
             .map_err(ApiError::upstream)?;
+    ensure_account_active(&state, account_id)?;
     if rows.is_empty() {
         return Ok(0);
     }
@@ -1111,22 +1243,27 @@ async fn backfill_ews(
     role: &str,
 ) -> ApiResult<usize> {
     let mailbox = ews_mailbox(role).ok_or_else(|| ApiError::bad("不支持同步此 EWS 文件夹"))?;
-    let cred = accounts::credential(&state, account).await?;
+    let cred =
+        cancel_on_account_removal(&state, &account.id, accounts::credential(&state, account))
+            .await?;
     let offset = state
         .store
         .mailbox_cursor(&account.id, mailbox)
         .filter(|c| c.uid_validity == 0)
         .map(|c| c.last_uid)
         .unwrap_or(0);
-    let page = ews::find_items_page(
-        &state.http_ews(),
-        account,
-        &cred,
-        role,
-        EWS_PAGE_SIZE,
-        offset,
-    )
-    .await
+    let page = cancel_on_account_removal(&state, &account.id, async {
+        Ok(ews::find_items_page(
+            &state.http_ews(),
+            account,
+            &cred,
+            role,
+            EWS_PAGE_SIZE,
+            offset,
+        )
+        .await)
+    })
+    .await?
     .map_err(ApiError::upstream)?;
     let known = known_remote_uids_in(&state, &account.id, mailbox);
     let occupied = known_uids_in(&state, &account.id, mailbox);
@@ -1164,7 +1301,11 @@ async fn backfill_ews(
     ids.dedup();
     let mut bodies = HashMap::new();
     for batch in ids.chunks(50) {
-        match ews::get_items(&state.http_ews(), account, &cred, batch).await {
+        let items = cancel_on_account_removal(&state, &account.id, async {
+            Ok(ews::get_items(&state.http_ews(), account, &cred, batch).await)
+        })
+        .await?;
+        match items {
             Ok(items) => {
                 for item in items {
                     bodies.insert(item.item_id.clone(), item);
@@ -1215,6 +1356,7 @@ async fn backfill_ews(
     }
 
     let fetched = rows.len();
+    ensure_account_active(&state, &account.id)?;
     if !rows.is_empty() {
         let state_for_persist = state.clone();
         let account_id = account.id.clone();
@@ -1242,6 +1384,7 @@ pub(crate) async fn ingest_remote(
     mailbox: &str,
     remote: Vec<RemoteRow>,
 ) -> ApiResult<SyncReport> {
+    ensure_account_active(&state, account_id)?;
     if !state.vault.is_unlocked() {
         return Err(ApiError::bad("本地保险库已锁定，无法保存同步结果"));
     }
@@ -1303,6 +1446,7 @@ pub async fn sync_folder(
     account_id: &str,
     folder: &str,
 ) -> ApiResult<Option<SyncReport>> {
+    ensure_account_active(&state, account_id)?;
     if !state.vault.is_unlocked() {
         return Err(ApiError::bad("本地保险库已锁定，无法同步邮件"));
     }
@@ -1323,8 +1467,7 @@ pub async fn sync_folder(
         return Ok(None);
     }
 
-    let lock = state.sync_lock(account_id);
-    let _guard = lock.lock().await;
+    let _guard = acquire_sync_guard(&state, account_id).await?;
 
     let result = sync_folder_locked(state.clone(), account, &folder).await;
     if result.is_err() {
@@ -1339,6 +1482,7 @@ async fn sync_folder_locked(
     account: crate::model::Account,
     folder: &str,
 ) -> ApiResult<SyncReport> {
+    ensure_account_active(&state, &account.id)?;
     if !state.vault.is_unlocked() {
         return Err(ApiError::bad("本地保险库已锁定，无法同步邮件"));
     }
@@ -1349,13 +1493,20 @@ async fn sync_folder_locked(
         .get()
         .sync
         .initial_limit;
-    let cred = accounts::credential(&state, &account).await?;
+    let cred =
+        cancel_on_account_removal(&state, &account.id, accounts::credential(&state, &account))
+            .await?;
     // Same two-phase path as INBOX: `folder` is either a role or a raw/decoded
     // label, and `fetch_window` resolves it against the server's LIST output.
     // Re-opening a folder the user keeps on screen therefore re-reads flags
     // only, instead of re-downloading its whole page every two minutes.
-    let (remote, total, mailbox, cursor) =
-        fetch_role(&state, &account, &cred, folder, limit).await?;
+    let fetched = fetch_role(&state, &account, &cred, folder, limit);
+    let (remote, total, mailbox, cursor) = if account.usable_transport() == "ews" {
+        cancel_on_account_removal(&state, &account.id, fetched).await?
+    } else {
+        fetched.await?
+    };
+    ensure_account_active(&state, &account.id)?;
     if !state.vault.is_unlocked() {
         return Err(ApiError::bad("同步期间本地保险库已锁定；请解锁后重试"));
     }
