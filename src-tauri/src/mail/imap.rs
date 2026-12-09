@@ -44,7 +44,8 @@ const MAX_IMAP_HEADER_BATCH_BYTES: usize = 1024 * 1024;
 const MAX_IMAP_SUMMARY_HEADER_BYTES: usize = 16 * 1024;
 const IMAP_SUMMARY_HEADER_COMMAND_SIZE: usize = 50;
 const MAX_IMAP_SUMMARY_BATCH_BYTES: usize = 8 * 1024 * 1024;
-const OVERSIZED_BODY_NOTICE: &str =
+const IMAP_BODY_CONTINUATION_BYTES: usize = 1024 * 1024;
+pub(crate) const OVERSIZED_BODY_NOTICE: &str =
     "MailMuse did not download this body because it exceeds 48 MiB or the server reported an inconsistent size. / 正文超过 48 MiB 或服务器报告的大小不一致，MailMuse 未下载正文。";
 
 #[derive(Clone)]
@@ -1110,12 +1111,12 @@ fn fetch_sized_headers(
     })
 }
 
-/// Fetch bodies in UID order. RFC822.SIZE avoids asking for known oversized
-/// messages, IMAP partial FETCH bounds a missing or inaccurate size, and the
+/// Fetch bodies in UID order. RFC822.SIZE is a request-size hint only; bounded
+/// partial FETCH reads verify discrepancies against actual bytes, while the
 /// aggregate budget limits memory retained in a single sync result.
 fn fetch_sized_bodies(
     session: &mut Session,
-    metadata: Vec<BodyMetadata>,
+    mut metadata: Vec<BodyMetadata>,
 ) -> Result<BodyFetchResult, String> {
     let mut messages = Vec::new();
     let mut body_bytes = 0usize;
@@ -1130,6 +1131,16 @@ fn fetch_sized_bodies(
             .size
             .is_some_and(|size| size as usize > crate::blob::MAX_BLOB)
         {
+            // Outlook and hosted Exchange servers sometimes return an
+            // inaccurate RFC822.SIZE. Probe exactly one octet beyond the
+            // storage limit instead of trusting the hint and discarding the
+            // body without checking it.
+            let probe = fetch_body_chunk(session, item.uid, crate::blob::MAX_BLOB, 1)?;
+            let Some(probe) = probe else { break };
+            if probe.is_empty() {
+                metadata[index].size = None;
+                continue;
+            }
             let message = match fetch_oversized_stub(session, &item, &mut header_bytes) {
                 Ok(Some(message)) => message,
                 Ok(None) => break,
@@ -1171,6 +1182,7 @@ fn fetch_sized_bodies(
         let fetches = session
             .uid_fetch(uid_set, query)
             .map_err(|e| format!("拉取邮件正文失败: {e}"))?;
+        let mut initial_bodies = Vec::new();
         let mut fetched_messages = Vec::new();
         let mut fetched_bytes = 0usize;
         let mut oversized_position = None;
@@ -1184,15 +1196,25 @@ fn fetch_sized_bodies(
                 incomplete = true;
                 break;
             };
-            let reported_size = item.size.map(|size| size as usize);
-            if body.len() > crate::blob::MAX_BLOB
-                || reported_size.is_some_and(|size| body.len() < size)
-                || (reported_size.is_some_and(|size| body.len() > size)
-                    && body.len() == request_bytes)
-            {
+            initial_bodies.push((position, flags_of(fetch), body.to_vec()));
+        }
+        drop(fetches);
+
+        for (position, flags, body) in initial_bodies {
+            let item = &group[position];
+            let needs_completion_check =
+                body_needs_reconciliation(item.size, body.len(), request_bytes);
+            let body = if body.len() > crate::blob::MAX_BLOB {
+                None
+            } else if needs_completion_check {
+                complete_bounded_body(session, item.uid, &body)?
+            } else {
+                Some(body)
+            };
+            let Some(body) = body else {
                 oversized_position = Some(position);
                 break;
-            }
+            };
             if fetched_bytes.saturating_add(body.len()) > remaining {
                 incomplete = true;
                 break;
@@ -1200,12 +1222,11 @@ fn fetch_sized_bodies(
             fetched_bytes = fetched_bytes.saturating_add(body.len());
             fetched_messages.push(RemoteMessage {
                 uid: item.uid,
-                flags: flags_of(fetch),
-                parsed: mime::parse(body),
+                flags,
+                parsed: mime::parse(&body),
                 body_pending: false,
             });
         }
-        drop(fetches);
 
         body_bytes = body_bytes.saturating_add(fetched_bytes);
         if let Some(last) = fetched_messages.last() {
@@ -1277,7 +1298,77 @@ fn body_group_end(metadata: &[BodyMetadata], start: usize, remaining: usize) -> 
 /// Build an RFC 3501 partial BODY.PEEK item. The origin and octet count are
 /// separated by a period, e.g. `<0.32768>`.
 fn partial_body_peek(section: &str, max_bytes: usize) -> String {
-    format!("BODY.PEEK[{section}]<0.{max_bytes}>")
+    partial_body_peek_at(section, 0, max_bytes)
+}
+
+fn partial_body_peek_at(section: &str, offset: usize, max_bytes: usize) -> String {
+    format!("BODY.PEEK[{section}]<{offset}.{max_bytes}>")
+}
+
+fn body_needs_reconciliation(
+    reported_size: Option<u32>,
+    body_len: usize,
+    requested_bytes: usize,
+) -> bool {
+    reported_size.is_some_and(|size| size as usize != body_len) || body_len == requested_bytes
+}
+
+/// Fetch one bounded section range for a UID. `None` means the server omitted
+/// the requested UID/body section; an empty vector is a valid EOF response.
+fn fetch_body_chunk(
+    session: &mut Session,
+    uid: u32,
+    offset: usize,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let fetches = session
+        .uid_fetch(
+            uid.to_string(),
+            format!("(UID {})", partial_body_peek_at("", offset, max_bytes)),
+        )
+        .map_err(|e| format!("续拉邮件正文失败: {e}"))?;
+    Ok(fetches
+        .iter()
+        .find(|fetch| fetch.uid == Some(uid))
+        .and_then(|fetch| fetch.body())
+        .map(<[u8]>::to_vec))
+}
+
+/// Complete a response when RFC822.SIZE disagrees with the fetched byte
+/// count. The size hint is advisory; continuation reads stop at EOF or one
+/// byte past the existing storage cap.
+fn complete_bounded_body(
+    session: &mut Session,
+    uid: u32,
+    body: &[u8],
+) -> Result<Option<Vec<u8>>, String> {
+    let mut completed = body.to_vec();
+    if completed.len() > crate::blob::MAX_BLOB {
+        return Ok(None);
+    }
+    loop {
+        let remaining = crate::blob::MAX_BLOB + 1 - completed.len();
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let requested = remaining.min(IMAP_BODY_CONTINUATION_BYTES);
+        let Some(chunk) = fetch_body_chunk(session, uid, completed.len(), requested)? else {
+            return Err(format!("UID {uid} 的续拉响应缺少正文"));
+        };
+        if chunk.len() > requested {
+            return Err(format!("UID {uid} 的续拉正文超过请求长度"));
+        }
+        if chunk.is_empty() {
+            return Ok(Some(completed));
+        }
+        completed.extend_from_slice(&chunk);
+        if completed.len() > crate::blob::MAX_BLOB {
+            return Ok(None);
+        }
+        if chunk.len() < requested {
+            return Ok(Some(completed));
+        }
+    }
 }
 
 fn fetch_oversized_stub(
@@ -1320,7 +1411,9 @@ fn oversized_message_from_header(
 ) -> RemoteMessage {
     let mut parsed = mime::parse(header);
     parsed.raw = None;
-    parsed.size = size.unwrap_or((crate::blob::MAX_BLOB + 1) as u32) as u64;
+    parsed.size = size
+        .filter(|size| *size as usize > crate::blob::MAX_BLOB)
+        .unwrap_or((crate::blob::MAX_BLOB + 1) as u32) as u64;
     parsed.text = OVERSIZED_BODY_NOTICE.to_string();
     parsed.html = None;
     parsed.attachments.clear();
@@ -2170,7 +2263,7 @@ mod tests {
     fn oversized_imap_message_keeps_bounded_headers_and_discloses_missing_body() {
         let message = oversized_message_from_header(
             9,
-            Some((crate::blob::MAX_BLOB + 1) as u32),
+            Some(12),
             Flags::default(),
             b"From: sender@example.com\r\nSubject: Large report\r\n\r\n",
         );
@@ -2202,9 +2295,21 @@ mod tests {
     fn partial_body_peek_uses_rfc3501_dot_separator() {
         assert_eq!(partial_body_peek("", 32 * 1024), "BODY.PEEK[]<0.32768>");
         assert_eq!(
+            partial_body_peek_at("", crate::blob::MAX_BLOB, 1),
+            format!("BODY.PEEK[]<{}.1>", crate::blob::MAX_BLOB)
+        );
+        assert_eq!(
             partial_body_peek("HEADER", MAX_IMAP_HEADER_BYTES),
             "BODY.PEEK[HEADER]<0.32768>"
         );
+    }
+
+    #[test]
+    fn inconsistent_server_sizes_are_reconciled_instead_of_discarding_the_body() {
+        assert!(body_needs_reconciliation(Some(200), 180, 201));
+        assert!(body_needs_reconciliation(Some(180), 181, 201));
+        assert!(!body_needs_reconciliation(Some(180), 180, 201));
+        assert!(body_needs_reconciliation(None, 201, 201));
     }
 
     #[test]

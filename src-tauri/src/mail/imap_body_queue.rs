@@ -32,7 +32,17 @@ pub fn ensure_account(state: &Arc<AppState>, account_id: &str) {
     let Some(account) = state.store.accounts.get(account_id) else {
         return;
     };
-    if account.usable_transport() != "imap" || !has_pending(state, account_id) {
+    if account.usable_transport() != "imap" {
+        return;
+    }
+    let has_pending_rows = has_pending(state, account_id);
+    let has_unchecked_legacy_stub = has_legacy_oversize_stub(state, account_id)
+        && !state
+            .imap_legacy_body_rechecks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(account_id);
+    if !has_pending_rows && !has_unchecked_legacy_stub {
         return;
     }
 
@@ -75,7 +85,13 @@ pub fn ensure_account(state: &Arc<AppState>, account_id: &str) {
 
         // Close the small race where a sync persisted a pending row while this
         // worker was finishing and its enqueue observed the active marker.
-        if has_pending(&state, &account_id)
+        if (has_pending(&state, &account_id)
+            || (has_legacy_oversize_stub(&state, &account_id)
+                && !state
+                    .imap_legacy_body_rechecks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&account_id)))
             && !state.account_is_removing(&account_id)
             && state.vault.is_unlocked()
         {
@@ -95,6 +111,42 @@ fn has_pending(state: &AppState, account_id: &str) -> bool {
         found |= message.account_id == account_id && message.imap_body_pending;
     });
     found
+}
+
+fn has_legacy_oversize_stub(state: &AppState, account_id: &str) -> bool {
+    let mut found = false;
+    state.store.messages.for_each(|message| {
+        found |= message.account_id == account_id
+            && !message.imap_body_pending
+            && message.text == imap::OVERSIZED_BODY_NOTICE;
+    });
+    found
+}
+
+fn requeue_legacy_oversize_stubs(state: &AppState, account_id: &str) -> ApiResult<()> {
+    let mut candidates = Vec::new();
+    state.store.messages.for_each(|message| {
+        if message.account_id == account_id
+            && !message.imap_body_pending
+            && message.text == imap::OVERSIZED_BODY_NOTICE
+        {
+            candidates.push(message.clone());
+        }
+    });
+    for mut message in candidates {
+        message.imap_body_pending = true;
+        state
+            .store
+            .messages
+            .put(message)
+            .map_err(|error| ApiError::internal(format!("重试邮件正文记录失败: {error}")))?;
+    }
+    state
+        .imap_legacy_body_rechecks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(account_id.to_string());
+    Ok(())
 }
 
 fn same_imap_connection(before: &crate::model::Account, current: &crate::model::Account) -> bool {
@@ -134,6 +186,14 @@ async fn process_next_batch(state: &Arc<AppState>, account_id: &str) -> ApiResul
     };
     if !state.vault.is_unlocked() || state.account_is_removing(account_id) {
         return Ok(false);
+    }
+    let needs_legacy_recheck = !state
+        .imap_legacy_body_rechecks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(account_id);
+    if needs_legacy_recheck {
+        requeue_legacy_oversize_stubs(state, account_id)?;
     }
     let account = accounts::get(state, account_id)?;
     if account.usable_transport() != "imap" {

@@ -47,6 +47,9 @@ pub struct AppState {
     /// Accounts with an IMAP body-enrichment worker queued or running. Pending
     /// rows are durable in the store and are requeued on startup.
     pub imap_body_accounts: Mutex<HashSet<String>>,
+    /// Accounts whose pre-fix oversized-message stubs have been retried during
+    /// this process lifetime.
+    pub imap_legacy_body_rechecks: Mutex<HashSet<String>>,
     /// Global cap on concurrent background MIME downloads across accounts.
     pub imap_body_permits: Arc<tokio::sync::Semaphore>,
     /// EWS streaming watchers, one per account, holding the cancel signal.
@@ -307,6 +310,7 @@ impl AppState {
             idle_accounts: Mutex::new(HashSet::new()),
             idle_stops: Mutex::new(HashMap::new()),
             imap_body_accounts: Mutex::new(HashSet::new()),
+            imap_legacy_body_rechecks: Mutex::new(HashSet::new()),
             imap_body_permits: Arc::new(tokio::sync::Semaphore::new(3)),
             ews_push: Mutex::new(HashMap::new()),
             streaming_live: Mutex::new(HashSet::new()),
