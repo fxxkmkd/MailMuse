@@ -1590,6 +1590,11 @@ pub async fn delete_account(
     // The IMAP watcher blocks in a socket read while it is idle. Signal it
     // before waiting for any in-flight sync so account deletion is immediate.
     crate::mail::idle::stop(state.inner(), &id);
+    // A sync can be inside a streaming IMAP FETCH, where a per-read socket
+    // timeout does not bound total command time. Close that account's active
+    // command socket so it releases the sync lock promptly and cannot reconnect
+    // while removal is pending.
+    crate::mail::imap::cancel_account_sessions(&id);
     crate::mail::ews_push::stop(state.inner(), &id);
     // Serialize deletion with in-flight syncs. Otherwise a sync that captured
     // the account before this command can finish later and put the stale
@@ -1605,6 +1610,7 @@ pub async fn delete_account(
     state.moves.clear(&id);
     let removal = accounts::remove(&state, &id);
     state.finish_account_removal(&id);
+    crate::mail::imap::finish_account_session_cancellation(&id);
     removal?;
     let _ = state.events.send(json!({ "type": "inbox_changed" }));
     Ok(json!({ "ok": true }))

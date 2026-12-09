@@ -26,6 +26,8 @@ use imap::types::Flag;
 use imap_proto::types::UidSetMember;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -87,10 +89,107 @@ const POOL_PER_ACCOUNT: usize = 2;
 
 struct Pooled {
     session: Session,
+    shutdown: TcpStream,
     born: Instant,
     used: Instant,
     /// The RFC 2971 `ID` command was already sent on this session.
     id_sent: bool,
+}
+
+fn cancelled_accounts() -> &'static Mutex<std::collections::HashSet<String>> {
+    static CANCELLED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    CANCELLED.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn active_sockets() -> &'static Mutex<HashMap<String, HashMap<u64, TcpStream>>> {
+    static ACTIVE: OnceLock<Mutex<HashMap<String, HashMap<u64, TcpStream>>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_active_socket_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+struct ActiveSocket {
+    account_id: String,
+    id: u64,
+}
+
+impl Drop for ActiveSocket {
+    fn drop(&mut self) {
+        let mut sockets = active_sockets().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(account) = sockets.get_mut(&self.account_id) {
+            account.remove(&self.id);
+            if account.is_empty() {
+                sockets.remove(&self.account_id);
+            }
+        }
+    }
+}
+
+fn track_active_socket(account_id: &str, socket: &TcpStream) -> Result<ActiveSocket, String> {
+    if is_cancelled(account_id) {
+        return Err("邮箱正在移除，已取消当前 IMAP 操作".into());
+    }
+    let duplicate = socket
+        .try_clone()
+        .map_err(|e| format!("复制 IMAP 取消句柄失败: {e}"))?;
+    let id = next_active_socket_id();
+    active_sockets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(account_id.to_string())
+        .or_default()
+        .insert(id, duplicate);
+    // Close the race where deletion began while the socket was being added.
+    if is_cancelled(account_id) {
+        if let Some(socket) = active_sockets()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(account_id)
+            .and_then(|active| active.get(&id))
+        {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    Ok(ActiveSocket {
+        account_id: account_id.to_string(),
+        id,
+    })
+}
+
+fn is_cancelled(account_id: &str) -> bool {
+    cancelled_accounts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(account_id)
+}
+
+/// Abort all active IMAP commands for an account and prevent those commands
+/// from reconnecting while its removal waits for the per-account sync lock.
+pub fn cancel_account_sessions(account_id: &str) {
+    cancelled_accounts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(account_id.to_string());
+    if let Some(sockets) = active_sockets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(account_id)
+    {
+        for socket in sockets.values() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// Clear the transient removal marker after the account has been deleted.
+pub fn finish_account_session_cancellation(account_id: &str) {
+    cancelled_accounts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(account_id);
 }
 
 fn pool() -> &'static Mutex<HashMap<String, Vec<Pooled>>> {
@@ -152,13 +251,18 @@ pub(crate) fn with_session<T>(
     cred: &Credential,
     mut body: impl FnMut(&mut Session) -> Result<T, String>,
 ) -> Result<T, String> {
+    if is_cancelled(&acc.id) {
+        return Err("邮箱正在移除，已取消当前 IMAP 操作".into());
+    }
     let mut reused = true;
     let mut entry = match take_pooled(&acc.id) {
         Some(entry) => entry,
         None => {
             reused = false;
+            let (session, shutdown) = open_with_shutdown(acc, cred)?;
             Pooled {
-                session: open(acc, cred)?,
+                session,
+                shutdown,
                 born: Instant::now(),
                 used: Instant::now(),
                 id_sent: false,
@@ -166,18 +270,24 @@ pub(crate) fn with_session<T>(
         }
     };
     loop {
+        if is_cancelled(&acc.id) {
+            return Err("邮箱正在移除，已取消当前 IMAP 操作".into());
+        }
         if !entry.id_sent {
             send_id(&mut entry.session);
             entry.id_sent = true;
         }
-        match body(&mut entry.session) {
+        let active = track_active_socket(&acc.id, &entry.shutdown)?;
+        let outcome = body(&mut entry.session);
+        drop(active);
+        match outcome {
             Ok(value) => {
                 entry.used = Instant::now();
                 give_back(&acc.id, entry);
                 return Ok(value);
             }
             Err(err) => {
-                if !reused {
+                if !reused || is_cancelled(&acc.id) {
                     return Err(err);
                 }
                 crate::trace::log(&format!(
@@ -186,8 +296,10 @@ pub(crate) fn with_session<T>(
                 ));
                 drop(entry);
                 reused = false;
+                let (session, shutdown) = open_with_shutdown(acc, cred)?;
                 entry = Pooled {
-                    session: open(acc, cred)?,
+                    session,
+                    shutdown,
                     born: Instant::now(),
                     used: Instant::now(),
                     id_sent: false,
@@ -223,12 +335,6 @@ fn probe_mode(_insecure: bool, stream: &mut std::net::TcpStream) -> Mode {
         // the safer default either way.
         Err(_) => Mode::StartTls,
     }
-}
-
-/// Dial (through the proxy when one is published), negotiate encryption, and
-/// return an unauthenticated client with the greeting consumed.
-fn connect(acc: &Account) -> Result<imap::Client<imap::Connection>, String> {
-    connect_inner(acc).map(|(client, _)| client)
 }
 
 fn require_starttls(host: &str, has_starttls: bool) -> Result<(), String> {
@@ -384,14 +490,14 @@ fn imap_exchange(
     }
 }
 
-pub(crate) fn open(acc: &Account, cred: &Credential) -> Result<Session, String> {
+fn open_with_shutdown(acc: &Account, cred: &Credential) -> Result<(Session, TcpStream), String> {
     let user = auth_username(
         &acc.email,
         &acc.username,
         matches!(cred, Credential::OAuth(_)),
     )
     .to_string();
-    let client = connect(acc)?;
+    let (client, shutdown) = connect_inner(acc)?;
 
     let session = match cred {
         Credential::Password(password) => client
@@ -408,7 +514,7 @@ pub(crate) fn open(acc: &Account, cred: &Credential) -> Result<Session, String> 
             .map_err(|(e, _)| format_xoauth2_error(&e))?,
     };
 
-    Ok(session)
+    Ok((session, shutdown))
 }
 
 /// Open an authenticated session together with a socket clone that can abort
@@ -1242,7 +1348,8 @@ fn visible_folders(entries: Vec<FolderEntry>) -> Vec<FolderRow> {
 }
 
 pub fn test(acc: &Account, cred: &Credential) -> Result<Vec<String>, String> {
-    let mut session = open(acc, cred)?;
+    let (mut session, shutdown) = open_with_shutdown(acc, cred)?;
+    let _active = track_active_socket(&acc.id, &shutdown)?;
     send_id(&mut session);
     let result = test_inbox(&mut session);
     let _ = session.logout();
@@ -1967,6 +2074,27 @@ mod tests {
             partial_body_peek("HEADER", MAX_IMAP_HEADER_BYTES),
             "BODY.PEEK[HEADER]<0.32768>"
         );
+    }
+
+    #[test]
+    fn account_removal_cancels_active_imap_socket_and_blocks_new_commands() {
+        let account_id = format!("remove-test-{}", next_active_socket_id());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut remote = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (local, _) = listener.accept().unwrap();
+        local
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+
+        let active = track_active_socket(&account_id, &local).unwrap();
+        cancel_account_sessions(&account_id);
+        let mut byte = [0u8; 1];
+        assert_eq!(remote.read(&mut byte).unwrap(), 0);
+        assert!(track_active_socket(&account_id, &local).is_err());
+        drop(active);
+        finish_account_session_cancellation(&account_id);
+        assert!(track_active_socket(&account_id, &local).is_ok());
+        forget(&account_id);
     }
 
     /// RFC 6154: an attribute-marked folder wins over its display name, so a
