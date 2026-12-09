@@ -1,3 +1,5 @@
+import { extraMessages } from './i18n-extra.js';
+
 export const languages = {
   'zh-CN': '简体中文',
   'zh-TW': '繁體中文',
@@ -84,6 +86,7 @@ const messages = {
   '返回列表': ['返回清單', 'Back to list', '一覧に戻る', '목록으로 돌아가기', 'Retour à la liste', 'Zurück zur Liste', 'Volver a la lista'],
   '全部标为已读': ['全部標示為已讀', 'Mark all as read', 'すべて既読にする', '모두 읽음으로 표시', 'Tout marquer comme lu', 'Alle als gelesen markieren', 'Marcar todo como leído'],
   '未配置模型 · 去设置': ['尚未設定模型 · 前往設定', 'No model configured · Settings', 'モデル未設定 · 設定', '모델 미설정 · 설정', 'Aucun modèle configuré · Paramètres', 'Kein Modell eingerichtet · Einstellungen', 'Ningún modelo configurado · Configuración'],
+  '正在后台下载邮件正文…': ['正在後台下載郵件正文…', 'Downloading email text in the background...', 'バックグラウンドで電子メールのテキストをダウンロードしています...', '백그라운드에서 이메일 텍스트를 다운로드하는 중...', "Téléchargement du texte de l'e-mail en arrière-plan...", 'E-Mail-Text wird im Hintergrund heruntergeladen...', 'Descargando texto de correo electrónico en segundo plano...'],
   '实时推送已连接': ['即時推播已連線', 'Live sync connected', 'リアルタイム同期に接続済み', '실시간 동기화 연결됨', 'Synchronisation en direct connectée', 'Live-Synchronisierung verbunden', 'Sincronización en directo conectada'],
   '模型检索': ['模型檢索', 'AI search', 'AI 検索', 'AI 검색', 'Recherche IA', 'KI-Suche', 'Búsqueda con IA'],
   '{n} 个会话': ['{n} 個對話', 'Conversations: {n}', '会話 {n} 件', '대화 {n}개', 'Conversations : {n}', 'Unterhaltungen: {n}', 'Conversaciones: {n}'],
@@ -111,7 +114,7 @@ const messages = {
   '回复全部': ['全部回覆', 'Reply all', '全員に返信', '전체 답장', 'Répondre à tous', 'Allen antworten', 'Responder a todos'],
   '转发': ['轉寄', 'Forward', '転送', '전달', 'Transférer', 'Weiterleiten', 'Reenviar'],
   '发送': ['傳送', 'Send', '送信', '보내기', 'Envoyer', 'Senden', 'Enviar'],
-  '收件人': ['收件人', 'To', '宛先', '받는 사람', 'À', 'An', 'Para'],
+  '收件人': ['收件者', 'To', '宛先', '받는 사람', 'À', 'An', 'Para'],
   '主题（可选）': ['主旨（選填）', 'Subject (optional)', '件名（任意）', '제목(선택)', 'Objet (facultatif)', 'Betreff (optional)', 'Asunto (opcional)'],
   '关闭': ['關閉', 'Close', '閉じる', '닫기', 'Fermer', 'Schließen', 'Cerrar'],
   '取消': ['取消', 'Cancel', 'キャンセル', '취소', 'Annuler', 'Abbrechen', 'Cancelar'],
@@ -144,25 +147,206 @@ export function setLanguage(value) {
 
 export function t(source, values) {
   const index = Object.keys(languages).indexOf(language) - 1;
-  const message = (Object.hasOwn(messages, source) && messages[source][index]) || source;
+  const translations = Object.hasOwn(messages, source)
+    ? messages[source]
+    : Object.hasOwn(extraMessages, source) ? extraMessages[source] : undefined;
+  const message = translations?.[index] || source;
   return values ? message.replace(/\{(\w+)\}/g, (match, key) => values[key] ?? match) : message;
 }
 
+const catalog = { ...extraMessages, ...messages };
+const reverseMessages = new Map();
+const messageTemplates = [];
+for (const [source, translations] of Object.entries(catalog)) {
+  for (const [index, translated] of translations.entries()) {
+    if (translated && translated !== source && !reverseMessages.has(translated)) {
+      reverseMessages.set(translated, source);
+    }
+  }
+  if (/\{\w+\}/.test(source) && !/[\r\n<>`]/.test(source)) {
+    messageTemplates.push({ source, translations });
+  }
+}
+messageTemplates.sort((a, b) => b.source.length - a.source.length);
+
+function matchTemplate(template, text) {
+  const names = [];
+  let cursor = 0;
+  let expression = '^';
+  for (const token of template.matchAll(/\{(\w+)\}/g)) {
+    expression += template.slice(cursor, token.index).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    expression += '([\\s\\S]*?)';
+    names.push(token[1]);
+    cursor = token.index + token[0].length;
+  }
+  expression += template.slice(cursor).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$';
+  const match = new RegExp(expression).exec(text);
+  return match ? { names, values: match.slice(1) } : null;
+}
+
+function fillTemplate(template, names, values) {
+  const queues = new Map();
+  names.forEach((name, index) => {
+    if (!queues.has(name)) queues.set(name, []);
+    queues.get(name).push(values[index]);
+  });
+  return template.replace(/\{(\w+)\}/g, (placeholder, name) => {
+    const queue = queues.get(name);
+    return queue?.length ? queue.shift() : placeholder;
+  });
+}
+
+function localizeUiText(source) {
+  if (Object.hasOwn(catalog, source)) return { text: t(source), matched: true };
+  const canonical = reverseMessages.get(source);
+  if (canonical) return { text: t(canonical), matched: true };
+
+  const localeIndex = Object.keys(languages).indexOf(language) - 1;
+  for (const { source: pattern, translations } of messageTemplates) {
+    const localeOrder = [
+      ...(localeIndex >= 0 ? [localeIndex] : []),
+      ...translations.map((_, index) => index).filter((index) => index !== localeIndex),
+      -1,
+    ];
+    for (const index of localeOrder) {
+      const inputTemplate = index < 0 ? pattern : translations[index];
+      if (!inputTemplate) continue;
+      const match = matchTemplate(inputTemplate, source);
+      if (!match) continue;
+      const targetTemplate = localeIndex < 0 ? pattern : translations[localeIndex] || pattern;
+      return { text: fillTemplate(targetTemplate, match.names, match.values), matched: true };
+    }
+  }
+  return { text: source, matched: false };
+}
+
+export function translateUiText(source) {
+  return localizeUiText(source).text;
+}
+
 export function bindStaticLabels(root) {
-  const labels = [];
-  const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const source = node.data.trim();
-    if (Object.hasOwn(messages, source)) {
-      const original = node.data;
-      labels.push(() => { node.data = original.replace(source, t(source)); });
+  const document = root.ownerDocument || root;
+  const textLabels = new Map();
+  const attributeLabels = new Map();
+  const skippedText = [
+    'script', 'style', 'textarea', 'input', 'iframe',
+    '.email-text:not(.body-pending)', '.email-frame', '.preview:not(.body-pending)', '.subject', '.sender', '.row-account',
+    '.contact-name', '.contact-email', '.contact-note', '.thread-labels .tag',
+    '[contenteditable="true"]', '#ai-answer', '.ai-output', '.model-output',
+  ].join(',');
+  const skippedAttributes = [
+    'script', 'style', 'iframe', '.email-text:not(.body-pending)', '.email-frame',
+    '.preview:not(.body-pending)', '.subject', '.sender', '.row-account',
+    '.contact-name', '.contact-email', '.contact-note', '.thread-labels .tag',
+    '[contenteditable="true"]', '#ai-answer', '.ai-output', '.model-output',
+  ].join(',');
+  const translatableAttributes = ['title', 'aria-label', 'placeholder', 'data-placeholder', 'alt'];
+  const attributeSelector = translatableAttributes.map((name) => `[${name}]`).join(',');
+
+  const translateTextNode = (node) => {
+    if (!node.isConnected || node.parentElement?.closest(skippedText)) {
+      textLabels.delete(node);
+      return;
     }
-  }
-  for (const node of root.querySelectorAll('[title], [aria-label], [placeholder]')) {
-    for (const attr of ['title', 'aria-label', 'placeholder']) {
-      const source = node.getAttribute(attr);
-      if (Object.hasOwn(messages, source)) labels.push(() => node.setAttribute(attr, t(source)));
+    let entry = textLabels.get(node);
+    if (entry && node.data !== entry.rendered) entry.source = node.data;
+    const source = entry?.source ?? node.data;
+    const localized = localizeUiText(source);
+    if (!localized.matched) {
+      textLabels.delete(node);
+      return;
     }
-  }
-  return () => labels.forEach((update) => update());
+    if (!entry) {
+      entry = { source, rendered: node.data };
+      textLabels.set(node, entry);
+    }
+    entry.rendered = localized.text;
+    if (node.data !== localized.text) node.data = localized.text;
+  };
+
+  const translateAttributes = (element) => {
+    if (!element.isConnected || element.closest(skippedAttributes)) {
+      attributeLabels.delete(element);
+      return;
+    }
+    let entries = attributeLabels.get(element);
+    for (const name of translatableAttributes) {
+      const value = element.getAttribute(name);
+      if (value === null) {
+        entries?.delete(name);
+        continue;
+      }
+      let entry = entries?.get(name);
+      if (entry && value !== entry.rendered) entry.source = value;
+      const source = entry?.source ?? value;
+      const localized = localizeUiText(source);
+      if (!localized.matched) {
+        entries?.delete(name);
+        continue;
+      }
+      if (!entries) {
+        entries = new Map();
+        attributeLabels.set(element, entries);
+      }
+      if (!entry) {
+        entry = { source, rendered: value };
+        entries.set(name, entry);
+      }
+      entry.rendered = localized.text;
+      if (value !== localized.text) element.setAttribute(name, localized.text);
+    }
+    if (entries && !entries.size) attributeLabels.delete(element);
+  };
+
+  const scan = (node) => {
+    if (node.nodeType === 3) {
+      translateTextNode(node);
+      return;
+    }
+    if (node.nodeType !== 1 && node !== root) return;
+    if (node.nodeType === 1) translateAttributes(node);
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    for (let text = walker.nextNode(); text; text = walker.nextNode()) translateTextNode(text);
+    if (node.querySelectorAll) {
+      for (const element of node.querySelectorAll(attributeSelector)) {
+        translateAttributes(element);
+      }
+    }
+  };
+
+  scan(root);
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.type === 'childList') {
+        for (const node of record.addedNodes) scan(node);
+        for (const node of record.removedNodes) {
+          if (node.nodeType === 3) textLabels.delete(node);
+          else if (node.nodeType === 1) {
+            const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+            for (let text = walker.nextNode(); text; text = walker.nextNode()) textLabels.delete(text);
+            attributeLabels.delete(node);
+            for (const element of node.querySelectorAll?.(attributeSelector) || []) {
+              attributeLabels.delete(element);
+            }
+          }
+        }
+      } else if (record.type === 'characterData') {
+        translateTextNode(record.target);
+      } else if (record.type === 'attributes') {
+        translateAttributes(record.target);
+      }
+    }
+  });
+  observer.observe(root, {
+    subtree: true,
+    childList: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: translatableAttributes,
+  });
+
+  return () => {
+    for (const node of textLabels.keys()) translateTextNode(node);
+    for (const element of attributeLabels.keys()) translateAttributes(element);
+  };
 }

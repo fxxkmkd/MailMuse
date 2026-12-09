@@ -14,6 +14,8 @@ import { replyRecipients } from './reply.js';
 import { reservedShortcut, shortcutBindings, shortcutConflict, shortcutKey, shortcuts } from './shortcuts.js';
 import { zipFiles } from './zip.js';
 
+const uiText = (source, values) => t(source, values);
+
 const TAU = window.__TAURI__;
 const isTauri = Boolean(runtime.tauri);
 
@@ -87,10 +89,10 @@ function relativeTime(iso) {
   if (!iso) return '';
   const diff = Date.now() - new Date(iso).getTime();
   const mins = Math.round(diff / 60000);
-  if (mins < 1) return '刚刚';
-  if (mins < 60) return `${mins} 分钟前`;
+  if (mins < 1) return t('刚刚');
+  if (mins < 60) return t('{value} 分钟前', { value: mins });
   const hours = Math.round(mins / 60);
-  if (hours < 24) return `${hours} 小时前`;
+  if (hours < 24) return t('{value} 小时前', { value: hours });
   return fmtDate(iso);
 }
 
@@ -676,7 +678,7 @@ async function init() {
   try {
     bootstrapData = await boot();
   } catch (err) {
-    toast(`无法加载配置：${err.message}`, 'error', 6000);
+    toast(t('无法加载配置：{value}', { value: err.message }), 'error', 6000);
     return;
   }
 
@@ -783,58 +785,63 @@ function showVaultGate(vault, { chooseLanguage = false } = {}) {
   const warning = $('#vault-warning');
   const help = $('#vault-level-help');
 
-  const copy = (english) => english ? {
-    languageTitle: 'Choose your language',
-    languageDescription: 'Select a language to continue to local data protection.',
-    chooseLevel: 'Select a security level',
-    setupTitle: 'Protect local mail before you begin',
-    setupDescription: 'MailMuse encrypts locally stored mail, account credentials, drafts, and attachments. Choose a security level; existing data is migrated in place during setup.',
-    unlockTitle: 'Unlock local mail data',
-    invalidDescription: 'The vault configuration is not recognized. Your original data files are still present. Restore a matching vault.json backup.',
-    credentialDescription: 'The operating system credential store could not provide the MailMuse device key. Check the current OS user’s keychain or credential manager and try again.',
-    lockedDescription: 'This data folder is protected by a master password. Unlocking keeps mail data available for this app session.',
-    level: 'Security level',
-    convenient: 'Convenient · Auto-unlock with the OS credential store',
-    portable: 'Portable · Master-password encryption; move the data folder between devices',
-    strict: 'Strict · Master password; auto-lock after 5 minutes idle',
-    password: 'Master password',
-    confirm: 'Confirm master password',
-    set: 'Set up and encrypt',
-    unlock: 'Unlock',
-    warning: 'MailMuse cannot reset a Portable or Strict master password. If you forget it and have no backup, the data cannot be recovered.',
-    strictHelp: 'The data key is protected by an Argon2id master password. MailMuse locks after 5 minutes of inactivity and pauses background sync.',
-    portableHelp: 'The data key is protected by an Argon2id master password. Use that password to open the encrypted data folder on another device.',
-    convenientHelp: 'The OS credential store unlocks automatically and supports background mail sync. The key is tied to this OS user account.',
-    passwordShort: 'The master password must be at least 12 characters.',
-    passwordMismatch: 'The passwords do not match.',
-    encrypting: 'Encrypting local data…',
-    unlocking: 'Unlocking…',
-  } : {
-    languageTitle: '先选择界面语言 / Choose your language',
-    languageDescription: '请选择中文或 English，再设置本地邮件数据的安全等级。',
-    chooseLevel: '请选择安全等级',
-    setupTitle: '先加密，再开始使用',
-    setupDescription: 'MailMuse 会加密保存在本机的邮件、账号凭据、草稿和附件。请选择安全等级；旧数据会在初始化时就地迁移。',
-    unlockTitle: '解锁本地邮件数据',
-    invalidDescription: '保险库配置无法识别。原始数据文件仍保留，请恢复匹配的 vault.json 备份。',
-    credentialDescription: '系统凭据库目前无法提供 MailMuse 的设备密钥。请检查当前操作系统账户的钥匙串/凭据管理器后重试。',
-    lockedDescription: '此数据目录使用主密码保护。输入主密码后，邮件数据会在本次应用运行期间解锁。',
-    level: '安全等级',
-    convenient: '便捷 · 使用系统凭据库自动解锁',
-    portable: '便携 · 主密码加密，可迁移数据目录',
-    strict: '严格 · 主密码、5 分钟空闲自动锁定',
-    password: '主密码',
-    confirm: '确认主密码',
-    set: '设置并加密',
-    unlock: '解锁',
-    warning: '便携/严格等级无法通过 MailMuse 重置主密码。忘记主密码且没有备份时，数据无法恢复。',
-    strictHelp: '使用 Argon2id 主密码保护数据密钥；空闲 5 分钟后自动锁定，并停止后续后台同步。',
-    portableHelp: '使用 Argon2id 主密码保护数据密钥。输入主密码即可在另一台设备打开加密数据目录。',
-    convenientHelp: '使用系统凭据库自动解锁，支持后台收信。密钥与当前操作系统用户账户关联。',
-    passwordShort: '主密码至少需要 12 个字符。',
-    passwordMismatch: '两次输入的主密码不一致。',
-    encrypting: '正在加密本地数据…',
-    unlocking: '正在解锁…',
+  const copy = (english) => {
+    const source = english ? {
+      languageTitle: 'Choose your language',
+      languageDescription: 'Select a language to continue to local data protection.',
+      chooseLevel: 'Select a security level',
+      setupTitle: 'Protect local mail before you begin',
+      setupDescription: 'MailMuse encrypts locally stored mail, account credentials, drafts, and attachments. Choose a security level; existing data is migrated in place during setup.',
+      unlockTitle: 'Unlock local mail data',
+      invalidDescription: 'The vault configuration is not recognized. Your original data files are still present. Restore a matching vault.json backup.',
+      credentialDescription: 'The operating system credential store could not provide the MailMuse device key. Check the current OS user’s keychain or credential manager and try again.',
+      lockedDescription: 'This data folder is protected by a master password. Unlocking keeps mail data available for this app session.',
+      level: 'Security level',
+      convenient: 'Convenient · Auto-unlock with the OS credential store',
+      portable: 'Portable · Master-password encryption; move the data folder between devices',
+      strict: 'Strict · Master password; auto-lock after 5 minutes idle',
+      password: 'Master password',
+      confirm: 'Confirm master password',
+      set: 'Set up and encrypt',
+      unlock: 'Unlock',
+      warning: 'MailMuse cannot reset a Portable or Strict master password. If you forget it and have no backup, the data cannot be recovered.',
+      strictHelp: 'The data key is protected by an Argon2id master password. MailMuse locks after 5 minutes of inactivity and pauses background sync.',
+      portableHelp: 'The data key is protected by an Argon2id master password. Use that password to open the encrypted data folder on another device.',
+      convenientHelp: 'The OS credential store unlocks automatically and supports background mail sync. The key is tied to this OS user account.',
+      passwordShort: 'The master password must be at least 12 characters.',
+      passwordMismatch: 'The passwords do not match.',
+      encrypting: 'Encrypting local data…',
+      unlocking: 'Unlocking…',
+    } : {
+      languageTitle: '先选择界面语言 / Choose your language',
+      languageDescription: '请选择中文或 English，再设置本地邮件数据的安全等级。',
+      chooseLevel: '请选择安全等级',
+      setupTitle: '先加密，再开始使用',
+      setupDescription: 'MailMuse 会加密保存在本机的邮件、账号凭据、草稿和附件。请选择安全等级；旧数据会在初始化时就地迁移。',
+      unlockTitle: '解锁本地邮件数据',
+      invalidDescription: '保险库配置无法识别。原始数据文件仍保留，请恢复匹配的 vault.json 备份。',
+      credentialDescription: '系统凭据库目前无法提供 MailMuse 的设备密钥。请检查当前操作系统账户的钥匙串/凭据管理器后重试。',
+      lockedDescription: '此数据目录使用主密码保护。输入主密码后，邮件数据会在本次应用运行期间解锁。',
+      level: '安全等级',
+      convenient: '便捷 · 使用系统凭据库自动解锁',
+      portable: '便携 · 主密码加密，可迁移数据目录',
+      strict: '严格 · 主密码、5 分钟空闲自动锁定',
+      password: '主密码',
+      confirm: '确认主密码',
+      set: '设置并加密',
+      unlock: '解锁',
+      warning: '便携/严格等级无法通过 MailMuse 重置主密码。忘记主密码且没有备份时，数据无法恢复。',
+      strictHelp: '使用 Argon2id 主密码保护数据密钥；空闲 5 分钟后自动锁定，并停止后续后台同步。',
+      portableHelp: '使用 Argon2id 主密码保护数据密钥。输入主密码即可在另一台设备打开加密数据目录。',
+      convenientHelp: '使用系统凭据库自动解锁，支持后台收信。密钥与当前操作系统用户账户关联。',
+      passwordShort: '主密码至少需要 12 个字符。',
+      passwordMismatch: '两次输入的主密码不一致。',
+      encrypting: '正在加密本地数据…',
+      unlocking: '正在解锁…',
+    };
+    return english ? source : Object.fromEntries(
+      Object.entries(source).map(([key, value]) => [key, t(value)]),
+    );
   };
   let text = copy(currentLanguage() === 'en');
 
@@ -897,12 +904,11 @@ function showVaultGate(vault, { chooseLanguage = false } = {}) {
     passwordWrap.hidden = !portable;
     confirmWrap.hidden = !setup || !portable;
     password.autocomplete = setup ? 'new-password' : 'current-password';
-    const english = currentLanguage() === 'en';
     help.textContent = selected === 'strict'
-      ? (english ? 'The data key is protected by an Argon2id master password. MailMuse locks after 5 minutes of inactivity and pauses background sync.' : '使用 Argon2id 主密码保护数据密钥；空闲 5 分钟后自动锁定，并停止后续后台同步。')
+      ? t('使用 Argon2id 主密码保护数据密钥；空闲 5 分钟后自动锁定，并停止后续后台同步。')
       : selected === 'portable'
-        ? (english ? 'The data key is protected by an Argon2id master password. Use that password to open the encrypted data folder on another device.' : '使用 Argon2id 主密码保护数据密钥。输入主密码即可在另一台设备打开加密数据目录。')
-        : (english ? 'The OS credential store unlocks automatically and supports background mail sync. The key is tied to this OS user account.' : '使用系统凭据库自动解锁，支持后台收信。密钥与当前操作系统用户账户关联。');
+        ? t('使用 Argon2id 主密码保护数据密钥。输入主密码即可在另一台设备打开加密数据目录。')
+        : t('使用系统凭据库自动解锁，支持后台收信。密钥与当前操作系统用户账户关联。');
   };
   updateLevel();
   level.onchange = updateLevel;
@@ -914,21 +920,18 @@ function showVaultGate(vault, { chooseLanguage = false } = {}) {
     const selected = setup ? level.value : vault?.level;
     const isPortable = selected === 'portable' || selected === 'strict';
     const passphrase = isPortable ? password.value : '';
-    const english = currentLanguage() === 'en';
     if (setup && isPortable && [...passphrase].length < 12) {
-      error.textContent = english ? 'The master password must be at least 12 characters.' : '主密码至少需要 12 个字符。';
+      error.textContent = t('主密码至少需要 12 个字符。');
       error.hidden = false;
       return;
     }
     if (setup && isPortable && passphrase !== confirm.value) {
-      error.textContent = english ? 'The passwords do not match.' : '两次输入的主密码不一致。';
+      error.textContent = t('两次输入的主密码不一致。');
       error.hidden = false;
       return;
     }
     submit.disabled = true;
-    submit.textContent = setup
-      ? (english ? 'Encrypting local data…' : '正在加密本地数据…')
-      : (english ? 'Unlocking…' : '正在解锁…');
+    submit.textContent = t(setup ? '正在加密本地数据…' : '正在解锁…');
     try {
       await api(setup ? '/vault/setup' : '/vault/unlock', {
         method: 'POST',
@@ -943,9 +946,7 @@ function showVaultGate(vault, { chooseLanguage = false } = {}) {
       error.textContent = err.message || String(err);
       error.hidden = false;
       submit.disabled = false;
-      submit.textContent = setup
-        ? (english ? 'Set up and encrypt' : '设置并加密')
-        : (english ? 'Unlock' : '解锁');
+      submit.textContent = t(setup ? '设置并加密' : '解锁');
     }
   };
 }
@@ -1003,7 +1004,7 @@ function startEvents() {
         });
         await addDroppedComposeFiles(files);
       } catch (error) {
-        toast(`读取拖入文件失败：${error.message || error}`, 'error', 5000);
+        toast(t('读取拖入文件失败：{value}', { value: error.message || error }), 'error', 5000);
       }
     }).then((unlisten) => { fileDropUnlisten = unlisten; }).catch(() => {});
   }
@@ -1016,8 +1017,10 @@ function startEvents() {
         // A queued "定时发送" message went out (or failed) while the user was
         // doing something else.
         if (payload?.type === 'scheduled') {
-          if (payload.ok) toast(`定时邮件已发送${payload.subject ? `：${payload.subject}` : ''}`, 'ok', 5200);
-          else toast(`定时邮件发送失败：${payload.error || '未知错误'}`, 'error', 8000);
+          if (payload.ok) toast(payload.subject
+            ? t('定时邮件已发送：{value}', { value: payload.subject })
+            : t('定时邮件已发送'), 'ok', 5200);
+          else toast(t('定时邮件发送失败：{value}', { value: payload.error || t('未知错误') }), 'error', 8000);
           if (state.folder === 'drafts') loadThreads({ silent: true });
           return;
         }
@@ -1077,7 +1080,7 @@ function startEvents() {
       const payload = event?.payload;
       if (!payload) return;
       if (payload.ok) {
-        toast(`已连接 ${payload.email}，正在同步…`, 'ok', 5200);
+        toast(t('已连接 {value}，正在同步…', { value: payload.email }), 'ok', 5200);
         await refreshBootstrap();
         await loadThreads();
       } else {
@@ -1118,9 +1121,9 @@ function handleSyncEvent(payload) {
   if (newMessages > 0) {
     const account = state.accounts.find((acc) => acc.id === accountId);
     const who = accountEmail || account?.email || accountId;
-    const read = newReadMessages ? `（${newReadMessages} 封同步时已读）` : '';
+    const read = newReadMessages ? t('（{value} 封同步时已读）', { value: newReadMessages }) : '';
     toast(
-      `${who ? `${who} · ` : ''}收到 ${newMessages} 封新邮件${read}${account ? ' · 查看收件箱' : ''}`,
+      `${who ? `${who} · ` : ''}${t('收到 {value} 封新邮件', { value: newMessages })}${read}${account ? t(' · 查看收件箱') : ''}`,
       'ok',
       6000,
       account ? () => {
@@ -1867,7 +1870,9 @@ function renderList() {
       <span class="row-avatar">${icon('draft')}</span><div class="row-main"><div class="row-line1"><span class="sender">${esc(t.participants?.[0]?.email || '服务器草稿')}</span></div>
       <span class="subject">${esc(t.subject || '（无主题）')}</span><span class="preview">${esc(t.snippet || '')}</span></div>
       <span class="date">${esc(fmtDate(t.lastDate))}</span></div>`).join('') + scheduledRows;
-    $('#list-meta').textContent = `${visibleDrafts.length + state.threads.length} 封草稿${scheduled.length ? ` · ${scheduled.length} 封待发送` : ''}`;
+    $('#list-meta').textContent = scheduled.length
+      ? t('{drafts} 封草稿 · {scheduled} 封待发送', { drafts: visibleDrafts.length + state.threads.length, scheduled: scheduled.length })
+      : t('{value} 封草稿', { value: visibleDrafts.length + state.threads.length });
     return;
   }
 
@@ -1914,10 +1919,10 @@ function renderList() {
             ${t.messageCount > 1 ? `<span class="thread-count">${t.messageCount}</span>` : ''}
           </div>
           <span class="subject" title="${esc(t.subject)}">${esc(t.subject)}</span>
-          ${(t.snippet || t.bodyPending) ? `<span class="preview ${t.bodyPending ? 'body-pending' : ''}">${esc(t.bodyPending ? (currentLanguage() === 'en' ? 'Downloading message body…' : '正在后台下载邮件正文…') : t.snippet)}</span>` : ''}
+          ${(t.snippet || t.bodyPending) ? `<span class="preview ${t.bodyPending ? 'body-pending' : ''}">${esc(t.bodyPending ? uiText('正在后台下载邮件正文…') : t.snippet)}</span>` : ''}
         </div>
         <div class="row-side">
-          ${t.otp ? `<button class="row-otp" data-copy-otp="${esc(t.otp)}" title="复制验证码 ${esc(t.otp)}">复制：${esc(t.otp)}</button>` : ''}
+          ${t.otp ? `<button class="row-otp" data-copy-otp="${esc(t.otp)}" title="${esc(uiText('复制验证码 {value}', { value: t.otp }))}">复制：${esc(t.otp)}</button>` : ''}
           <div class="row-slot">
             <div class="row-meta">
               ${t.hasAttachments ? `<span class="attach-badge" title="含附件">${icon('attach')}</span>` : ''}
@@ -2083,7 +2088,7 @@ async function runBulkAction(action, anchor = null) {
   closeReaderPane();
   await loadThreads();
   await refreshUnreadCounts();
-  if (failed) toast(`${failed} 个会话操作失败`, 'error', 6000);
+  if (failed) toast(t('{value} 个会话操作失败', { value: failed }), 'error', 6000);
 }
 
 let threadRequest = 0;
@@ -2284,7 +2289,7 @@ async function copyCode(code) {
   if (!text) return;
   try {
     await navigator.clipboard.writeText(text);
-    toast(`已复制验证码 ${text}`);
+    toast(t('已复制验证码 {value}', { value: text }));
   } catch {
     // `navigator.clipboard` needs a secure context; the webview has one, but a
     // browser preview over file:// may not. Fall back to the old selection
@@ -2303,7 +2308,7 @@ async function copyCode(code) {
       copied = false;
     }
     scratch.remove();
-    toast(copied ? `已复制验证码 ${text}` : '复制失败，请手动选择', copied ? 'ok' : 'error');
+    toast(copied ? t('已复制验证码 {value}', { value: text }) : t('复制失败，请手动选择'), copied ? 'ok' : 'error');
   }
 }
 
@@ -2372,7 +2377,7 @@ function splitTextQuote(text) {
 const pendingQuotes = new Map();
 
 function quoteToggleHtml(key) {
-  return `<button class="quote-toggle" data-quote="${esc(key)}" aria-expanded="false">••• 显示引用内容</button>
+  return `<button class="quote-toggle" data-quote="${esc(key)}" aria-expanded="false">••• ${t('显示引用内容')}</button>
     <div class="quote-block" data-quote-body="${esc(key)}" hidden></div>`;
 }
 
@@ -2410,7 +2415,7 @@ async function unsubscribeCurrent() {
     if (opened) {
       toast('已在浏览器打开退订页面');
     } else {
-      toast(`没能打开浏览器，退订链接：${unsub.url}`, 'error', 9000);
+      toast(t('没能打开浏览器，退订链接：{value}', { value: unsub.url }), 'error', 9000);
     }
     return;
   }
@@ -2465,9 +2470,9 @@ function messageCard(m, expanded, { blockRemote = false } = {}) {
   const split = m.html ? splitHtmlQuote(m.html) : splitTextQuote(m.text);
   const visible = split ? split.head : m.html || m.text;
   let body = m.bodyPending
-    ? `<div class="email-text body-pending">${currentLanguage() === 'en' ? 'Downloading message body in the background…' : '正在后台下载邮件正文…'}</div>`
+    ? `<div class="email-text body-pending">${uiText('正在后台下载邮件正文…')}</div>`
     : m.html
-      ? `<iframe class="email-frame" sandbox="allow-same-origin" title="邮件正文" data-msg-frame="${esc(m.id)}" srcdoc="${esc(emailDocument(visible, { blockRemote }))}"></iframe>`
+      ? `<iframe class="email-frame" sandbox="allow-same-origin" title="${esc(t('邮件正文'))}" data-msg-frame="${esc(m.id)}" srcdoc="${esc(emailDocument(visible, { blockRemote }))}"></iframe>`
       : `<div class="email-text">${linkifyPlainText(visible)}</div>`;
   if (split) {
     pendingQuotes.set(m.id, { quoted: split.quoted, html: Boolean(m.html), blockRemote });
@@ -2526,7 +2531,7 @@ function attachmentChip(a, messageId, index) {
       ${thumb}<span class="att-name">${label}</span><span class="size">${size}</span>
     </button>`;
   }
-  return `<button class="attachment" ${att} data-name="${label}" data-size="${size}" data-mime="${esc(a.mime)}" title="${esc(a.mime)} · ${size}（点击保存）">
+  return `<button class="attachment" ${att} data-name="${label}" data-size="${size}" data-mime="${esc(a.mime)}" title="${esc(t('{mime} · {size}（点击保存）', { mime: a.mime, size }))}">
     ${icon('attach')}<span class="att-name">${label}</span><span class="size">${size}</span><span class="att-dl">${icon('download')}</span>
   </button>`;
 }
@@ -2658,7 +2663,7 @@ async function saveAttachmentToDisk(messageId, index, name) {
       if (out?.saved) toast('已保存');
       return;
     } catch (err) {
-      toast(`保存失败：${err.message}`, 'error', 5000);
+      toast(t('保存失败：{value}', { value: err.message }), 'error', 5000);
       return;
     }
   }
@@ -2667,7 +2672,7 @@ async function saveAttachmentToDisk(messageId, index, name) {
     const env = await api('/attachments', { query: { messageId, index } });
     triggerDownload(blobFromEnvelope(env), env.filename || name || 'attachment');
   } catch (err) {
-    toast(`保存失败：${err.message}`, 'error', 5000);
+    toast(t('保存失败：{value}', { value: err.message }), 'error', 5000);
   }
 }
 
@@ -2677,7 +2682,7 @@ async function openAttachmentExternal(messageId, index, name, size, mime) {
     try {
       await api('/mail/attachment/open', { query: { messageId, index } });
     } catch (err) {
-      toast(`打开失败：${err.message}`, 'error', 5000);
+      toast(t('打开失败：{value}', { value: err.message }), 'error', 5000);
     }
     return;
   }
@@ -2714,9 +2719,9 @@ async function addDroppedComposeFiles(fileList) {
     try {
       const archive = await zipFiles(files);
       addComposeFiles([archive]);
-      toast(`已将 ${files.length} 个文件打包为 ZIP 附件`);
+      toast(t('已将 {value} 个文件打包为 ZIP 附件', { value: files.length }));
     } catch (error) {
-      toast(`打包附件失败：${error.message}`, 'error', 5000);
+      toast(t('打包附件失败：{value}', { value: error.message }), 'error', 5000);
     }
     return;
   }
@@ -2770,8 +2775,8 @@ const loadingBlock = () =>
 
 function aiUnavailable(reason) {
   return `<div class="ai-empty">${icon('spark')}
-    <p>${esc(reason)}</p>
-    <button class="btn-secondary" data-open-settings="models" style="margin:8px auto 0">配置模型</button>
+    <p>${esc(t(reason))}</p>
+    <button class="btn-secondary" data-open-settings="models" style="margin:8px auto 0">${t('配置模型')}</button>
   </div>`;
 }
 
@@ -2790,8 +2795,8 @@ async function loadSummary({ refresh = false, quiet = false } = {}) {
     state.ai.summary = data;
     if (state.aiTab === 'summary') renderSummary(data);
   } catch (err) {
-    $('#ai-panel-body').innerHTML = `<div class="ai-empty">${icon('alert')}<p>${esc(err.message)}</p>
-      <button class="btn-secondary" data-ai-retry="summary" style="margin:8px auto 0">重试</button></div>`;
+    $('#ai-panel-body').innerHTML = `<div class="ai-empty">${icon('alert')}<p>${esc(t(err.message))}</p>
+      <button class="btn-secondary" data-ai-retry="summary" style="margin:8px auto 0">${t('重试')}</button></div>`;
   }
 }
 
@@ -2799,29 +2804,29 @@ function renderSummary(s) {
   const deadlines = (s.deadlines || []).filter((d) => d.what);
   $('#ai-panel-body').innerHTML = `
     <div class="ai-card">
-      <h4>核心结论</h4>
-      <p class="ai-tldr">${esc(s.tldr)}</p>
+      <h4>${t('核心结论')}</h4>
+      <p class="ai-tldr model-output">${esc(s.tldr)}</p>
       ${s.nextActionForUser ? `<div class="deadline" style="margin-top:10px;border-bottom:0;padding-bottom:0">
-        <span class="when">下一步</span><span class="what">${esc(s.nextActionForUser)}</span></div>` : ''}
+        <span class="when">${t('下一步')}</span><span class="what model-output">${esc(s.nextActionForUser)}</span></div>` : ''}
       <div class="ai-meta">
-        <span>${icon('spark')} ${s.messageCount} 封邮件</span>
+        <span>${icon('spark')} ${t('{value} 封邮件', { value: s.messageCount })}</span>
         <span>· ${esc(relativeTime(s.generatedAt))}</span>
-        ${s.topics?.length ? `<span>· ${s.topics.map((t) => esc(t)).join(' / ')}</span>` : ''}
+        ${s.topics?.length ? `<span class="model-output">· ${s.topics.map((topic) => esc(topic)).join(' / ')}</span>` : ''}
       </div>
     </div>
-    ${s.conclusions?.length ? `<div class="ai-card"><h4>已达成的结论</h4><ul class="ai-list">${s.conclusions.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div>` : ''}
-    ${s.openQuestions?.length ? `<div class="ai-card"><h4>未决问题</h4><ul class="ai-list">${s.openQuestions.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div>` : ''}
-    ${deadlines.length ? `<div class="ai-card"><h4>截止时间</h4>${deadlines
+    ${s.conclusions?.length ? `<div class="ai-card"><h4>${t('已达成的结论')}</h4><ul class="ai-list">${s.conclusions.map((c) => `<li class="model-output">${esc(c)}</li>`).join('')}</ul></div>` : ''}
+    ${s.openQuestions?.length ? `<div class="ai-card"><h4>${t('未决问题')}</h4><ul class="ai-list">${s.openQuestions.map((c) => `<li class="model-output">${esc(c)}</li>`).join('')}</ul></div>` : ''}
+    ${deadlines.length ? `<div class="ai-card"><h4>${t('截止时间')}</h4>${deadlines
       .map(
-        (d) => `<div class="deadline"><span class="when">${esc(d.due || '未定')}</span><span class="what">${esc(d.what)}</span>${d.owner ? `<span class="owner">${esc(d.owner)}</span>` : ''}</div>`,
+        (d) => `<div class="deadline"><span class="when ${d.due ? 'model-output' : ''}">${esc(d.due || t('未定'))}</span><span class="what model-output">${esc(d.what)}</span>${d.owner ? `<span class="owner model-output">${esc(d.owner)}</span>` : ''}</div>`,
       )
       .join('')}</div>` : ''}
     <div class="ai-actions">
-      <button class="btn-primary" data-ai-action="tasks">${icon('tasks')}转成待办</button>
-      <button class="btn-secondary" data-ai-action="copy-summary">${icon('draft')}复制摘要</button>
-      <button class="btn-secondary" data-ai-action="refresh-summary">${icon('refresh')}重新生成</button>
+      <button class="btn-primary" data-ai-action="tasks">${icon('tasks')}${t('转成待办')}</button>
+      <button class="btn-secondary" data-ai-action="copy-summary">${icon('draft')}${t('复制摘要')}</button>
+      <button class="btn-secondary" data-ai-action="refresh-summary">${icon('refresh')}${t('重新生成')}</button>
     </div>
-    <div class="ai-meta"><span class="spark">${icon('spark')} 由你配置的模型生成${state.demo ? '（演示数据）' : ''}</span></div>`;
+    <div class="ai-meta"><span class="spark">${icon('spark')} ${t('由你配置的模型生成')}${state.demo ? `（${t('演示数据')}）` : ''}</span></div>`;
 }
 
 async function loadTasks({ refresh = false } = {}) {
@@ -2839,31 +2844,33 @@ async function loadTasks({ refresh = false } = {}) {
     state.ai.tasks = data;
     renderTasks(data);
   } catch (err) {
-    $('#ai-panel-body').innerHTML = `<div class="ai-empty">${icon('alert')}<p>${esc(err.message)}</p></div>`;
+    $('#ai-panel-body').innerHTML = `<div class="ai-empty">${icon('alert')}<p>${esc(t(err.message))}</p></div>`;
   }
 }
 
 function renderTasks(data) {
   const tasks = data.tasks || [];
   if (!tasks.length) {
-    $('#ai-panel-body').innerHTML = `<div class="ai-empty">${icon('check')}<p>这个线程里没有待办事项。</p></div>`;
+    $('#ai-panel-body').innerHTML = `<div class="ai-empty">${icon('check')}<p>${t('这个线程里没有待办事项。')}</p></div>`;
     return;
   }
   $('#ai-panel-body').innerHTML = `
     <div class="ai-card">
-      <h4>${tasks.length} 个待办</h4>
+      <h4>${t('{value} 个待办', { value: tasks.length })}</h4>
       ${tasks
         .map(
-          (t, i) => `<div class="task-item" data-task-index="${i}">
+          (task, i) => `<div class="task-item" data-task-index="${i}">
         <span class="box">${icon('check')}</span>
         <div style="flex:1;min-width:0">
-          <div class="title">${esc(t.title)}</div>
-          ${t.detail ? `<div class="detail">${esc(t.detail)}</div>` : ''}
+          <div class="title model-output">${esc(task.title)}</div>
+          ${task.detail ? `<div class="detail model-output">${esc(task.detail)}</div>` : ''}
           <div class="chips">
-            ${t.priority && t.priority !== 'normal' ? `<span class="prio ${esc(t.priority)}">${t.priority === 'high' ? '高优先级' : '低优先级'}</span>` : ''}
-            ${t.due ? `<span class="due-chip">${esc(t.due)}</span>` : ''}
-            ${t.owner ? `<span class="prio">${esc(t.owner === 'me' ? '我' : t.owner)}</span>` : ''}
-            ${t.source ? `<span class="prio">${esc(t.source)}</span>` : ''}
+            ${task.priority && task.priority !== 'normal' ? `<span class="prio ${esc(task.priority)}">${t(task.priority === 'high' ? '高优先级' : '低优先级')}</span>` : ''}
+            ${task.due ? `<span class="due-chip model-output">${esc(task.due)}</span>` : ''}
+            ${task.owner ? (task.owner === 'me'
+              ? `<span class="prio">${t('我')}</span>`
+              : `<span class="prio model-output">${esc(task.owner)}</span>`) : ''}
+            ${task.source ? `<span class="prio model-output">${esc(task.source)}</span>` : ''}
           </div>
         </div>
       </div>`,
@@ -2871,10 +2878,10 @@ function renderTasks(data) {
         .join('')}
     </div>
     <div class="ai-actions">
-      <button class="btn-primary" data-ai-action="export-tasks">${icon('calendar')}导出为 .ics / Markdown</button>
-      <button class="btn-secondary" data-ai-action="refresh-tasks">${icon('refresh')}重新提取</button>
+      <button class="btn-primary" data-ai-action="export-tasks">${icon('calendar')}${t('导出为 .ics / Markdown')}</button>
+      <button class="btn-secondary" data-ai-action="refresh-tasks">${icon('refresh')}${t('重新提取')}</button>
     </div>
-    <div class="ai-meta"><span>勾选仅影响本地显示；导出后可导入 Things / Todoist / 日历。</span></div>`;
+    <div class="ai-meta"><span>${t('勾选仅影响本地显示；导出后可导入 Things / Todoist / 日历。')}</span></div>`;
 }
 
 function renderDraftTab() {
@@ -2886,40 +2893,40 @@ function renderDraftTab() {
   const draft = state.ai.draft;
   $('#ai-panel-body').innerHTML = `
     <div class="ai-card">
-      <h4>你想表达什么</h4>
-      <textarea class="draft-intent" id="draft-intent" placeholder="例如：同意 9 月 18 日发布，但要求把导入上限写进发布说明；DPA 的事等 Tom 回复。"></textarea>
+      <h4>${t('你想表达什么')}</h4>
+      <textarea class="draft-intent" id="draft-intent" placeholder="${t('例如：同意 9 月 18 日发布，但要求把导入上限写进发布说明；DPA 的事等 Tom 回复。')}"></textarea>
       <div class="row-flex" style="margin-top:10px;gap:8px">
         <select id="draft-tone" class="select" style="flex:1;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface)">
-          <option value="professional">专业</option>
-          <option value="friendly">友好</option>
-          <option value="concise">极简</option>
-          <option value="firm">明确坚定</option>
-          <option value="apologetic">致歉</option>
+          <option value="professional">${t('专业')}</option>
+          <option value="friendly">${t('友好')}</option>
+          <option value="concise">${t('极简')}</option>
+          <option value="firm">${t('明确坚定')}</option>
+          <option value="apologetic">${t('致歉')}</option>
         </select>
         <select id="draft-lang" style="flex:1;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface)">
-          <option value="">跟随原线程</option>
+          <option value="">${t('跟随原线程')}</option>
           <option value="English">English</option>
-          <option value="简体中文">简体中文</option>
+          <option value="简体中文">${t('简体中文')}</option>
           <option value="日本語">日本語</option>
         </select>
       </div>
-      <button class="btn-primary" data-ai-action="gen-draft" style="margin-top:10px;width:100%;justify-content:center">${icon('spark')}生成回复草稿</button>
+      <button class="btn-primary" data-ai-action="gen-draft" style="margin-top:10px;width:100%;justify-content:center">${icon('spark')}${t('生成回复草稿')}</button>
     </div>
     ${
       draft
         ? `<div class="ai-card">
-            <h4>草稿预览</h4>
-            <div style="font-size:12.5px;color:var(--muted);margin-bottom:6px">主题：${esc(draft.subject)}</div>
-            <div class="draft-out">${esc(draft.body)}</div>
-            ${draft.notes ? `<div class="draft-notes">${icon('alert')} ${esc(draft.notes)}</div>` : ''}
+            <h4>${t('草稿预览')}</h4>
+            <div style="font-size:12.5px;color:var(--muted);margin-bottom:6px">${t('邮件主题')}：<span class="model-output">${esc(draft.subject)}</span></div>
+            <div class="draft-out model-output">${esc(draft.body)}</div>
+            ${draft.notes ? `<div class="draft-notes model-output">${icon('alert')} ${esc(draft.notes)}</div>` : ''}
             <div class="ai-actions" style="margin-top:12px">
-              <button class="btn-primary" data-ai-action="use-draft">${icon('reply')}用它回复</button>
-              <button class="btn-secondary" data-ai-action="copy-draft">${icon('draft')}复制</button>
+              <button class="btn-primary" data-ai-action="use-draft">${icon('reply')}${t('用它回复')}</button>
+              <button class="btn-secondary" data-ai-action="copy-draft">${icon('draft')}${t('复制')}</button>
             </div>
           </div>`
         : ''
     }
-    <div class="ai-meta"><span>草稿只看这一个线程的正文；不会读取你其它邮件。</span></div>`;
+    <div class="ai-meta"><span>${t('草稿只看这一个线程的正文；不会读取你其它邮件。')}</span></div>`;
 }
 
 /* ------------------------------------------------------------- thread actions */
@@ -3292,7 +3299,7 @@ async function exportEml() {
       if (out?.saved) toast('已导出 .eml 文件');
       return;
     } catch (err) {
-      toast(`导出失败：${err.message}`, 'error', 6000);
+      toast(t('导出失败：{value}', { value: err.message }), 'error', 6000);
       return;
     }
   }
@@ -3301,7 +3308,7 @@ async function exportEml() {
     const env = await api('/mail/raw', { query: { messageId: last.id } });
     triggerDownload(blobFromEnvelope(env), env.filename || 'mail.eml');
   } catch (err) {
-    toast(`导出失败：${err.message}`, 'error', 6000);
+    toast(t('导出失败：{value}', { value: err.message }), 'error', 6000);
   }
 }
 
@@ -3372,7 +3379,7 @@ async function translateHtmlMessage(frame, block, target, provider) {
     });
     frame._translationNodes = nodes;
     frame._translationProvider = result.fallbackFrom
-      ? `${result.providerLabel || '翻译'} · 首选服务不可用，已自动回退`
+      ? t('{value} · 首选服务不可用，已自动回退', { value: result.providerLabel || t('翻译') })
       : result.providerLabel || '翻译';
     frame._translationMode = 'original';
   }
@@ -3380,7 +3387,7 @@ async function translateHtmlMessage(frame, block, target, provider) {
   const showTranslation = frame._translationMode !== 'translated';
   setEmailTranslationMode(frame, showTranslation);
   block.hidden = false;
-  block.innerHTML = `<div class="label">${icon('globe')}${esc(frame._translationProvider)} · ${showTranslation ? '已翻译' : '原文'}</div>`;
+  block.innerHTML = `<div class="label">${icon('globe')}<span>${esc(frame._translationProvider)}</span> · <span>${t(showTranslation ? '已翻译' : '原文')}</span></div>`;
   return showTranslation ? '显示原文' : '显示译文';
 }
 
@@ -3746,7 +3753,7 @@ function signatureHtml(text) {
 function buildQuote(last) {
   if (!last) return '';
   const from = last.from?.name ? `${last.from.name} <${last.from.email}>` : last.from?.email || '';
-  return `<div class="mm-quote"><div class="mm-quote-head">—— 原邮件 ——<br>发件人：${esc(from)}<br>时间：${esc(fmtFull(last.date))}<br>主题：${esc(last.subject || '')}</div><div class="mm-quote-body">${esc(last.text || '')}</div></div>`;
+  return `<div class="mm-quote"><div class="mm-quote-head">—— ${esc(t('原始邮件'))} ——<br>${esc(t('发件人'))}：${esc(from)}<br>${esc(t('时间'))}：${esc(fmtFull(last.date))}<br>${esc(t('邮件主题'))}：${esc(last.subject || '')}</div><div class="mm-quote-body">${esc(last.text || '')}</div></div>`;
 }
 
 function composeTitleFor(mode) {
@@ -3877,7 +3884,7 @@ function chipsRender(field) {
     .map(
       (value, index) => `<span class="chip ${EMAIL_RE.test(chipAddress(value)) ? '' : 'invalid'}" title="${esc(value)}">
         <span class="chip-name">${esc(chipLabel(value))}</span>
-        <button type="button" class="chip-remove" data-chip-remove="${index}" aria-label="移除 ${esc(value)}">×</button>
+        <button type="button" class="chip-remove" data-chip-remove="${index}" aria-label="${esc(t('移除 {value}', { value }))}">×</button>
       </span>`,
     )
     .join('');
@@ -4089,7 +4096,7 @@ function openCompose({ mode = 'new', thread = null, message = null, restoring = 
     // Gmail-style compose switching: preserve the current message as its own
     // draft, then open the requested reply/new message in the same composer.
     clearTimeout(composeDraftTimer);
-    persistComposeDraft().catch((err) => toast(`草稿自动保存失败：${err.message}`, 'error', 6000));
+    persistComposeDraft().catch((err) => toast(t('草稿自动保存失败：{value}', { value: err.message }), 'error', 6000));
     layer.hidden = true;
   }
   layer.hidden = false;
@@ -4158,7 +4165,7 @@ function openCompose({ mode = 'new', thread = null, message = null, restoring = 
       if (state.compose === composeRef) {
         composeRef.forwardAttachmentError = error;
         setComposeStatus('原邮件附件载入失败', 'error', error.message);
-        toast(`转发附件载入失败：${error.message}`, 'error', 6000);
+        toast(t('转发附件载入失败：{value}', { value: error.message }), 'error', 6000);
       }
     }).finally(() => {
       if (state.compose === composeRef) button.disabled = false;
@@ -4206,7 +4213,7 @@ function closeCompose() {
       if (saved) toast('已保存到草稿箱', 'ok', 2600);
       return saved;
     }).catch((err) => {
-      toast(`草稿自动保存失败：${err.message}`, 'error', 6000);
+      toast(t('草稿自动保存失败：{value}', { value: err.message }), 'error', 6000);
     })
     : Promise.resolve(null);
   $('#compose').hidden = true;
@@ -4689,7 +4696,7 @@ function updateUndoToast() {
   }
   host.hidden = false;
   $('#undo-label').textContent = undoPending.size > 1
-    ? `${undoPending.size} 封邮件正在等待发送；撤销最新一封`
+    ? t('{value} 封邮件正在等待发送；撤销最新一封', { value: undoPending.size })
     : '邮件正在发送…';
   const bar = $('#undo-bar');
   const remaining = Math.max(0, (pending.deadline - Date.now()) / (UNDO_SECONDS * 1000));
@@ -4728,7 +4735,7 @@ async function deliverUndoSend(id) {
     if (pending.snap.cloudDraft) {
       await api('/mail/draft/remote/delete', { method: 'POST', body: { accountId: pending.snap.accountId,
         remoteId: pending.snap.cloudDraft.remoteId, changeKey: pending.snap.cloudDraft.changeKey,
-        mailbox: pending.snap.cloudDraft.mailbox, uid: pending.snap.cloudDraft.uid, messageId: pending.snap.cloudDraft.messageId } }).catch((err) => toast(`已发送，但云端旧草稿未清理：${err.message}`, 'error', 6000));
+        mailbox: pending.snap.cloudDraft.mailbox, uid: pending.snap.cloudDraft.uid, messageId: pending.snap.cloudDraft.messageId } }).catch((err) => toast(t('已发送，但云端旧草稿未清理：{value}', { value: err.message }), 'error', 6000));
     }
     toast('已发送');
     if (state.activeId) openThread(state.activeId, { silent: true });
@@ -4812,7 +4819,7 @@ async function sendMail() {
   const btn = $('#btn-send');
   btn.disabled = true;
   try {
-    setComposeStatus(files.length ? `正在处理 ${files.length} 个附件…` : '正在发送…', 'saving');
+    setComposeStatus(files.length ? t('正在处理 {value} 个附件…', { value: files.length }) : '正在发送…', 'saving');
     const attachments = await uploadComposeFiles();
     clearTimeout(cloudDraftSaveTimer);
     await cloudDraftSaving.catch(() => {});
@@ -4901,7 +4908,7 @@ async function scheduleCompose() {
         sendAt: when.toISOString(),
       },
     });
-    toast(`已排期：${when.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })} 发送`);
+    toast(t('已排期：{value} 发送', { value: when.toLocaleString(currentLanguage(), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) }));
     resetCompose();
     if (state.folder === 'drafts') loadThreads({ silent: true });
   } catch (err) {
@@ -5038,7 +5045,7 @@ function renderSignPop() {
   const items = [];
   if (configured.trim()) items.push({ label: '默认签名', html: signatureHtml(configured) });
   if (accountSig.trim() && accountSig.trim() !== configured.trim()) {
-    items.push({ label: `账号签名（${currentAccount()?.email || ''}）`, html: signatureHtml(accountSig) });
+    items.push({ label: t('账号签名（{value}）', { value: currentAccount()?.email || '' }), html: signatureHtml(accountSig) });
   }
   items.push({ label: '移除正文里的签名', html: '' });
   const pop = $('#sign-pop');
@@ -5473,7 +5480,7 @@ function renderNetworkSettings(body) {
       </div>
       <div class="row-flex" style="gap:8px;margin:4px 0">
         <input id="network-user" placeholder="账号（可选）" autocomplete="off" spellcheck="false" value="${esc(net.username)}">
-        <input id="network-pass" type="password" placeholder="${proxyPasswordConfigured ? `已配置（${proxyPasswordHint}），留空保持` : '密码（可选）'}" autocomplete="new-password" value="">
+        <input id="network-pass" type="password" placeholder="${proxyPasswordConfigured ? t('已配置（{value}），留空保持', { value: proxyPasswordHint }) : t('密码（可选）')}" autocomplete="new-password" value="">
       </div>
       <label class="check-line"><input id="network-clear-pass" type="checkbox"> 清除已保存的代理密码</label>
       <div class="help">socks5h 表示由代理服务器远程解析域名（推荐）；http 模式通过 CONNECT 建立隧道。收发邮件走同一代理隧道，TLS 证书始终按原始域名校验。</div>
@@ -5810,7 +5817,7 @@ async function runDiscover({ auto = false } = {}) {
     }
     renderDiscovery(result);
     if (protocols.length) {
-      toast(`已识别 ${protocols.map(protocolLabel).join(' / ')}，请确认收信协议`, 'ok', 4200);
+      toast(t('已识别 {value}，请确认收信协议', { value: protocols.map(protocolLabel).join(' / ') }), 'ok', 4200);
     } else {
       toast('没有自动识别到服务器，请手动填写', 'error', 6000);
     }
@@ -5858,7 +5865,7 @@ function discoverySummary(result, pick) {
   if (result.smtp && (!pick || pick === 'imap' || pick === 'pop3')) {
     rows.push(`SMTP：${result.smtp.host}:${result.smtp.port} · ${socketLabel(result.smtp)}`);
   }
-  if (result.username) rows.push(`用户名：${result.username}`);
+  if (result.username) rows.push(t('用户名：{value}', { value: result.username }));
   return rows.map((line) => `<div>${esc(line)}</div>`).join('');
 }
 
@@ -6210,6 +6217,7 @@ try {
 function applyLanguage(value) {
   const language = setLanguage(value);
   document.documentElement.lang = language;
+  document.title = t('MailMuse — 本地优先的智能邮箱');
   updateStaticLabels?.();
   if (runtime.tauri) {
     api('/ui/language', { method: 'PUT', body: { language } }).catch(() => {});
@@ -6516,7 +6524,7 @@ async function submitContactForm(event) {
 
 async function deleteContactRow(id) {
   const row = state.contacts.list.find((c) => c.id === id);
-  const ok = await askConfirm(`删除联系人「${row?.displayName || row?.email || id}」？`, { kind: 'danger' });
+  const ok = await askConfirm(t('删除联系人「{value}」？', { value: row?.displayName || row?.email || id }), { kind: 'danger' });
   if (!ok) return;
   try {
     await api(`/contacts/${encodeURIComponent(id)}`, { method: 'DELETE' });
@@ -6536,7 +6544,9 @@ async function importContactsFile(file) {
     const out = await api('/contacts/import', { method: 'POST', body: { content } });
     await loadContacts();
     renderContacts();
-    toast(`导入完成：新增 ${out.created}，更新 ${out.updated}${out.skipped ? `，跳过 ${out.skipped}` : ''}`);
+    toast(out.skipped
+      ? t('导入完成：新增 {created}，更新 {updated}，跳过 {skipped}', { created: out.created, updated: out.updated, skipped: out.skipped })
+      : t('导入完成：新增 {created}，更新 {updated}', { created: out.created, updated: out.updated }));
   } catch (err) {
     toast(err.message, 'error', 5200);
   }
@@ -6546,7 +6556,7 @@ async function exportContacts() {
   try {
     const out = await api('/contacts/export');
     triggerDownload(new Blob([out.content], { type: 'text/vcard;charset=utf-8' }), out.filename || 'contacts.vcf');
-    toast(`已导出 ${out.count} 位联系人`);
+    toast(t('已导出 {value} 位联系人', { value: out.count }));
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -6560,7 +6570,7 @@ function openContactPopover(anchor, email, name) {
   const pop = $('#contact-pop');
   if (!pop) return;
   state.contactPop = { email, name: name || '' };
-  $('#contact-pop-title').textContent = contactFor(email) ? '修改分组' : `存为联系人 · ${email}`;
+  $('#contact-pop-title').textContent = contactFor(email) ? '修改分组' : t('存为联系人 · {value}', { value: email });
   const pinned = contactFor(email)?.group;
   $('#contact-pop-groups').innerHTML = CONTACT_GROUP_LIST()
     .map((g) => `<button data-contact-pick="${esc(g)}"${pinned === g ? ' class="active"' : ''}>${esc(g)}</button>`)
@@ -6594,7 +6604,7 @@ async function applyContactGroup(group) {
     closeContactPopover();
     await loadContacts();
     if (state.thread) renderThread();
-    toast(`已归入「${group}」`);
+    toast(t('已归入「{value}」', { value: group }));
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -7652,7 +7662,7 @@ async function syncAll() {
     const results = await Promise.allSettled(
       state.accounts.map(async (account) => {
         const report = await api(`/accounts/${account.id}/sync`, { method: 'POST' });
-        toast(`${account.email}：拉到 ${report.fetched} 封（新增 ${report.newMessages}）`);
+        toast(t('{account}：拉到 {fetched} 封（新增 {added}）', { account: account.email, fetched: report.fetched, added: report.newMessages }));
         return report;
       }),
     );
@@ -8256,7 +8266,7 @@ async function handleAccountAction(action, id, actionButton = null) {
     toast(`正在同步 ${account?.email || '邮箱'}…`, 'ok', 6000);
     try {
       const report = await api(`/accounts/${id}/sync`, { method: 'POST' });
-      toast(`同步完成：${report.fetched} 封，新增 ${report.newMessages}`);
+      toast(t('同步完成：{fetched} 封，新增 {added}', { fetched: report.fetched, added: report.newMessages }));
       await loadThreads();
       await refreshBootstrap();
     } catch (err) {

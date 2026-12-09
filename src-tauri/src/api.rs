@@ -225,11 +225,10 @@ pub async fn set_window_theme(window: tauri::Window, theme: String) -> ApiResult
     )
 }
 
-/// Keep native notifications in step with the language selected by the web UI.
-/// Chinese is used for Chinese locales; English is the fallback for the other
-/// supported UI languages until native notification translations are added.
+/// Keep native notifications and the system-tray menu in step with the web UI.
 #[tauri::command]
 pub async fn set_ui_language(
+    app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
     language: String,
 ) -> ApiResult<Value> {
@@ -238,6 +237,9 @@ pub async fn set_ui_language(
         return Err(ApiError::bad("不支持的界面语言"));
     }
     state.set_ui_language(&language);
+    if let Err(error) = crate::refresh_tray_language(&app, &language).await {
+        crate::trace::log(&format!("更新托盘语言失败: {error}"));
+    }
     Ok(json!({ "ok": true }))
 }
 
