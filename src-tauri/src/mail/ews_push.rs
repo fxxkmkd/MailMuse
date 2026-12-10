@@ -369,12 +369,25 @@ async fn stream_until_closed(
         }
 
         let mut splitter = ews::StreamSplitter::new();
-        let mut last_sync = std::time::Instant::now();
+        let mut pending_resync: Option<tokio::time::Instant> = None;
         let mut closed = false;
         let mut frames = 0usize;
         loop {
             let chunk = tokio::select! {
                 _ = stop.wait() => return StreamEnd::Stopped,
+                _ = async {
+                    match pending_resync {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    pending_resync = None;
+                    crate::trace::log(&format!(
+                        "ews-push | {account_id} 防抖窗口到期，触发增量同步"
+                    ));
+                    resync(state, account_id).await;
+                    continue;
+                }
                 chunk = response.chunk() => chunk,
             };
             let bytes = match chunk {
@@ -402,12 +415,15 @@ async fn stream_until_closed(
                     ));
                     return StreamEnd::Network;
                 }
-                // `MoreEvents` means the server still has queued notifications:
-                // skip the debounce so a burst drains in one sync instead of
-                // one per 700 ms.
-                let due = batch.more_events || last_sync.elapsed() >= RESYNC_DEBOUNCE;
-                if batch.has_events() && due {
-                    last_sync = std::time::Instant::now();
+                if queue_resync(
+                    batch.has_events(),
+                    batch.more_events,
+                    tokio::time::Instant::now(),
+                    &mut pending_resync,
+                ) {
+                    // `MoreEvents` means the server still has queued
+                    // notifications: drain the burst without waiting for the
+                    // debounce timer.
                     crate::trace::log(&format!(
                         "ews-push | {account_id} 收到 {:?}（水位 {}），触发增量同步",
                         batch.events, batch.watermark
@@ -422,6 +438,12 @@ async fn stream_until_closed(
             if closed {
                 break;
             }
+        }
+
+        // A normal stream close can arrive before the debounce timer fires.
+        // Flush that pending event before reconnecting so it is not lost.
+        if pending_resync.take().is_some() && !stop.requested() {
+            resync(state, account_id).await;
         }
 
         // Body ended: either the hold expired (`ConnectionStatus=Closed`) or
@@ -451,6 +473,26 @@ async fn stream_until_closed(
     }
 }
 
+/// Queue a debounced sync for an ordinary event, or return true when a queued
+/// server burst should be drained immediately.
+fn queue_resync(
+    has_events: bool,
+    more_events: bool,
+    now: tokio::time::Instant,
+    pending_resync: &mut Option<tokio::time::Instant>,
+) -> bool {
+    if !has_events {
+        return false;
+    }
+    if more_events {
+        *pending_resync = None;
+        true
+    } else {
+        *pending_resync = Some(now + RESYNC_DEBOUNCE);
+        false
+    }
+}
+
 /// The incremental fetch every event funnels into.
 ///
 /// It takes the per-account sync guard itself, so a streaming event, a poll and
@@ -476,6 +518,22 @@ async fn wait_or_stop(stop: &PushStop, delay: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_event_always_gets_a_debounce_deadline() {
+        let now = tokio::time::Instant::now();
+        let mut pending = None;
+        assert!(!queue_resync(true, false, now, &mut pending));
+        assert_eq!(pending, Some(now + RESYNC_DEBOUNCE));
+    }
+
+    #[test]
+    fn queued_events_bypass_debounce_and_clear_the_timer() {
+        let now = tokio::time::Instant::now();
+        let mut pending = Some(now + RESYNC_DEBOUNCE);
+        assert!(queue_resync(true, true, now, &mut pending));
+        assert_eq!(pending, None);
+    }
 
     #[test]
     fn backoff_ladder_is_capped_at_thirty_seconds() {

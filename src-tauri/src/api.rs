@@ -1645,6 +1645,7 @@ pub async fn delete_account(
     crate::mail::imap::cancel_account_sessions(&id);
     crate::mail::pop3::cancel_account_sessions(&id);
     crate::mail::ews_push::stop(state.inner(), &id);
+    crate::mail::poll::stop(state.inner(), &id);
     // Serialize deletion with in-flight syncs. Otherwise a sync that captured
     // the account before this command can finish later and put the stale
     // account row back after remove() has tombstoned it.

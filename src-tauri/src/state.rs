@@ -56,10 +56,13 @@ pub struct AppState {
     /// Separate from `idle_accounts` because a watcher also has to be *stopped*
     /// on delete / transport change, which a `HashSet` cannot express.
     pub ews_push: Mutex<HashMap<String, Arc<crate::mail::ews_push::PushStop>>>,
+    /// Background pollers, keyed by account so repeated setup/unlock calls do
+    /// not start duplicate network loops for the same mailbox.
+    pub poll_tasks: Mutex<HashMap<String, Arc<crate::mail::poll::PollStop>>>,
     /// Accounts whose EWS streaming subscription is currently established.
     /// The poller reads this to fall back to its normal cadence when streaming
     /// is unavailable (an on-prem server that refuses `Subscribe`), and to a
-    /// slow safety cadence when it is not.
+    /// one-minute safety cadence when it is.
     streaming_live: Mutex<HashSet<String>>,
     /// One mutex per account id, serialising OAuth token refresh. Without this,
     /// two concurrent requests that both find the access token expired would
@@ -91,6 +94,11 @@ pub struct AppState {
     /// 20 s intervals while the user is actively looking (and right after a
     /// send), 45 s while the app sits in the tray.
     pub foreground: std::sync::atomic::AtomicBool,
+    /// Prevent overlapping focus-triggered catch-up passes from queueing
+    /// redundant per-account syncs behind a live push/manual refresh.
+    pub focus_sync_running: AtomicBool,
+    /// Collapse focus events received during a catch-up into one follow-up pass.
+    pub focus_sync_pending: AtomicBool,
     /// Locale selected by the web UI, shared with native notifications and tray UI.
     ui_language: AtomicU8,
     /// When the last mail was sent. For three minutes afterwards the poller
@@ -312,6 +320,7 @@ impl AppState {
             imap_legacy_body_rechecks: Mutex::new(HashSet::new()),
             imap_body_permits: Arc::new(tokio::sync::Semaphore::new(3)),
             ews_push: Mutex::new(HashMap::new()),
+            poll_tasks: Mutex::new(HashMap::new()),
             streaming_live: Mutex::new(HashSet::new()),
             refresh_locks: Mutex::new(HashMap::new()),
             sync_locks: Mutex::new(HashMap::new()),
@@ -320,6 +329,8 @@ impl AppState {
             account_removal_signals: Mutex::new(HashMap::new()),
             account_setup_lock: tokio::sync::Mutex::new(()),
             foreground: std::sync::atomic::AtomicBool::new(true),
+            focus_sync_running: AtomicBool::new(false),
+            focus_sync_pending: AtomicBool::new(false),
             ui_language: AtomicU8::new(0),
             last_send_at: Mutex::new(None),
             folder_sync: Mutex::new(HashMap::new()),
@@ -411,6 +422,7 @@ impl AppState {
         // EWS subscriptions hold credentials in watcher tasks; stop them before
         // clearing the caches and zeroising the key.
         crate::mail::ews_push::stop_all(self);
+        crate::mail::poll::stop_all(self);
         self.store.clear_caches();
         self.settings
             .write()

@@ -7,18 +7,19 @@
 //!
 //! * foreground (or within three minutes of sending a mail): **20 s**
 //! * background / tray-resident: **45 s**
-//! * EWS with a live streaming subscription: **5 min** (safety net only)
+//! * EWS with a live streaming subscription: **60 s** (safety net only)
 //!
-//! Both live cadences are well inside the one-minute delivery budget. Each
-//! account runs in its own task — one slow server can never delay another
-//! account's mail — and every sync is serialised per account through the same
-//! guard the manual refresh uses, so a poll and a user click can never
-//! interleave.
+//! Fallback polling checks at least once per minute. Each account runs in its
+//! own task — one slow server can never delay another account's mail — and
+//! every sync is serialised per account through the same guard the manual
+//! refresh uses, so a poll and a user click can never interleave.
 //!
 //! Window focus is wired up in `lib.rs`: regaining focus flips
 //! [`AppState::foreground`] and triggers an immediate concurrent sync of all
 //! accounts, which is also the network-recovery trigger.
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,25 +35,110 @@ const SLOW_INTERVAL: Duration = Duration::from_secs(45);
 ///
 /// Streaming delivers in milliseconds, so the poll is only there to catch the
 /// case where the server silently stops delivering (an appliance that buffers
-/// the connection, a proxy that answers 200 and closes). Five minutes bounds how
-/// long a lost event can hide without competing with the stream.
-const STREAMING_SAFETY_INTERVAL: Duration = Duration::from_secs(300);
+/// the connection, a proxy that answers 200 and closes). One minute bounds how
+/// long a lost event can hide without polling at the normal cadence.
+const STREAMING_SAFETY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How many accounts may fetch at the same time during a focus-triggered
 /// "sync everything" burst.
 pub(crate) const MAX_CONCURRENT_SYNCS: usize = 4;
 
-/// Spawn one poller task per account that needs one.
+/// Cancellation for one account's background poller.
+#[derive(Debug, Default)]
+pub struct PollStop {
+    flag: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl PollStop {
+    fn request(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        self.notify.notify_one();
+    }
+
+    fn requested(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    async fn wait(&self) {
+        if self.requested() {
+            return;
+        }
+        self.notify.notified().await;
+    }
+}
+
+/// Keep exactly one poller per account that needs one. This is called from
+/// setup, unlock and account-creation paths, so it must be safe to call more
+/// than once.
 pub fn ensure(state: &Arc<AppState>) {
-    for account in state.store.accounts.all() {
-        if !needs_polling(state, &account.id) {
+    if !state.vault.is_unlocked() {
+        stop_all(state);
+        return;
+    }
+    let desired: HashSet<String> = state
+        .store
+        .accounts
+        .all()
+        .into_iter()
+        .filter(|account| needs_polling(state, &account.id))
+        .map(|account| account.id)
+        .collect();
+    let mut running = state.poll_tasks.lock().unwrap_or_else(|e| e.into_inner());
+    running.retain(|account_id, stop| {
+        if !desired.contains(account_id) || stop.requested() {
+            stop.request();
+            false
+        } else {
+            true
+        }
+    });
+    for account_id in desired {
+        if running.contains_key(&account_id) {
             continue;
         }
+        let stop = Arc::new(PollStop::default());
+        running.insert(account_id.clone(), stop.clone());
         let state = state.clone();
-        let account_id = account.id.clone();
+        let id_for_cleanup = account_id.clone();
+        let handle = stop.clone();
         tauri::async_runtime::spawn(async move {
-            run(state, account_id).await;
+            run(state.clone(), account_id, stop).await;
+            let mut running = state.poll_tasks.lock().unwrap_or_else(|e| e.into_inner());
+            if running
+                .get(&id_for_cleanup)
+                .is_some_and(|current| Arc::ptr_eq(current, &handle))
+            {
+                running.remove(&id_for_cleanup);
+            }
         });
+    }
+}
+
+/// Stop one account's background poller, usually before account deletion.
+pub fn stop(state: &Arc<AppState>, account_id: &str) {
+    let stop = state
+        .poll_tasks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(account_id);
+    if let Some(stop) = stop {
+        stop.request();
+    }
+}
+
+/// Stop all polling while the vault is locked.
+pub fn stop_all(state: &AppState) {
+    let stops: Vec<Arc<PollStop>> = state
+        .poll_tasks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain()
+        .map(|(_, stop)| stop)
+        .collect();
+    for stop in stops {
+        stop.request();
     }
 }
 
@@ -64,6 +150,9 @@ pub fn ensure(state: &Arc<AppState>) {
 /// connection on every attempt. Without this fallback those accounts would sit
 /// silent until someone clicked 立即同步.
 fn needs_polling(state: &Arc<AppState>, account_id: &str) -> bool {
+    if state.account_is_removing(account_id) {
+        return false;
+    }
     let Some(account) = state.store.accounts.get(account_id) else {
         return false;
     };
@@ -84,10 +173,10 @@ fn needs_polling(state: &Arc<AppState>, account_id: &str) -> bool {
     }
 }
 
-async fn run(state: Arc<AppState>, account_id: String) {
+async fn run(state: Arc<AppState>, account_id: String, stop: Arc<PollStop>) {
     loop {
         // The account may have been deleted mid-run; re-read each round.
-        if !needs_polling(&state, &account_id) {
+        if stop.requested() || !needs_polling(&state, &account_id) {
             return;
         }
         // An EWS account with a live streaming subscription is already being
@@ -101,14 +190,23 @@ async fn run(state: Arc<AppState>, account_id: String) {
         } else {
             SLOW_INTERVAL
         };
-        tokio::time::sleep(interval).await;
+        if wait_or_stop(&stop, interval).await {
+            return;
+        }
 
         // Still alive? (The guard below also keeps this from racing a manual
         // refresh.)
-        if !needs_polling(&state, &account_id) {
+        if stop.requested() || !needs_polling(&state, &account_id) {
             return;
         }
-        match sync::sync_incremental(state.clone(), &account_id).await {
+        let result = tokio::select! {
+            _ = stop.wait() => return,
+            result = sync::sync_incremental(state.clone(), &account_id) => result,
+        };
+        if stop.requested() {
+            return;
+        }
+        match result {
             Ok(report) => sync::emit_sync(&state, &report),
             Err(err) => {
                 // Polling failures are routine (offline laptop, sleeping
@@ -116,6 +214,13 @@ async fn run(state: Arc<AppState>, account_id: String) {
                 crate::trace::log(&format!("poll | {account_id}: {}", err.message));
             }
         }
+    }
+}
+
+async fn wait_or_stop(stop: &PollStop, delay: Duration) -> bool {
+    tokio::select! {
+        _ = stop.wait() => true,
+        _ = tokio::time::sleep(delay) => false,
     }
 }
 
@@ -129,6 +234,48 @@ async fn run(state: Arc<AppState>, account_id: String) {
 /// distant provider at the same instant is how a focus event used to look like
 /// a network outage.
 pub async fn sync_all(state: Arc<AppState>) {
+    if !state.vault.is_unlocked() {
+        return;
+    }
+    if state
+        .focus_sync_running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        state.focus_sync_pending.store(true, Ordering::Release);
+        return;
+    }
+    let mut reset = FocusSyncReset {
+        state: state.clone(),
+        active: true,
+    };
+    loop {
+        sync_all_pass(state.clone()).await;
+        if !state.vault.is_unlocked() {
+            return;
+        }
+        if state.focus_sync_pending.swap(false, Ordering::AcqRel) {
+            continue;
+        }
+
+        // Release the running flag, then recheck pending to close the race with
+        // a focus event arriving between the first check and this release.
+        state.focus_sync_running.store(false, Ordering::Release);
+        reset.active = false;
+        if state.focus_sync_pending.swap(false, Ordering::AcqRel)
+            && state
+                .focus_sync_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            reset.active = true;
+            continue;
+        }
+        return;
+    }
+}
+
+async fn sync_all_pass(state: Arc<AppState>) {
     let ids: Vec<String> = state
         .store
         .accounts
@@ -156,5 +303,47 @@ pub async fn sync_all(state: Arc<AppState>) {
     }
     for task in tasks {
         let _ = task.await;
+    }
+}
+
+struct FocusSyncReset {
+    state: Arc<AppState>,
+    active: bool,
+}
+
+impl Drop for FocusSyncReset {
+    fn drop(&mut self) {
+        if self.active {
+            self.state
+                .focus_sync_running
+                .store(false, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_stop_request_wakes_a_sleeping_poller() {
+        let stop = Arc::new(PollStop::default());
+        let waiter = {
+            let stop = stop.clone();
+            tokio::spawn(async move { wait_or_stop(&stop, Duration::from_secs(30)).await })
+        };
+        tokio::task::yield_now().await;
+        stop.request();
+        assert!(tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_stop_requested_before_wait_is_not_lost() {
+        let stop = PollStop::default();
+        stop.request();
+        assert!(wait_or_stop(&stop, Duration::from_secs(30)).await);
     }
 }
