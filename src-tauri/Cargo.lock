@@ -2451,7 +2451,7 @@ dependencies = [
 
 [[package]]
 name = "mailmuse"
-version = "0.2.80"
+version = "0.2.81"
 dependencies = [
  "anyhow",
  "argon2",

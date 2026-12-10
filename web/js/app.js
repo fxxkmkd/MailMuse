@@ -993,6 +993,15 @@ let fileDropUnlisten = null;
  *  per message) into a single list reload. */
 let eventListTimer = 0;
 
+/** Coalesce sync/body/flag events before refreshing the visible list. */
+function scheduleEventListRefresh(delay = 240) {
+  clearTimeout(eventListTimer);
+  eventListTimer = setTimeout(() => {
+    eventListTimer = 0;
+    loadThreads({ silent: true });
+  }, delay);
+}
+
 /**
  * Real-time push. Under Tauri the backend `emit`s `mail:event` whenever an
  * IDLE-driven sync lands new mail; in demo mode there is no push at all. The
@@ -1046,8 +1055,7 @@ function startEvents() {
           const belongs =
             state.accountId === null || !payload.accountId || state.accountId === payload.accountId;
           if (belongs) {
-            clearTimeout(eventListTimer);
-            eventListTimer = setTimeout(() => loadThreads({ silent: true }), 100);
+            scheduleEventListRefresh();
             const completed = new Set(payload.messageIds || []);
             if (state.thread?.id && state.activeId === state.thread.id &&
                 state.thread.messages.some((message) => completed.has(message.id))) {
@@ -1065,8 +1073,7 @@ function startEvents() {
           const belongs =
             state.accountId === null || !payload.accountId || state.accountId === payload.accountId;
           if (belongs) {
-            clearTimeout(eventListTimer);
-            eventListTimer = setTimeout(() => loadThreads({ silent: true }), 100);
+            scheduleEventListRefresh();
             // Keep the open reader in step when the change came from another
             // window — but not when it is the echo of our own markSeen, which
             // already updated `state.thread` (re-opening would collapse the
@@ -1150,8 +1157,7 @@ function handleSyncEvent(payload) {
   }
 
   if (state.accountId === null || !accountId || state.accountId === accountId) {
-    clearTimeout(eventListTimer);
-    eventListTimer = setTimeout(() => loadThreads({ silent: true }), 100);
+    scheduleEventListRefresh();
   }
   refreshUnreadCountsSoon(100);
 }
@@ -1855,6 +1861,39 @@ function hideAiBanner() {
   state.aiAnswer = '';
 }
 
+/** Update only rows whose rendered content changed. Sync events are shared by
+ *  every mail protocol; replacing the whole list on each event causes a visible
+ *  flash and can disturb scroll position while a new message is being fetched.
+ */
+function patchThreadRows(list, markup) {
+  const template = document.createElement('template');
+  template.innerHTML = markup;
+  const nextRows = [...template.content.children];
+  const currentRows = [...list.children];
+
+  // A visible skeleton or a non-thread view needs a normal one-time replacement.
+  if (currentRows.some((row) => !row.matches('.thread-row[data-thread]'))) {
+    list.innerHTML = markup;
+    return;
+  }
+
+  const currentById = new Map(currentRows.map((row) => [row.dataset.thread, row]));
+  const rowsInOrder = nextRows.map((nextRow) => {
+    const previous = currentById.get(nextRow.dataset.thread);
+    if (!previous) return nextRow;
+    currentById.delete(nextRow.dataset.thread);
+    if (previous.outerHTML === nextRow.outerHTML) return previous;
+    previous.replaceWith(nextRow);
+    return nextRow;
+  });
+
+  for (const staleRow of currentById.values()) staleRow.remove();
+  rowsInOrder.forEach((row, index) => {
+    const currentAtIndex = list.children[index] || null;
+    if (currentAtIndex !== row) list.insertBefore(row, currentAtIndex);
+  });
+}
+
 function renderList() {
   const list = $('#thread-list');
   const empty = $('#list-empty');
@@ -1921,7 +1960,7 @@ function renderList() {
   empty.hidden = true;
   const accountsById = new Map(state.accounts.map((acc) => [acc.id, acc]));
   const showAccount = state.accountId === null && state.accounts.length > 1;
-  list.innerHTML = state.threads
+  const threadMarkup = state.threads
     .map((t) => {
       const first = t.participants?.[0] || {};
       const sender = first.name || first.email || '未知发件人';
@@ -1964,6 +2003,7 @@ function renderList() {
       </div>`;
     })
     .join('');
+  patchThreadRows(list, threadMarkup);
 
   $('#list-meta').textContent = t('{n} 个会话', { n: state.total }) +
     (state.listMode === 'semantic' ? ` · ${t('模型检索')}` : '');
