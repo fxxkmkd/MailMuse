@@ -7,10 +7,11 @@
 //! reused for the next operation on the same account and only dropped when it
 //! has been idle long enough that the server probably closed it.
 //!
-//! Fetching is header-first and decoupled (see [`fetch_window`] /
-//! [`fetch_bodies`]): the message window is read as flags, sizes, and bounded
-//! headers for new UIDs; full MIME bodies are fetched later by the background
-//! queue. A routine re-sync therefore transfers only metadata.
+//! The first mailbox import is header-first and decoupled (see
+//! [`fetch_window`] / [`fetch_bodies`]): the message window is saved quickly,
+//! then full MIME bodies are fetched by the background queue. Incremental new
+//! mail uses [`fetch_new_since`] and fetches complete bodies in the same pass;
+//! a routine re-sync transfers only changed messages and flags.
 //!
 //! Servers like 163/126 reject clients that never send `ID`, so every session
 //! sends it once and ignores failures.
@@ -43,7 +44,6 @@ const MAX_IMAP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_IMAP_HEADER_BATCH_BYTES: usize = 1024 * 1024;
 const MAX_IMAP_SUMMARY_HEADER_BYTES: usize = 16 * 1024;
 const IMAP_SUMMARY_HEADER_COMMAND_SIZE: usize = 50;
-const MAX_IMAP_SUMMARY_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const IMAP_BODY_CONTINUATION_BYTES: usize = 1024 * 1024;
 pub(crate) const OVERSIZED_BODY_NOTICE: &str =
     "MailMuse did not download this body because it exceeds 48 MiB or the server reported an inconsistent size. / 正文超过 48 MiB 或服务器报告的大小不一致，MailMuse 未下载正文。";
@@ -909,13 +909,13 @@ pub struct IncrementalFetch {
     pub uid_validity: u32,
 }
 
-/// Fetch summaries only for messages with a UID greater than `after_uid`.
+/// Fetch messages with a UID greater than `after_uid`.
 ///
-/// This is the header-first fast path for the IDLE watcher: when the server
-/// says the mailbox moved, most wake-ups are one or two new messages, and
-/// re-downloading the last 30 full bodies for each of them is what made a
-/// notification arrive tens of seconds after the push. The caller usually
-/// learns `after_uid` from the previous sync of the same mailbox.
+/// This is the incremental path for the IDLE watcher: when the server says
+/// the mailbox moved, most wake-ups are one or two new messages. Fetch their
+/// complete bodies in the same operation so new mail does not briefly appear
+/// as "downloading in the background". The first mailbox import still uses the
+/// separate header-first window and durable body queue.
 ///
 /// Use a numeric upper bound so a range above the last assigned UID is empty.
 ///
@@ -965,7 +965,7 @@ pub fn fetch_new_since(
                     "(UID FLAGS INTERNALDATE RFC822.SIZE)",
                 )
                 .map_err(|e| format!("读取新邮件大小失败: {e}"))?;
-            let result = fetch_sized_headers(session, body_metadata(fetches.iter()))?;
+            let result = fetch_sized_bodies(session, body_metadata(fetches.iter()))?;
             messages = result.messages;
             highest_uid = result.highest_uid;
         }
@@ -1042,73 +1042,6 @@ fn body_metadata<'a, I: Iterator<Item = &'a imap::types::Fetch<'a>>>(
     metadata.sort_unstable_by_key(|item| item.uid);
     metadata.dedup_by_key(|item| item.uid);
     metadata
-}
-
-/// Fetch bounded headers for a UID-ordered delta. Stop at the first UID whose
-/// headers are unavailable so the caller cannot advance its cursor past a row
-/// that was never made visible locally.
-fn fetch_sized_headers(
-    session: &mut Session,
-    metadata: Vec<BodyMetadata>,
-) -> Result<BodyFetchResult, String> {
-    let mut messages = Vec::new();
-    let mut header_bytes = 0usize;
-    let mut index = 0usize;
-    while index < metadata.len() {
-        let remaining = MAX_IMAP_SUMMARY_BATCH_BYTES.saturating_sub(header_bytes);
-        let count_by_budget = remaining / MAX_IMAP_SUMMARY_HEADER_BYTES.max(1);
-        if count_by_budget == 0 {
-            break;
-        }
-        let count = (metadata.len() - index)
-            .min(IMAP_SUMMARY_HEADER_COMMAND_SIZE)
-            .min(count_by_budget);
-        let group = &metadata[index..index + count];
-        let uid_set = group
-            .iter()
-            .map(|item| item.uid.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let fetches = session
-            .uid_fetch(
-                uid_set,
-                format!(
-                    "(UID FLAGS INTERNALDATE RFC822.SIZE {})",
-                    partial_body_peek("HEADER", MAX_IMAP_SUMMARY_HEADER_BYTES)
-                ),
-            )
-            .map_err(|e| format!("读取邮件列表头失败: {e}"))?;
-
-        let mut complete = true;
-        for item in group {
-            let Some(fetch) = fetches.iter().find(|fetch| fetch.uid == Some(item.uid)) else {
-                complete = false;
-                break;
-            };
-            let Some(header) = fetch.header() else {
-                complete = false;
-                break;
-            };
-            header_bytes = header_bytes.saturating_add(header.len());
-            let size = item.size.unwrap_or(header.len() as u32);
-            messages.push(RemoteMessage {
-                uid: item.uid,
-                flags: flags_of(fetch),
-                parsed: mime::parse_headers(header, size as u64),
-                body_pending: true,
-            });
-        }
-        drop(fetches);
-        if !complete {
-            break;
-        }
-        index += count;
-    }
-    let highest_uid = messages.last().map(|message| message.uid).unwrap_or(0);
-    Ok(BodyFetchResult {
-        messages,
-        highest_uid,
-    })
 }
 
 /// Fetch bodies in UID order. RFC822.SIZE is a request-size hint only; bounded
