@@ -2217,7 +2217,7 @@ pub async fn set_flags(
 
     let mut updated: Vec<Message> = Vec::new();
     for (account_id, mut messages) in by_account {
-        let account = accounts::get(&state, &account_id)?;
+        let _account = accounts::get(&state, &account_id)?;
         let _guard = sync::acquire_sync_guard(&state, &account_id).await?;
 
         for message in messages.iter_mut() {
@@ -2229,105 +2229,16 @@ pub async fn set_flags(
             }
         }
 
-        let mut add: Vec<&str> = Vec::new();
-        let mut remove: Vec<&str> = Vec::new();
-        if let Some(seen) = body.seen {
-            add_or_remove(seen, "Seen", &mut add, &mut remove);
-        }
-        if let Some(flagged) = body.flagged {
-            add_or_remove(flagged, "Flagged", &mut add, &mut remove);
-        }
-
-        // Remote is best-effort by design: the UI has to respond immediately.
-        // When it does not land, the local value is protected from a stale
-        // server snapshot until the server confirms it (see
-        // `Message::flags_updated_at` / `Message::flagged_updated_at`).
-        let transport = account.usable_transport().to_string();
-        let mut remote_ok = true;
-        if !add.is_empty() || !remove.is_empty() {
-            match transport.as_str() {
-                "imap" => match accounts::credential(&state, &account).await {
-                    Ok(cred) => {
-                        // One SELECT + UID STORE per mailbox, not per message.
-                        let mut by_mailbox: std::collections::BTreeMap<String, Vec<u32>> =
-                            std::collections::BTreeMap::new();
-                        for message in &messages {
-                            if message.uid == 0 {
-                                continue;
-                            }
-                            by_mailbox
-                                .entry(message.mailbox.clone())
-                                .or_default()
-                                .push(message.uid);
-                        }
-                        for (mailbox, uids) in by_mailbox {
-                            let acc = account.clone();
-                            let credential = cred.clone();
-                            let add_owned: Vec<String> =
-                                add.iter().map(|s| s.to_string()).collect();
-                            let remove_owned: Vec<String> =
-                                remove.iter().map(|s| s.to_string()).collect();
-                            let result = tokio::task::spawn_blocking(move || {
-                                imap::store_flags_many(
-                                    &acc,
-                                    &credential,
-                                    &mailbox,
-                                    &uids,
-                                    &add_owned.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                                    &remove_owned.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                                )
-                            })
-                            .await;
-                            match result {
-                                Ok(Ok(())) => {}
-                                Ok(Err(err)) => {
-                                    remote_ok = false;
-                                    eprintln!("[flags] 服务器同步失败（本地已更新）: {err}");
-                                }
-                                Err(err) => {
-                                    remote_ok = false;
-                                    eprintln!("[flags] 服务器同步任务失败（本地已更新）: {err}");
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        remote_ok = false;
-                        eprintln!("[flags] 无法获取凭据（本地已更新）: {}", err.message);
-                    }
-                },
-                // Exchange: one `UpdateItem` per batch, and the ChangeKey the
-                // server returns is written back so the *next* write (star after
-                // read) does not hit ErrorIrresolvableConflict.
-                "ews" => {
-                    remote_ok =
-                        write_ews_flags(&state, &account, &mut messages, body.seen, body.flagged)
-                            .await;
-                }
-                // POP3 has no flags at all and MAPI's flag write is not
-                // implemented: the local value is the only truth, so the guard
-                // below keeps the next sync from resurrecting `unread`.
-                _ => remote_ok = false,
-            }
-        }
-
-        // Each flag carries its own guard: a `seen` write may clear the read
-        // guard without touching the star, and vice versa. Sharing one field
-        // would let a star click pin `seen` for a day (or a failed read write
-        // pin a star), which is exactly the cross-talk this split avoids.
-        let guard_at = if remote_ok {
-            None
-        } else {
-            Some(crate::util::now_ms())
-        };
+        let guard_at = crate::util::now_ms();
         for message in messages.iter_mut() {
             if body.seen.is_some() {
-                message.flags_updated_at = guard_at;
+                message.flags_updated_at = Some(guard_at);
             }
             if body.flagged.is_some() {
-                message.flagged_updated_at = guard_at;
+                message.flagged_updated_at = Some(guard_at);
             }
         }
+
         state
             .store
             .messages
@@ -2336,6 +2247,26 @@ pub async fn set_flags(
 
         let message_ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
         updated.extend(messages);
+        drop(_guard);
+
+        // Provider confirmation runs after the local commit and never delays
+        // this command's response to the UI.
+        let background_state = state.inner().clone();
+        let background_account = account_id.clone();
+        let background_ids = message_ids.clone();
+        let seen = body.seen;
+        let flagged = body.flagged;
+        tauri::async_runtime::spawn(async move {
+            write_flags_remote(
+                background_state,
+                background_account,
+                background_ids,
+                seen,
+                flagged,
+                guard_at,
+            )
+            .await;
+        });
 
         // Tell the webview: the sidebar census, the list and any open reader
         // react to this instead of each click having to guess what changed.
@@ -2353,6 +2284,114 @@ pub async fn set_flags(
         Ok(updated[0].to_value())
     } else {
         Ok(json!({ "ok": true, "updated": updated.len() }))
+    }
+}
+
+/// Confirm a local-first flag change with the provider. The timestamp and
+/// requested values identify this exact action, so an older background task
+/// cannot overwrite a newer click.
+async fn write_flags_remote(
+    state: Arc<AppState>,
+    account_id: String,
+    ids: Vec<String>,
+    seen: Option<bool>,
+    flagged: Option<bool>,
+    guard_at: i64,
+) {
+    let Ok(_guard) = sync::acquire_sync_guard(&state, &account_id).await else {
+        return;
+    };
+    let Ok(account) = accounts::get(&state, &account_id) else {
+        return;
+    };
+    let mut messages: Vec<Message> = ids
+        .iter()
+        .filter_map(|id| state.store.messages.get(id))
+        .filter(|message| {
+            seen.map_or(true, |value| message.flags.seen == value)
+                && flagged.map_or(true, |value| message.flags.flagged == value)
+                && seen.map_or(true, |_| message.flags_updated_at == Some(guard_at))
+                && flagged.map_or(true, |_| message.flagged_updated_at == Some(guard_at))
+        })
+        .collect();
+    if messages.is_empty() {
+        return;
+    }
+
+    let mut add = Vec::new();
+    let mut remove = Vec::new();
+    if let Some(value) = seen {
+        add_or_remove(value, "Seen", &mut add, &mut remove);
+    }
+    if let Some(value) = flagged {
+        add_or_remove(value, "Flagged", &mut add, &mut remove);
+    }
+
+    let remote_ok = match account.usable_transport() {
+        "imap" => {
+            let Ok(cred) = accounts::credential(&state, &account).await else {
+                return; // Keep the guard; a later sync can reconcile it.
+            };
+            let mut by_mailbox: std::collections::BTreeMap<String, Vec<u32>> =
+                std::collections::BTreeMap::new();
+            let mut all_ok = true;
+            for message in &messages {
+                if message.uid == 0 {
+                    all_ok = false;
+                } else {
+                    by_mailbox
+                        .entry(message.mailbox.clone())
+                        .or_default()
+                        .push(message.uid);
+                }
+            }
+            for (mailbox, uids) in by_mailbox {
+                let acc = account.clone();
+                let credential = cred.clone();
+                let add_flags = add.clone();
+                let remove_flags = remove.clone();
+                match tokio::task::spawn_blocking(move || {
+                    imap::store_flags_many(
+                        &acc,
+                        &credential,
+                        &mailbox,
+                        &uids,
+                        &add_flags,
+                        &remove_flags,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        all_ok = false;
+                        crate::trace::log(&format!("flags | IMAP 回写失败: {error}"));
+                    }
+                    Err(error) => {
+                        all_ok = false;
+                        crate::trace::log(&format!("flags | IMAP 回写任务失败: {error}"));
+                    }
+                }
+            }
+            all_ok
+        }
+        "ews" => write_ews_flags(&state, &account, &mut messages, seen, flagged).await,
+        _ => false, // POP3/MAPI have no writable remote read flag.
+    };
+    if remote_ok {
+        for message in &mut messages {
+            if seen.is_some() && message.flags_updated_at == Some(guard_at) {
+                message.flags_updated_at = None;
+            }
+            if flagged.is_some() && message.flagged_updated_at == Some(guard_at) {
+                message.flagged_updated_at = None;
+            }
+        }
+    }
+    // Even a partial EWS result can rotate ChangeKeys for successful items;
+    // persist those while retaining guards on every unconfirmed local flag.
+    if let Err(error) = state.store.messages.put_many(messages) {
+        crate::trace::log(&format!("flags | 确认远端状态后保存失败: {error}"));
     }
 }
 

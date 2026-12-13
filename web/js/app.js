@@ -2080,11 +2080,8 @@ async function runBulkAction(action, anchor = null) {
       ),
     ];
     if (ids.length) {
-      try {
-        await api('/mail/flags', { method: 'POST', body: { ids, seen: true } });
-      } catch {
-        failed += 1;
-      }
+      const updated = await markSeen(ids, true, { quiet: true });
+      if (updated !== ids.length) failed += 1;
     }
   } else if (action === 'junk') {
     // 标为垃圾 is a *move* (into 垃圾邮件) plus a training sample, so it takes the
@@ -2176,10 +2173,39 @@ async function openThread(id, { silent = false } = {}) {
   $(`#thread-list [data-thread="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest' });
   if (!silent) $('#thread-messages').innerHTML = skeleton(3);
 
+  // The list already knows which children are unread. Apply that intent before
+  // asking for the conversation body, so opening an unread row changes it in
+  // this frame instead of waiting for the thread command and server round trip.
+  const markReadOnOpen = state.settings?.sync?.markReadOnOpen !== false;
+  const cachedRow = state.threads.find((row) => row.id === id);
+  const optimisticReadIds = new Set();
+  if (markReadOnOpen && (cachedRow?.unread || cachedRow?.unreadMessageIds?.length)) {
+    const ids = cachedRow.unreadMessageIds?.length
+      ? cachedRow.unreadMessageIds
+      : cachedRow.lastMessageId ? [cachedRow.lastMessageId] : [];
+    ids.forEach((messageId) => optimisticReadIds.add(messageId));
+    if (ids.length) void markSeen(ids, true, { quiet: true });
+  }
+
   try {
     const thread = await api('/mail/thread', { query: { accountId: state.accountId || undefined, id } });
     if (request !== threadRequest || state.activeId !== id) return;
     state.thread = thread;
+
+    // The list projection can omit an older unread child in a stale cache.
+    // Reconcile with the fetched thread, while keeping its reader indicators
+    // optimistic and sending only any unread IDs not already submitted.
+    const unreadIds = thread.messages.filter((m) => !m.flags.seen).map((m) => m.id);
+    if (markReadOnOpen && unreadIds.length) {
+      const additionalIds = unreadIds.filter((messageId) => !optimisticReadIds.has(messageId));
+      for (const message of thread.messages) {
+        if (unreadIds.includes(message.id)) message.flags.seen = true;
+      }
+      thread.unread = thread.messages.some((message) => !message.flags.seen);
+      additionalIds.forEach((messageId) => optimisticReadIds.add(messageId));
+      if (additionalIds.length) void markSeen(additionalIds, true, { quiet: true });
+    }
+
     const remoteDraft = [...(thread.messages || [])].reverse().find((message) => message.flags?.draft)
       || ((thread.folderRole || '').toLowerCase() === 'drafts' ? thread.messages?.at(-1) : null);
     if (state.folder === 'drafts' && remoteDraft) state.cloudDraftPreview = remoteDraft;
@@ -2187,15 +2213,6 @@ async function openThread(id, { silent = false } = {}) {
     state.ai = { summary: null, tasks: null, draft: null, loading: false, threadId: id, tab: state.aiTab };
     renderThread();
     renderList();
-
-    // Mark the *whole* thread read, not just the newest message. A thread is
-    // unread while any child is unread, so sending only the last id left the
-    // earlier ones `seen: false` — the row looked read, the 未读 count did not.
-    const unreadIds = thread.messages.filter((m) => !m.flags.seen).map((m) => m.id);
-    if (unreadIds.length && state.settings?.sync?.markReadOnOpen !== false) {
-      await markSeen(unreadIds, true, { quiet: true });
-      renderList();
-    }
     if (request !== threadRequest || state.activeId !== id) return;
     enrichOpenThread(thread, id, request);
   } catch (err) {
@@ -3003,35 +3020,52 @@ function renderDraftTab() {
  *  makes a second window converge — but the click must not have to wait for it.
  */
 async function markSeen(messageIds, seen, { quiet = false } = {}) {
-  const ids = (Array.isArray(messageIds) ? messageIds : [messageIds]).filter(Boolean);
+  const ids = [...new Set((Array.isArray(messageIds) ? messageIds : [messageIds]).filter(Boolean))];
   if (!ids.length) return 0;
+  const touched = new Set(ids);
+
+  // Apply the user's intent to both cached views before starting the command.
+  // The backend persists this locally first and confirms with the provider in
+  // the background, so a slow network never holds the visual state hostage.
+  if (state.thread) {
+    for (const message of state.thread.messages) {
+      if (touched.has(message.id)) message.flags.seen = seen;
+    }
+    state.thread.unread = state.thread.messages.some((message) => !message.flags.seen);
+  }
+  for (const row of state.threads) {
+    const rowIds = row.messageIds?.length ? row.messageIds : [row.lastMessageId];
+    const affected = ids.filter((id) => rowIds.includes(id));
+    if (!affected.length) continue;
+    const unreadIds = new Set(row.unreadMessageIds || []);
+    if (seen) affected.forEach((id) => unreadIds.delete(id));
+    else affected.forEach((id) => unreadIds.add(id));
+    row.unreadMessageIds = [...unreadIds];
+    row.unreadCount = row.unreadMessageIds.length;
+    row.unread = row.unreadCount > 0;
+  }
+  if (state.unreadOnly && seen) {
+    const before = state.threads.length;
+    const remaining = state.threads.filter((row) => row.unread);
+    for (const row of state.threads) {
+      if (!row.unread) state.selected.delete(row.id);
+    }
+    state.threads = remaining;
+    state.total = Math.max(0, state.total - (before - remaining.length));
+  }
+  renderList();
+
   try {
     await api('/mail/flags', { method: 'POST', body: { ids, seen } });
-    const touched = new Set(ids);
-    if (state.thread) {
-      for (const m of state.thread.messages) {
-        if (touched.has(m.id)) m.flags.seen = seen;
-      }
-    }
-    for (const row of state.threads) {
-      if (!touched.has(row.lastMessageId) && row.id !== state.activeId) continue;
-      if (state.thread && state.thread.id === row.id) {
-        // The open thread has every child, so the row's truth is exact.
-        row.unreadCount = state.thread.messages.filter((m) => !m.flags.seen).length;
-        row.unread = row.unreadCount > 0;
-      } else if (seen) {
-        row.unread = false;
-        row.unreadCount = 0;
-      } else {
-        row.unread = true;
-        row.unreadCount = Math.max(1, row.unreadCount || 0);
-      }
-    }
-    if (!quiet) renderList();
-    refreshUnreadCountsSoon();
+    refreshUnreadCountsSoon(0);
+    if (state.unreadOnly && !seen) await loadThreads({ silent: true });
     return ids.length;
   } catch (err) {
     if (!quiet) toast(err.message, 'error');
+    // A local write failure is rare; reload the authoritative local snapshot
+    // instead of leaving an optimistic state that was never committed.
+    await loadThreads({ silent: true });
+    if (state.activeId) openThread(state.activeId, { silent: true });
     return 0;
   }
 }
@@ -6992,13 +7026,9 @@ async function runCtxAction(action) {
   if (action === 'junk') return setMessagePriority(messageId, 0, { threadId: thread.id });
   if (action === 'read') {
     const ids = thread.unreadMessageIds?.length ? thread.unreadMessageIds : [messageId];
-    try {
-      await api('/mail/flags', { method: 'POST', body: { ids, seen: true } });
-      await loadThreads({ silent: true });
-      refreshUnreadCountsSoon();
-    } catch (err) {
-      toast(err.message, 'error');
-    }
+    await markSeen(ids, true);
+    await loadThreads({ silent: true });
+    refreshUnreadCountsSoon();
     return;
   }
   if (action === 'archive') return moveThread(thread.id, 'archive');
@@ -7199,7 +7229,10 @@ function bindEvents() {
           // The hover button mirrors the thread's current state: an unread row
           // offers 标为已读, a read one 标为未读.
           const markUnread = act.dataset.act === 'unread';
-          markSeen(t.lastMessageId, !markUnread);
+          const ids = markUnread
+            ? [t.lastMessageId]
+            : (t.unreadMessageIds?.length ? t.unreadMessageIds : [t.lastMessageId]);
+          markSeen(ids, !markUnread);
           toast(markUnread ? '已标为未读' : '已标为已读');
         }
       }
